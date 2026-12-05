@@ -37,9 +37,11 @@
 - **`docs/impl/API.md`**：HTTP 接口契约手册——15 个 `/api/*` 端点的请求/响应字段、状态码矩阵、数据模型、`IF-01~10` 到 HTTP 的映射，成为接口的**唯一权威**
 - 正常开发文档：`docs/impl/DEVELOPING.md`、`docs/impl/SECURITY.md`、`docs/impl/DECISIONS.md`、`docs/impl/GLOSSARY.md`
 - README 文档阅读顺序与 Agent 开工规则
+- `docs/impl/DECISIONS.md` 新增实现 `ADR-0011`（架构迭代走 A / Provider seam 首候选）；`docs/impl/GLOSSARY.md` 增补架构迭代术语
 
 ### Changed
 
+- 根 `AGENTS.md` 吸收文档区操作规约（§10）；`docs/system/AGENTS.md` 退役为指针（旧原件进 archive）；新增 `docs/system/docs/adr/INDEX.md` 统一 ADR 索引（保留两区，不翻 `ADR-0011`）
 - `paths.py` 新增 `KB_INDEX_DIR`（`data/kb`）与 `MEMORY_DIR`（`data/memory`）；随 `data/` 一起 gitignore，语料与记忆原文不入库
 - `ARCHITECTURE.md` 增加 §3.7 知识库数据流与线程说明；`STATUS.md` 更新 WP3、实测数字与缺口
 - `AGENTS.md` §5 与 `DEVELOPING.md` §3 的验证命令加入 `python -m unittest discover -s tests`

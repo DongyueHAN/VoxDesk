@@ -9,6 +9,7 @@
 | [`09-tts-module.md`](09-tts-module.md) | 09 | TTS 模块的实现设计（接口、三阶段、教学代码）。实现已完成，代码与实测在代码仓 | 代码仓 `tts/README.md` + `docs/ARCHITECTURE.md` §2 |
 | [`11-peer-repo-crosscheck.md`](11-peer-repo-crosscheck.md) | 11 | 同伴仓库的一次性核查（12 条不一致）。该仓库已不参与本项目 | `docs/adr/ADR-0010-two-repo-boundary.md` |
 | [`12-M1process.md`](12-M1process.md) | 12 | M1 已完成；其中的三轴节奏、闸门、五条不变式是通用规则，仍然有效 | `README.md` §5 阅读路径 + 代码仓 `docs/HANDOFF.md` §4 |
+| [`AGENTS-system-2026-12-05.md`](AGENTS-system-2026-12-05.md) | AGENTS（文档区） | 2026-12-05 操作规约合一到仓根 `AGENTS.md` §10（保留两区，不翻 `ADR-0011`）；本文件为旧原件 | 仓根 `AGENTS.md` §10；`docs/system/AGENTS.md` 现为指针 |
 
 ## 保留但不在主路径上的文档
 

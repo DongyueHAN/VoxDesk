@@ -202,3 +202,15 @@ Invoke-WebRequest http://127.0.0.1:8800/ -UseBasicParsing | Select-Object Status
 2. 新写的设计 / 决策能追溯到 `docs/` 某一份文件；
 3. 退役文档进 `docs/archive/`，并在 `docs/archive/README.md` 写明原因；
 4. `CHANGELOG.md` 有对应条目。
+
+## 11. Agent skills
+
+### Issue tracker
+
+Local markdown（`.scratch/<feature>/`，已 gitignore；`gh` 未安装）。见 `docs/agents/issue-tracker.md`。
+
+### Domain docs
+
+单仓两区：GLOSSARY = `docs/impl/GLOSSARY.md`；ADR = `docs/system/docs/adr/`（统一索引 `INDEX.md`）+ `docs/impl/DECISIONS.md`（两套独立编号，"区+编号"消歧）。见 `docs/agents/domain.md`。
+
+> `triage` 未安装，无 triage labels。durable 决策落 ADR，不靠 `.scratch`。

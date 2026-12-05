@@ -73,5 +73,8 @@
 | 原地改（A） | deepen in place | 在现有 seam 上加深模块 + 按契约补未实现，不推翻分层/骨架（本轮方向，见实现 `ADR-0011`） |
 | 重开（B） | rewrite | 按规范契约新建实现、旧线保活到替换验证（本轮否决） |
 | 未接线内核 | disconnected kernel | 已建且有测试、但未接进 HTTP/对话主链路的模块（`kb.py` / `memory.py`） |
+| ToolPort | tool port | 工具执行器的抽象接口（`execute(name, arguments)` + `schemas`）；search/未来 KB 工具是不同 adapter |
+| 内部 seam | internal seam | 深模块实现内部、私有于其实现的 seam（如 LLM 共享循环背后的单轮 transport）；不经外部接口暴露 |
+| 组合根 | composition root | 唯一构造并注入 adapter 的位置（本仓 `server.app()`）；accept dependencies, don't create them |
 
 > 战队名（BLG、DK、T1、KC）不是通用缩写；答辩演示中出现的 LPL/LCK/BO5/S16 属于电竞语境，不应写进工程术语。

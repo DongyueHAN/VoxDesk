@@ -18,6 +18,7 @@
 | ADR-0009 | 知识库：JSON 索引 + CJK 双字 + BM25 | Accepted（内核） | 零新依赖；召回待实测 |
 | ADR-0010 | 长期记忆：两层分离 + 时间衰减遗忘 | Accepted（内核） | 偏好常驻、情景按时间检索；抽取待 P3 |
 | ADR-0011 | 架构迭代走 A（原地加深），首个候选 Provider seam；不重开 | Accepted | 保住演示与内核；模型切换经 Provider seam 增量满足 |
+| ADR-0012 | Provider seam hybrid 形状（单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine） | Accepted | 换模型只动 transport adapter；8 硬约束保留 |
 
 ---
 
@@ -295,6 +296,43 @@ P3 再做：LLM 结构化抽取、`profile/*.md` 定义层、注入 `voice_app.c
 - **正面**：保住 w0.6 已验收演示 + `kb`/`memory` 深内核与 67 项单测；模型切换需求经 Provider seam **增量**满足，无需丢弃重来。
 - **负面**：未实现 `CMP` 仍需逐个补；契约偏离（SQLite/流式）是后续候选，可能需新 ADR 修订相应硬约束。
 - **风险**：Provider seam 抽取触及 `voice_app.chat` god-method，需先 prefactor；emotion 词表不一致需统一（后续候选）。
+
+**状态**：Accepted。
+
+---
+
+## ADR-0012：Provider seam 接口形状（hybrid）
+
+> 实现区 ADR。落地 `ADR-0011` 方向 A 的首个加深候选；规范依据 `ADR-0005`（Provider 抽象）、`IF-08`（OpenAI-compatible）。
+
+**背景**：design-it-twice 产出四设计——①min 单入口、②flex request-object+caps、③caller 单动词+timing、④ports 循环在编排。要害分歧 = **tool loop 位置**：折叠进 LLM adapter（①②③，调用方一个入口但**每个 adapter 重写循环**，与"不断换模型"诉求相悖）vs 写一次在编排（④，adapter 仅 transport，但 voice_app 再胖）。
+
+**决策（hybrid）**：
+
+1. **ASRProvider** `transcribe(bytes) -> Transcript`：解码（bytes→float32/32768）/守卫（偶数长、0.1–30s）/`_asr_lock`/计时**入 adapter**；16k mono PCM16 入口校验；重采样留客户端（`app.js`）。
+2. **LLMProvider** `complete(messages, *, tools: ToolPort|None, max_rounds=3) -> Reply`：**外部单入口**；≤3 轮循环在**共享实现里写一次**，**内部 seam = 单轮 transport**；DeepSeek/Ollama/Fake 只实现 transport（OpenAI-compatible，模型无关）。
+3. **ToolExecutor** 独立 port（`execute(name, arguments) -> (content, sources)` + `schemas`），注入；工具结果是数据不是指令。
+4. **TTSProvider = 现有 `TTSEngine` 原样**（`signature`/`voices`/`synth(text, out_path)`）；`_tts_lock` **留 `voice_app.synth_wav`**；接口声明"引擎非线程安全、调用方串行化"；WAV 边界（返回文件路径、服务端不播）。
+5. frozen `Transcript`/`Reply` 携带 timing；错误族 `ProviderError`（adapter 翻译 `DeepSeekError`，server 保留 400/502 映射）；Null ASR/LLM 抛 `ProviderNotConfigured`（fail-fast）。
+6. **流式预留**：`Reply.first_token_ms` 可空 + 未来 additive `complete_stream`；**不现在加 stream 标志**（先 sync，保 w0.6 绿）。
+7. **不采纳 ②的 caps/request-object sprawl**（slice1 浅模块风险）；per-request model/lang 留 adapter 构造配置。
+8. seam 在编排层；adapter 在组合根 `server.app()` 注入；测试 fake 跨同一 seam（interface is the test surface）；#2 god-method prefactor 前置。
+
+**为什么不用别的**：
+
+| 方案 | 否决/取舍 |
+| --- | --- |
+| 循环折叠进每 adapter（①②③） | 换模型需重写循环，违背核心诉求；改用**内部 seam 共享循环** |
+| 循环放编排（④） | 循环写一次 ✅ 但 voice_app 再胖；hybrid 用内部 seam 兼顾**单入口 + 循环一次** |
+| caps/request-object（②） | 表面 sprawl、浅模块风险；slice1 不要 |
+| ASR ndarray 入口（②④） | 解码留编排、不够深；bytes 入口隐藏解码 |
+| TTS 窄化排除 voices()（①） | `voices()` 是 `/voice` 端点真调用方；复用 `TTSEngine` 原样、零新 adapter 代码 |
+
+**后果**：
+
+- **正面**：调用方单动词（leverage）；循环写一次（locality）；换模型只动 transport adapter；8 硬约束全保留；#2 prefactor 分解编排兜底再胖风险。
+- **负面**：迁移 `complete_with_tools` 循环进共享 LLM 实现、`llm.py` 缩为 transport；引用 `complete_with_tools` 的脚本需跟随。
+- **风险**：内部 seam 须保持 transport 模型无关（OpenAI-compatible，`IF-08`）；prefactor 是 guard 非可选；`_asr_lock` 移入 adapter 属 locality 改进（`_tts_lock` 仍字面保留）。
 
 **状态**：Accepted。
 

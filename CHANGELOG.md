@@ -38,6 +38,7 @@
 - 正常开发文档：`docs/impl/DEVELOPING.md`、`docs/impl/SECURITY.md`、`docs/impl/DECISIONS.md`、`docs/impl/GLOSSARY.md`
 - README 文档阅读顺序与 Agent 开工规则
 - `docs/impl/DECISIONS.md` 新增实现 `ADR-0011`（架构迭代走 A / Provider seam 首候选）；`docs/impl/GLOSSARY.md` 增补架构迭代术语
+- `docs/impl/DECISIONS.md` `ADR-0012`（Provider seam hybrid 形状：单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine）；`docs/agents/` local markdown issue tracker 配置（`.scratch/` gitignored）
 
 ### Changed
 

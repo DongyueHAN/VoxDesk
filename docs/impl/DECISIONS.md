@@ -17,6 +17,7 @@
 | ADR-0008 | 当前单用户、无鉴权 | Accepted（demo） | 不能直接公网暴露 |
 | ADR-0009 | 知识库：JSON 索引 + CJK 双字 + BM25 | Accepted（内核） | 零新依赖；召回待实测 |
 | ADR-0010 | 长期记忆：两层分离 + 时间衰减遗忘 | Accepted（内核） | 偏好常驻、情景按时间检索；抽取待 P3 |
+| ADR-0011 | 架构迭代走 A（原地加深），首个候选 Provider seam；不重开 | Accepted | 保住演示与内核；模型切换经 Provider seam 增量满足 |
 
 ---
 
@@ -271,6 +272,31 @@
 
 **状态**：Accepted；内核已落（`memory.py` + `tests/test_memory.py`，不接 LLM）。
 P3 再做：LLM 结构化抽取、`profile/*.md` 定义层、注入 `voice_app.chat`。
+
+---
+
+## ADR-0011：架构迭代走 A（原地加深），首个候选 Provider seam；不重开
+
+> 实现区 ADR（与规范区 `docs/system/docs/adr/ADR-0011`（单仓两区）是两套独立编号，消歧见 `docs/system/docs/adr/INDEX.md`）。
+
+**背景**：MVP 与规范差距大——多个 `CMP` 未实现、`kb.py`/`memory.py` 内核未接进 HTTP/chat、无流式（`F-064` 偏离）、存储是 JSON 而非规范 SQLite。需决定**原地改 (A)** 还是**抛弃重开 (B)**。需求方要不断迭代 ASR/TTS 模型（开源 + API），需要一个**中间层切换模型**。
+
+**决策**：
+
+1. **方向 A**：在现有 seam 上加深模块 + 按 `03-architecture` 契约补未实现；**不重开**。判据：差距是"**未建 + 浅**"（未实现功能 + 浅模块/重复/越界），**非骨架/分层错误**——现有模块 seam（server/voice_app/llm/kb/memory/store）基本合理。
+2. **首个加深候选 = Provider seam**（`ASRProvider`/`LLMProvider`/`TTSProvider`，模型作 adapter）。这是规范 `ADR-0005`（保留 Provider 抽象）、`IF-08`（OpenAI-compatible）**已要求的落地**，不是新架构。**不取代任何生效规范 ADR、不修订 8 条硬约束**（`_tts_lock`/WAV 边界/16k 重采样原样保留在 adapter 后）。抽取走 expand–contract，保住 w0.6 演示。
+3. **范围仅 B 线 web 主线**；A 线离线另开 effort。
+4. **职责单位 = 模块 seam**，产出"模块 ↔ 分层(CMP) ↔ 工作包(WP)"对照表。关键标红：`server._chat_post` 业务越界、`voice_app.chat` 134 行 god-method、原子写重复 4×、`kb`/`memory` 未接线、emotion 词表三处不一致、`store` JSON 偏离 SQLite、`loopback.py`/`search.dedupe_sources` 死代码。
+5. **红线修订机制**：默认尊重生效 ADR 与 8 约束；推翻/修订须**新开 ADR 取代 + 需求方逐条批准**。本轮拟取代清单 = **空**。
+6. **文档治理**：保留两区（不翻规范 `ADR-0011`）；合一两份 AGENTS 到仓根 §10 + 统一 ADR 索引（不动 ID）；`kb`/`memory` 标注"未接线 / 规范待补 REQ"，归属暂记 WP3，补 REQ 与接线为后续候选。
+
+**后果**：
+
+- **正面**：保住 w0.6 已验收演示 + `kb`/`memory` 深内核与 67 项单测；模型切换需求经 Provider seam **增量**满足，无需丢弃重来。
+- **负面**：未实现 `CMP` 仍需逐个补；契约偏离（SQLite/流式）是后续候选，可能需新 ADR 修订相应硬约束。
+- **风险**：Provider seam 抽取触及 `voice_app.chat` god-method，需先 prefactor；emotion 词表不一致需统一（后续候选）。
+
+**状态**：Accepted。
 
 ---
 

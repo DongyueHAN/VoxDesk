@@ -47,7 +47,7 @@
 | C4 | Context, Containers, Components, Code | C4 架构模型（上下文/容器/组件/代码） | 架构图分层 |
 | SSE | Server-Sent Events | 服务器发送事件 | P2 流式文字输出方案 |
 | RAG | Retrieval-Augmented Generation | 检索增强生成 | P3 记忆/知识扩展 |
-| ADR | Architecture Decision Record | 架构决策记录 | `docs/DECISIONS.md` |
+| ADR | Architecture Decision Record | 架构决策记录 | 规范区 `docs/system/docs/adr/`、实现区 `docs/impl/DECISIONS.md`（两套独立编号，消歧见统一索引 `docs/system/docs/adr/INDEX.md`） |
 | SSRF | Server-Side Request Forgery | 服务端请求伪造 | `web_fetch` 需要防护的风险 |
 
 ### Web / 数据
@@ -59,5 +59,19 @@
 | JSON | JavaScript Object Notation | JavaScript 对象表示法 | 会话文件格式 |
 | UUID | Universally Unique Identifier | 通用唯一识别码 | 会话文件名 |
 | UI | User Interface | 用户界面 | 浏览器对话界面 |
+
+### 架构迭代（2026-12-05 增补）
+
+| 术语 | 英文 | 项目中的含义 |
+| --- | --- | --- |
+| 模块职责 | module responsibility | 一个模块对外暴露的小接口背后承担的行为；对照分层（`CMP-`）与工作包（`WP`），一个模块职责对应且只对应一个分层/工作包 |
+| Provider seam | provider abstraction seam | `ASRProvider` / `LLMProvider` / `TTSProvider` 三个抽象接口；模型作为 adapter 在其后切换（规范 `ADR-0005`、`IF-08` 已要求） |
+| adapter | adapter | 在 seam 上满足接口的具体实现（一个模型/运行时）；一个 adapter = 假想 seam，两个 = 真 seam |
+| seam | seam | 不改其内部就能替换行为的位置，即模块接口所在处（避免用"边界/boundary"） |
+| 深 / 浅模块 | deep / shallow module | 深 = 小接口背后大行为；浅 = 接口复杂度≈实现。判据：deletion test（删掉它复杂度是集中还是只是搬家） |
+| 加深机会 | deepening opportunity | 把浅模块变深的重构候选；`improve-codebase-architecture` 勘察产出 |
+| 原地改（A） | deepen in place | 在现有 seam 上加深模块 + 按契约补未实现，不推翻分层/骨架（本轮方向，见实现 `ADR-0011`） |
+| 重开（B） | rewrite | 按规范契约新建实现、旧线保活到替换验证（本轮否决） |
+| 未接线内核 | disconnected kernel | 已建且有测试、但未接进 HTTP/对话主链路的模块（`kb.py` / `memory.py`） |
 
 > 战队名（BLG、DK、T1、KC）不是通用缩写；答辩演示中出现的 LPL/LCK/BO5/S16 属于电竞语境，不应写进工程术语。

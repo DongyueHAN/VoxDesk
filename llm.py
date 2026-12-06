@@ -1,8 +1,9 @@
-"""DeepSeek Chat 客户端：单轮 transport（OpenAI-compatible，非流式）。
+"""DeepSeek Chat 客户端：**纯单轮 transport**（OpenAI-compatible，非流式）。
 
-ticket 04（LLM expand）起本模块缩为 **transport**：≤3 轮工具循环的唯一
-共享实现在 `providers.run_tool_loop`（ADR-0012，写一次、模型无关）；
-`complete_with_tools` 是兼容 wrapper（委托共享循环，ticket 05 contract 删除）。
+ticket 04（LLM expand）起本模块缩为 transport；ticket 05（contract）删除
+`complete_with_tools` 兼容 wrapper 与 `AgentReply`——≤3 轮工具循环的
+**唯一实现**在 `providers.run_tool_loop`（ADR-0012，写一次、模型无关），
+本模块只剩 `DeepSeekChat.chat` / `ChatReply` / `DeepSeekError` / `get_api_key`。
 
 模型默认 `deepseek-flash`（官方版本 DeepSeek-V4.1-Flash-1017；`deepseek-v4.1`
 不是 API 接受的模型 ID）。不注入当前时间，实时信息由模型调用工具获得。
@@ -43,17 +44,6 @@ class ChatReply:
     tool_calls: list[dict] = field(default_factory=list)
     first_token_ms: float | None = None
     total_ms: float = 0.0
-    model: str = DEFAULT_MODEL
-    usage: dict | None = None
-
-
-@dataclass
-class AgentReply:
-    text: str
-    sources: list[dict] = field(default_factory=list)
-    tool_rounds: int = 0
-    first_token_ms: float | None = None
-    llm_ms: float = 0.0
     model: str = DEFAULT_MODEL
     usage: dict | None = None
 
@@ -156,51 +146,4 @@ class DeepSeekChat:
             total_ms=total_ms,
             model=data.get("model", self.model),
             usage=data.get("usage"),
-        )
-
-    # ------------------------------------------------------------------ 工具循环（兼容 wrapper）
-
-    def complete_with_tools(
-        self,
-        messages: list[dict],
-        *,
-        tools: list[dict] | None = None,
-        execute_tool=None,
-        max_rounds: int = 3,
-        max_tokens: int = 900,
-    ) -> AgentReply:
-        """兼容 wrapper（expand–contract；**ticket 05 删除**）。
-
-        ≤3 轮工具循环的**唯一共享实现**在 `providers.run_tool_loop`
-        （ADR-0012：循环写一次、模型无关，内部 seam = 单轮 transport）。
-        本方法只做三件事：旧签名（execute_tool callable + schemas 列表）
-        适配到 `ToolExecutor` port；`LLMError` 翻回 `DeepSeekError` 保旧
-        错误契约；`Reply` 映射回 `AgentReply`。不自带循环体。
-
-        `execute_tool(name, arguments) -> (content: str, sources: list[dict])`
-        """
-        if execute_tool is None:
-            raise ValueError("execute_tool 不能为空")
-
-        import providers  # noqa: PLC0415 - 懒 import，transport 模块保持轻、避免环
-
-        executor = providers.CallableTools(execute_tool, schemas=tools)
-        try:
-            reply = providers.run_tool_loop(
-                self,
-                messages,
-                tools=executor,
-                max_rounds=max_rounds,
-                max_tokens=max_tokens,
-            )
-        except providers.LLMError as exc:
-            raise DeepSeekError(str(exc)) from exc
-        return AgentReply(
-            text=reply.text,
-            sources=reply.sources,
-            tool_rounds=reply.tool_rounds,
-            first_token_ms=reply.first_token_ms,
-            llm_ms=reply.llm_ms,
-            model=reply.model,
-            usage=reply.usage,
         )

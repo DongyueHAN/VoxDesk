@@ -2,8 +2,9 @@
 
 测试面 = 接口（ADR-0012）：FakeTTS（silent WAV、记 signature）跨 seam 注入，
 验证 synth_wav 只依赖 `signature`/`voices()`/`synth(text, out_path)`，
-`_tts_lock` 留在 voice_app 串行化非线程安全引擎，WAV 边界（只产文件不播），
-以及 expand–contract 兼容期的懒工厂兜底（ticket 05 才删）。
+`_tts_lock` 留在 voice_app 串行化非线程安全引擎，WAV 边界（只产文件不播）。
+ticket 05 contract：懒工厂已删——未注入 → NullTTS fail-fast
+（ProviderNotConfigured），模块级 set_tts 是 AvatarSink 式注入点。
 
 stdlib unittest + 临时目录（仿 test_kb / test_memory prior art），
 不接真模型、不发网络请求。
@@ -28,8 +29,10 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
+import providers  # noqa: E402
 import store  # noqa: E402
 import voice_app  # noqa: E402
+from providers import NullTTS, ProviderNotConfigured  # noqa: E402
 
 
 class FakeTTS:
@@ -112,12 +115,10 @@ class SynthThroughSeamTests(SeamCase):
             self.assertEqual(wav_file.getframerate(), 22050)
             self.assertGreater(wav_file.getnframes(), 0)
 
-    def test_injected_engine_never_constructs_concrete_piper(self) -> None:
-        def _no_piper(*a, **k):  # pragma: no cover - 触发即失败
-            raise AssertionError("注入后不应再构造具体 PiperEngine")
-
-        with mock.patch.object(voice_app, "PiperEngine", _no_piper):
-            self.app.synth_wav("你好")
+    def test_injected_engine_used_and_no_concrete_piper_import(self) -> None:
+        # contract（ticket 05）：voice_app 不再 import 具体 PiperEngine
+        self.assertFalse(hasattr(voice_app, "PiperEngine"))
+        self.app.synth_wav("你好")
         self.assertIs(self.app.tts(), self.tts)
 
     def test_signature_exposed_and_stable_through_seam(self) -> None:
@@ -142,7 +143,7 @@ class SynthThroughSeamTests(SeamCase):
         self.tts.error = RuntimeError("engine down")
         with self.assertRaises(RuntimeError):
             self.app.synth_wav("你好")
-        # chat 层"TTS 失败不丢文本"由特征化测试覆盖
+        # chat 层"TTS 失败不丢文本"由 test_chat_orchestration 覆盖
 
 
 class SerializationTests(SeamCase):
@@ -167,35 +168,39 @@ class SerializationTests(SeamCase):
         self.assertEqual(len(list(self.out.glob("*.wav"))), 8)
 
 
-class LazyFallbackTests(unittest.TestCase):
-    """expand–contract 兼容期：不注入时懒工厂仍工作（ticket 05 才删）。"""
+class NullAndModuleSetterTests(unittest.TestCase):
+    """contract（ticket 05）：未注入 → NullTTS fail-fast；模块 setter 注入。"""
 
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        base = Path(self._tmp.name)
-        self.out = base / "out"
-        self.out.mkdir()
-        self.tts = FakeTTS()
-        self._patches = [
-            mock.patch.object(voice_app, "PiperEngine", lambda *a, **k: self.tts),
-            mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
-        ]
-        for p in self._patches:
-            p.start()
-        self.app = voice_app.VoiceApp()  # 不注入 → 走懒工厂
-        self.app.store = store.ConversationStore(base / "chats", base / "archive")
+    def test_uninjected_tts_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(voice_app.paths, "OUT_DIR", base / "out"):
+                app = voice_app.VoiceApp()  # 不注入 → NullTTS（不再懒构造 Piper）
+                app.store = store.ConversationStore(base / "chats", base / "archive")
+                self.assertIsInstance(app.tts(), NullTTS)
+                self.assertFalse(app.status()["tts_loaded"])
+                with self.assertRaises(ProviderNotConfigured):
+                    app.synth_wav("你好")
 
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_lazy_factory_still_returns_engine_via_seam(self) -> None:
-        self.assertIs(self.app.tts(), self.tts)
-        name, ms = self.app.synth_wav("你好")
-        self.assertTrue((self.out / name).exists())
-        self.assertGreaterEqual(ms, 0.0)
-        self.assertEqual(self.tts.calls[0][0], "你好")
+    def test_module_setter_follows_avatar_sink_pattern(self) -> None:
+        original = providers.get_tts()
+        self.assertIsInstance(original, NullTTS)
+        fake = FakeTTS()
+        try:
+            providers.set_tts(fake)
+            self.assertIs(providers.get_tts(), fake)
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                out = base / "out"
+                out.mkdir()
+                with mock.patch.object(voice_app.paths, "OUT_DIR", out):
+                    app = voice_app.VoiceApp()  # 构造器不注入 → 模块 getter
+                    app.store = store.ConversationStore(base / "chats", base / "archive")
+                    self.assertIs(app.tts(), fake)
+                    name, _ms = app.synth_wav("你好")
+                    self.assertTrue((out / name).exists())
+        finally:
+            providers.set_tts(original)
 
 
 class CompositionRootTests(unittest.TestCase):

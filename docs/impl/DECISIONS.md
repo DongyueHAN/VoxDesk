@@ -18,7 +18,7 @@
 | ADR-0009 | 知识库：JSON 索引 + CJK 双字 + BM25 | Accepted（内核） | 零新依赖；召回待实测 |
 | ADR-0010 | 长期记忆：两层分离 + 时间衰减遗忘 | Accepted（内核） | 偏好常驻、情景按时间检索；抽取待 P3 |
 | ADR-0011 | 架构迭代走 A（原地加深），首个候选 Provider seam；不重开 | Accepted | 保住演示与内核；模型切换经 Provider seam 增量满足 |
-| ADR-0012 | Provider seam hybrid 形状（单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine） | Accepted | 换模型只动 transport adapter；8 硬约束保留 |
+| ADR-0012 | Provider seam hybrid 形状（单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine） | Accepted（已落地） | 换模型只动 transport adapter；8 硬约束保留；tickets 01–05 完成 expand–contract |
 
 ---
 
@@ -334,7 +334,8 @@ P3 再做：LLM 结构化抽取、`profile/*.md` 定义层、注入 `voice_app.c
 - **负面**：迁移 `complete_with_tools` 循环进共享 LLM 实现、`llm.py` 缩为 transport；引用 `complete_with_tools` 的脚本需跟随。
 - **风险**：内部 seam 须保持 transport 模型无关（OpenAI-compatible，`IF-08`）；prefactor 是 guard 非可选；`_asr_lock` 移入 adapter 属 locality 改进（`_tts_lock` 仍字面保留）。
 
-**状态**：Accepted。
+**状态**：Accepted；**已落地**（2026-12-06，tickets 01–05：prefactor → TTS/ASR/LLM expand → contract）。
+contract（ticket 05）后：`voice_app` 无具体模型 import、懒工厂/`llm()` 已删，未注入 → Null fail-fast（`ProviderNotConfigured`，含新增 `NullTTS`/`NullTools` + `get_tts()/set_tts()`/`get_tools()/set_tools()`）；`llm.complete_with_tools` wrapper 与 `LegacyChatLLM`/`CallableTools` 兼容 adapter 已删，`llm.py` 纯单轮 transport、编排直接用 `Reply`（`AgentReply` 删）；`server.app()` 唯一组合根；`/api/chat`、`/api/asr` 响应形状与 400/502 映射不变（API.md 无需改）；163 项单测绿 + 端口 8805 冒烟（见 STATUS §5）。
 
 ---
 

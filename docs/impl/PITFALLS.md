@@ -86,7 +86,9 @@
 | 47 | 陪伴模式响应 `emotion=positive/negative`，但形象帧永远是 neutral | 分类器词表（positive/negative/neutral）与 `avatar.EMOTIONS`（neutral/happy/confused/angry/surprised）不一致，`avatar.emit` 把未知值归一成 neutral | ticket 01 特征化测试已钉死现状（行为保持，不修）；词表统一属加深候选 #5，接线时加映射并同步更新测试 | Web |
 | 48 | 组合根构造 adapter 时急切加载模型 → 缺模型时 `app()` 直接抛错、`/api/health` 的 `asr_loaded` 语义漂移 | 原 `voice_app.asr()` 是懒工厂：`StreamingASR` 首次 transcribe/warmup 才构造 | adapter 构造不得加载模型（`SherpaASR` 首次 transcribe/`load()` 才懒构造引擎）；缺模型时 `app()`/health 照常（`asr_loaded=false`），加载失败只在 warmup/首次识别（ticket 03 实测，端口 8803） | Web |
 | 49 | 组合根急切构造 `DeepSeekChat` → 缺 API key 时 `app()` 直接抛错、`/api/health` 挂掉 | `DeepSeekChat.__init__` 缺 key 即 raise；原 `voice_app.llm()` 是懒工厂（首次使用才构造） | `DeepSeekLLM` adapter 构造不构造 transport，首次 `complete()` 才懒构造；缺 key 时 `app()`/health 照常（`api_key=false`、`model=null`），失败只在首次对话（`LLMError` 包 `DeepSeekError`，502 映射保留；ticket 04 单测 + 端口 8804 冒烟） | Web |
-| 50 | 每个 LLM adapter 各写一份工具循环 → 换模型重写循环、预算/回填语义漂移 | 循环折叠进 adapter 是 ADR-0012 否决的方案①②③ | ≤3 轮循环唯一实现在 `providers.run_tool_loop`（内部 seam = 单轮 transport）；`llm.complete_with_tools` 只是委托 wrapper（ticket 05 删）；新 adapter（Ollama 等）只实现 `ChatTransport.chat`，不碰循环 | Web |
+| 50 | 每个 LLM adapter 各写一份工具循环 → 换模型重写循环、预算/回填语义漂移 | 循环折叠进 adapter 是 ADR-0012 否决的方案①②③ | ≤3 轮循环唯一实现在 `providers.run_tool_loop`（内部 seam = 单轮 transport）；`llm.complete_with_tools` 兼容 wrapper 已删（ticket 05），`llm.py` 纯 transport；新 adapter（Ollama 等）只实现 `ChatTransport.chat`，不碰循环 | Web |
+| 51 | contract 后脚本/测试直接 `VoiceApp()` 不注入 → 调用即 `ProviderNotConfigured`（不再静默懒兜底） | ticket 05 删了 `tts()/asr()/llm_provider()/tools()` 的懒工厂与具体模型 import；未注入落到 `providers` 模块 Null 默认 | 构造点唯一 = 组合根 `server.app()`；脚本/测试要么构造器注入 fake/adapter，要么 `providers.set_*()`（AvatarSink 范式）；fail-fast 是故意行为，不是 bug | Web |
+| 52 | 陪伴模式下 fake LLM 的调用记录里"第二问"不见了/历史断言错位 | emotion 分类与回答**共用同一 `complete` 入口**（tools=None、max_tokens=8），调用交错 | 断言历史/回答调用时按 `tools is not None`（或 max_tokens）过滤，别按调用序号硬取（ticket 05 编排测试实测） | Web |
 
 ## 快速自检顺序
 

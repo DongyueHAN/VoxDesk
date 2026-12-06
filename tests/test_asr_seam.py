@@ -5,8 +5,9 @@ PCM16 入口）跨 seam 注入，验证 transcribe 只依赖 `transcribe(bytes) 
 Transcript`；SherpaASR adapter 的守卫（偶数长/0.1–30s → ASRError，是
 ValueError，server 400 映射保留）、解码（float32/32768）、`_asr_lock`
 串行化（已移入 adapter）、懒加载时序（构造不加载，首次 transcribe/load
-才构造引擎；缺模型只在加载时报错）；以及 expand–contract 兼容期的懒兜底
-（ticket 05 才删）与组合根注入。
+才构造引擎；缺模型只在加载时报错）与组合根注入。
+ticket 05 contract：懒兜底已删——未注入 → NullASR fail-fast
+（ProviderNotConfigured），模块级 set_asr 是 AvatarSink 式注入点。
 
 stdlib unittest + 临时目录（仿 test_tts_seam prior art），
 不接真模型、不发网络请求。
@@ -156,12 +157,10 @@ class TranscribeThroughSeamTests(SeamCase):
         self.app.transcribe(pcm)
         self.assertEqual(self.asr.calls, [pcm])  # 编排不再解码/截断
 
-    def test_injected_provider_used_no_concrete_streaming_asr(self) -> None:
-        def _no_asr(*a, **k):  # pragma: no cover - 触发即失败
-            raise AssertionError("注入后不应再构造具体 StreamingASR")
-
-        with mock.patch.object(voice_app, "StreamingASR", _no_asr):
-            self.app.transcribe(PCM_1S)
+    def test_injected_provider_used_and_no_concrete_streaming_asr_import(self) -> None:
+        # contract（ticket 05）：voice_app 不再 import 具体 StreamingASR
+        self.assertFalse(hasattr(voice_app, "StreamingASR"))
+        self.app.transcribe(PCM_1S)
         self.assertIs(self.app.asr(), self.asr)
 
     def test_asr_error_is_value_error_keeps_server_400_mapping(self) -> None:
@@ -334,57 +333,23 @@ class SherpaLazyLoadTests(unittest.TestCase):
             asr.load()
 
 
-class LazyFallbackTests(unittest.TestCase):
-    """expand–contract 兼容期：不注入时懒兜底仍工作（ticket 05 才删）。"""
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        base = Path(self._tmp.name)
-        self.out = base / "out"
-        self.out.mkdir()
-        self.engine = FakeEngine()
-        self.factory_args: list = []
-
-        def fake_streaming_asr(*a, **k):
-            self.factory_args.append((a, k))
-            return self.engine
-
-        self._patches = [
-            mock.patch.object(voice_app, "StreamingASR", fake_streaming_asr),
-            mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
-        ]
-        for p in self._patches:
-            p.start()
-        self.app = voice_app.VoiceApp()  # 不注入 → 走懒兜底
-        self.app.store = store.ConversationStore(base / "chats", base / "archive")
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_lazy_fallback_constructs_sherpa_adapter_on_first_use(self) -> None:
-        self.assertFalse(self.app.status()["asr_loaded"])
-        self.assertEqual(self.factory_args, [])  # 构造 VoiceApp 不加载模型
-        result = self.app.transcribe(PCM_1S)
-        self.assertEqual(result["text"], "你好")
-        self.assertEqual(set(result), {"text", "asr_ms", "first_char_ms", "audio_s"})
-        self.assertIsInstance(self.app.asr(), SherpaASR)
-        self.assertEqual(len(self.factory_args), 1)  # 首次 transcribe 才构造引擎
-        self.assertTrue(self.app.status()["asr_loaded"])
-
-    def test_lazy_fallback_warmup_loads_engine(self) -> None:
-        self.app._tts = FakeTTS()
-        warm = self.app.warmup()
-        self.assertGreaterEqual(warm["asr_ms"], 0.0)
-        self.assertEqual(len(self.factory_args), 1)
-        self.assertTrue(self.app.status()["asr_loaded"])
-
-
 class NullAndModuleSetterTests(unittest.TestCase):
+    """contract（ticket 05）：未注入 → NullASR fail-fast；模块 setter 注入。"""
+
     def test_null_asr_fails_fast(self) -> None:
         with self.assertRaises(ProviderNotConfigured):
             NullASR().transcribe(PCM_1S)
+
+    def test_uninjected_orchestration_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(voice_app.paths, "OUT_DIR", base / "out"):
+                app = voice_app.VoiceApp()  # 不注入 → NullASR（不再懒构造 SherpaASR）
+                app.store = store.ConversationStore(base / "chats", base / "archive")
+                self.assertIsInstance(app.asr(), NullASR)
+                self.assertFalse(app.status()["asr_loaded"])
+                with self.assertRaises(ProviderNotConfigured):
+                    app.transcribe(PCM_1S)
 
     def test_module_setter_follows_avatar_sink_pattern(self) -> None:
         original = providers.get_asr()
@@ -393,6 +358,15 @@ class NullAndModuleSetterTests(unittest.TestCase):
         try:
             providers.set_asr(fake)
             self.assertIs(providers.get_asr(), fake)
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                with mock.patch.object(voice_app.paths, "OUT_DIR", base / "out"):
+                    app = voice_app.VoiceApp()  # 构造器不注入 → 模块 getter
+                    app.store = store.ConversationStore(base / "chats", base / "archive")
+                    result = app.transcribe(PCM_1S)
+                    self.assertEqual(result["text"], "你好")
+                    self.assertEqual(set(result), {"text", "asr_ms", "first_char_ms", "audio_s"})
+                    self.assertEqual(len(fake.calls), 1)
         finally:
             providers.set_asr(original)
 

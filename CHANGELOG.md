@@ -43,6 +43,8 @@
 - **`tests/test_asr_seam.py`**：26 项 seam 测试（FakeASR scripted Transcript、守卫/解码/并发/懒加载/懒兜底/组合根/缺模型路径）
 - **`providers.py` LLM 切片**（实现 `ADR-0012`，ticket 04 expand）：`LLMProvider` Protocol（单外部入口 `complete(messages, *, tools, max_rounds=3, max_tokens=900, temperature=0.7) -> Reply`）+ frozen `Reply`（text/sources/tool_rounds/model/usage/llm_ms/first_token_ms 可空=流式预留）+ `ToolExecutor` port（execute+schemas）+ **共享 ≤3 轮工具循环 `run_tool_loop`（写一次、模型无关；内部 seam = 单轮 OpenAI-compatible transport）** + `DeepSeekLLM`/`SearchTools` adapter + `NullLLM`/`LLMError`（翻译 `DeepSeekError`，502 映射保留）+ `get_llm()/set_llm()`
 - **`tests/test_llm_seam.py`**：41 项 seam 测试（ScriptedTransport 多轮 tool_call→final、ScriptedLLM/FakeTools 跨 seam、≤3 预算/强制 no-tool 末轮/异常回填/截断 12000/来源去重、emotion 复用 complete(max_tokens=8)、懒构造缺 key 路径、组合根注入）
+- **`tests/test_chat_orchestration.py`**：27 项 seam 编排测试（ticket 05，取代临时特征化 23 项，replace-don't-layer）——ScriptedLLM/FakeTools/FakeTTS/FakeASR 全部经 Provider 接口注入，断言响应 dict/落盘/rollback/emotion 兜底/TTS 失败不丢文本/web 分叉/409/413/avatar 旁路 + contract 面（未注入 Null fail-fast、模块 setter、voice_app 无具体模型 import、web=True 经真共享循环端到端）
+- `providers.py` 补 `NullTTS`/`NullTools` + `get_tts()/set_tts()`/`get_tools()/set_tools()`（AvatarSink 范式；ticket 05 contract，未注入 fail-fast `ProviderNotConfigured`）
 
 ### Changed
 
@@ -56,6 +58,13 @@
 - `AGENTS.md` §2/§6、`README.md` 文档顺序、`DEVELOPING.md` §9 登记 `API.md`
 - 发布流程改为以本仓主仓库 + GitHub Desktop 为准
 - 明确 `web_fetch` SSRF、鉴权、CI、依赖锁定等待办
+- **Provider seam contract（ticket 05，ADR-0012 落地收尾）**：`voice_app` 删 `tts()/asr()/llm_provider()/tools()` 懒兜底与旧 `llm()` 工厂，删具体模型 import（`PiperEngine`/`StreamingASR`/`DeepSeekChat`）——编排只依赖 Provider 抽象；未注入 → Null fail-fast（`ProviderNotConfigured`）；`server.app()` 唯一组合根（TTS `make_engine(warmup=False)`/`SherpaASR`/`DeepSeekLLM`/`SearchTools`，懒加载/缺 key/缺模型语义保持）；`_tts_lock` 留 `synth_wav`（硬约束 3）、`_asr_lock` 在 `SherpaASR`；`/api/chat`、`/api/asr` 响应形状与 400/502 映射**不变**（API.md 无需改）；163 项单测绿 + 端口 8805 全冒烟（数字见 STATUS §5；浏览器/CDP/热键/真麦克风未验证）
+- `llm.py` 缩为**纯单轮 transport**（`DeepSeekChat.chat`/`ChatReply`/`DeepSeekError`/`get_api_key`）；编排直接用 seam 的 frozen `Reply`；文档同步：ARCHITECTURE（seam 注入/锁位置）、STATUS（能力 18 + 数字）、PITFALLS（#50 更新、#51/#52 新增）、DECISIONS（ADR-0012 Accepted·已落地）
+
+### Removed
+
+- `llm.complete_with_tools` 兼容 wrapper 与 `AgentReply`；`providers.LegacyChatLLM`/`CallableTools` 兼容 adapter（expand–contract 的旧路径，ticket 05）
+- `tests/test_chat_characterization.py`（23 项临时特征化测试，monkeypatch 具体模型；由 `test_chat_orchestration.py` 27 项 seam 编排测试取代）；seam 测试中的懒兜底用例同步替换为 Null fail-fast/模块 setter 用例
 
 ### Known issues
 

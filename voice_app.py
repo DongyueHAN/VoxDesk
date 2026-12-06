@@ -1,4 +1,10 @@
-"""Web 版语音对话编排：ASR → 多轮 DeepSeek（工具）→ 可选 Piper TTS。"""
+"""Web 版语音对话编排：ASR → LLM（共享工具循环）→ 可选 TTS。
+
+**只依赖 Provider 抽象**（ADR-0012，ticket 05 contract）：本模块不 import
+任何具体模型类（PiperEngine/StreamingASR/DeepSeekChat）；adapter 由组合根
+`server.app()` 构造注入，未注入时经 `providers` 模块 getter 落到 Null，
+调用即 fail-fast（`ProviderNotConfigured`）。
+"""
 
 from __future__ import annotations
 
@@ -9,23 +15,20 @@ import uuid
 
 import avatar  # IF-10 形象驱动（旁路）
 import paths
+import providers
 
 paths.install_sys_path()
 
-from llm import AgentReply, DeepSeekChat, get_api_key  # noqa: E402
+from llm import get_api_key  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
     ASRProvider,
-    LegacyChatLLM,
     LLMProvider,
-    SearchTools,
-    SherpaASR,
+    Reply,
     ToolExecutor,
 )
-from search import DeepSeekSearch  # noqa: E402
 from store import ConversationStore  # noqa: E402
-from voxdesk_audio import StreamingASR  # noqa: E402  （懒兜底工厂用；ticket 05 删）
-from voxdesk_tts import PiperEngine, TTSEngine  # noqa: E402
+from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体引擎不在此 import）
 
 MAX_TEXT_CHARS = 4000
 HISTORY_MESSAGES = 20
@@ -57,26 +60,24 @@ class VoiceApp:
         llm_provider: LLMProvider | None = None,
         tools: ToolExecutor | None = None,
     ) -> None:
-        """tts_engine：经 TTS seam（= `TTSEngine` Protocol）注入的 adapter，
-        由组合根 `server.app()` 用 `make_engine` 构造（ADR-0012）。
-        asr_provider：经 ASR seam（= `ASRProvider` Protocol）注入的 adapter，
-        组合根构造 `SherpaASR`（ticket 03）；解码/守卫/锁/计时都在 adapter 内。
-        llm_provider：经 LLM seam（= `LLMProvider` Protocol）注入的 adapter，
-        组合根构造 `DeepSeekLLM`（ticket 04）；≤3 轮工具循环在共享实现
-        `providers.run_tool_loop`（写一次），adapter 只做单轮 transport。
-        tools：经 `ToolExecutor` port 注入的工具 adapter（组合根构造
-        `SearchTools`）；web=True 时传给 `complete`。
+        """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
+
+        tts_engine：TTS seam（= `TTSEngine` Protocol），组合根 `server.app()`
+        用 `make_engine` 构造。asr_provider：ASR seam（= `ASRProvider`
+        Protocol），组合根构造 `SherpaASR`；解码/守卫/锁/计时都在 adapter 内。
+        llm_provider：LLM seam（= `LLMProvider` Protocol），组合根构造
+        `DeepSeekLLM`；≤3 轮工具循环在共享实现 `providers.run_tool_loop`
+        （写一次），adapter 只做单轮 transport。tools：`ToolExecutor` port，
+        组合根构造 `SearchTools`；web=True 时传给 `complete`。
 
         不变式：**TTS 引擎非线程安全，调用方串行化**——`_tts_lock` 留在
         `synth_wav`/`warmup`，引擎自身不保证并发安全。ASR 的 `_asr_lock`
         已移入 `SherpaASR` adapter（locality），编排不再持 ASR 锁。
-        expand–contract：不注入时 `tts()`/`asr()`/`llm_provider()`/`tools()`
-        懒兜底（ticket 05 才删除）。
+        **未注入 → Null**（经 `providers` 模块 getter，AvatarSink 范式），
+        调用即 fail-fast `ProviderNotConfigured`；编排不自建任何具体模型。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
-        self.search = DeepSeekSearch()
-        self._llm: DeepSeekChat | None = None
         self._asr_provider: ASRProvider | None = asr_provider
         self._llm_provider: LLMProvider | None = llm_provider
         self._tools: ToolExecutor | None = tools
@@ -105,36 +106,24 @@ class VoiceApp:
 
         解码/守卫/`_asr_lock`/计时都在 adapter 内（ADR-0012，locality）；
         16k 单声道 PCM16 入口假设由 adapter 校验，重采样留客户端 app.js。
-        expand–contract 兼容期：未注入时懒构造 `SherpaASR` 兜底（引擎仍经
-        本模块的 `StreamingASR` 工厂、首次使用才加载，保原懒加载时序与
-        旧调用方/测试绿）；删懒兜底与具体 import 属 ticket 05（contract）。
+        未注入 → `providers.get_asr()`（默认 NullASR，调用即
+        `ProviderNotConfigured`）；具体 `SherpaASR` 只由组合根构造。
         """
-        if self._asr_provider is None:
-            self._asr_provider = SherpaASR(
-                engine_factory=lambda: StreamingASR(paths.ASR_MODEL_DIR)
-            )
-        return self._asr_provider
+        if self._asr_provider is not None:
+            return self._asr_provider
+        return providers.get_asr()
 
     def tts(self) -> TTSEngine:
         """TTS seam = `TTSEngine` Protocol（`signature`/`voices()`/`synth(text, out_path)`）。
 
         不变式：**引擎非线程安全，调用方串行化**（`synth_wav` 持 `_tts_lock`）。
         WAV 边界：`synth` 只产出文件路径，服务端不播放。
-        expand–contract 兼容期：未注入时仍走懒工厂构造具体 `PiperEngine`，
-        保旧调用方/测试绿；删懒工厂与具体 import 属 ticket 05（contract）。
+        未注入 → `providers.get_tts()`（默认 NullTTS，调用即
+        `ProviderNotConfigured`）；具体引擎只由组合根 `make_engine` 构造。
         """
-        if self._tts is None:
-            self._tts = PiperEngine(paths.PIPER_MODEL, warmup=True)
-        return self._tts
-
-    def llm(self) -> DeepSeekChat:
-        """旧懒工厂（expand–contract 兼容兜底用；ticket 05 删）。
-
-        构造时序原样：首次使用才构造 `DeepSeekChat`，缺 key 在此 raise。
-        """
-        if self._llm is None:
-            self._llm = DeepSeekChat()
-        return self._llm
+        if self._tts is not None:
+            return self._tts
+        return providers.get_tts()
 
     def llm_provider(self) -> LLMProvider:
         """LLM seam = `LLMProvider` Protocol（`complete(messages, *, tools, ...) -> Reply`）。
@@ -142,22 +131,22 @@ class VoiceApp:
         ≤3 轮工具循环在共享实现 `providers.run_tool_loop`（写一次，
         ADR-0012）；`DeepSeekLLM` adapter 只做单轮 transport + 错误翻译，
         且懒构造（缺 key 时构造/health 不报错，首次 complete 才失败）。
-        expand–contract 兼容期：未注入时用 `LegacyChatLLM` 懒包旧 `llm()`
-        对象兜底（保旧错误语义与特征化测试绿）；删兜底属 ticket 05。
+        未注入 → `providers.get_llm()`（默认 NullLLM，调用即
+        `ProviderNotConfigured`）；具体 adapter 只由组合根构造。
         """
-        if self._llm_provider is None:
-            self._llm_provider = LegacyChatLLM(self.llm())
-        return self._llm_provider
+        if self._llm_provider is not None:
+            return self._llm_provider
+        return providers.get_llm()
 
     def tools(self) -> ToolExecutor:
         """ToolExecutor seam：web=True 的工具执行经此 port（search adapter）。
 
-        expand–contract 兼容期：未注入时懒包 `self.search` 兜底
-        （ticket 05 删）。
+        未注入 → `providers.get_tools()`（默认 NullTools，调用即
+        `ProviderNotConfigured`）；具体 `SearchTools` 只由组合根构造。
         """
-        if self._tools is None:
-            self._tools = SearchTools(self.search)
-        return self._tools
+        if self._tools is not None:
+            return self._tools
+        return providers.get_tools()
 
     # ------------------------------------------------------------------ ASR
 
@@ -204,7 +193,7 @@ class VoiceApp:
         try:
             self.store.capacity_guard(conversation_id)
             messages = self._build_messages(chat, mode=mode, text=text, web=web)
-            agent, llm_ms = self._answer(messages, web=web)
+            reply, llm_ms = self._answer(messages, web=web)
         except Exception:
             if created_new:
                 try:
@@ -213,21 +202,21 @@ class VoiceApp:
                     pass
             raise
 
-        emotion, emotion_ms = self._express(agent.text, mode=mode)
+        emotion, emotion_ms = self._express(reply.text, mode=mode)
         self._persist(
             conversation_id,
             text=text,
             source=source,
             asr_ms=asr_ms,
-            agent=agent,
+            reply=reply,
             llm_ms=llm_ms,
             emotion=emotion,
             speak=speak,
         )
-        audio, tts_ms, tts_error = self._speak(agent.text, speak=speak)
+        audio, tts_ms, tts_error = self._speak(reply.text, speak=speak)
         return self._assemble(
             conversation_id,
-            agent=agent,
+            reply=reply,
             llm_ms=llm_ms,
             emotion=emotion,
             emotion_ms=emotion_ms,
@@ -240,7 +229,7 @@ class VoiceApp:
 
     # ------------------------------------------------- chat 的 7 个私有步骤
     # 纯结构 prefactor（ticket 01）：行为与分解前完全一致。
-    # TTS/ASR 已经 seam 调用（ticket 02/03）；LLM seam 见 ticket 04。
+    # 四步全部经 Provider seam（ticket 02/03/04 expand，05 contract）。
 
     def _resolve_conversation(
         self, conversation_id: str, mode: str
@@ -269,28 +258,20 @@ class VoiceApp:
         messages.append({"role": "user", "content": text})
         return messages
 
-    def _answer(self, messages: list[dict], *, web: bool) -> tuple[AgentReply, float]:
+    def _answer(self, messages: list[dict], *, web: bool) -> tuple[Reply, float]:
         """经 `LLMProvider` seam 单入口：web=True 传 ToolExecutor（共享 ≤3 轮
-        工具循环）；web=False tools=None 单轮。返回 (回答, 耗时 ms)。
+        工具循环）；web=False tools=None 单轮。返回 (frozen Reply, 耗时 ms)。
 
-        `Reply` → `AgentReply` 映射，下游（_persist/_assemble）字段契约不变
-        （/api/chat 响应 dict 形状与 seam 前完全一致）。
+        ticket 05 contract：直接使用 seam 的 `Reply`（旧 `AgentReply` 映射
+        已删），下游（_persist/_assemble）字段契约不变（/api/chat 响应 dict
+        形状与 seam 前完全一致）。
         """
         t0 = time.perf_counter()
         reply = self.llm_provider().complete(
             messages, tools=self.tools() if web else None, max_rounds=3
         )
-        agent = AgentReply(
-            text=reply.text,
-            sources=reply.sources,
-            tool_rounds=reply.tool_rounds,
-            first_token_ms=reply.first_token_ms,
-            llm_ms=reply.llm_ms,
-            model=reply.model,
-            usage=reply.usage,
-        )
         llm_ms = (time.perf_counter() - t0) * 1000
-        return agent, llm_ms
+        return reply, llm_ms
 
     def _express(self, text: str, *, mode: str) -> tuple[str, float]:
         """陪伴模式语气分类（失败兜底 neutral）+ IF-10 形象旁路。返回 (emotion, 耗时 ms)。"""
@@ -318,7 +299,7 @@ class VoiceApp:
         text: str,
         source: str,
         asr_ms: float | None,
-        agent: AgentReply,
+        reply: Reply,
         llm_ms: float,
         emotion: str,
         speak: bool,
@@ -334,12 +315,12 @@ class VoiceApp:
         }
         assistant_msg = {
             "role": "assistant",
-            "text": agent.text,
-            "sources": agent.sources,
-            "tool_rounds": agent.tool_rounds,
+            "text": reply.text,
+            "sources": reply.sources,
+            "tool_rounds": reply.tool_rounds,
             "tts": bool(speak),
-            "model": agent.model,
-            "first_token_ms": agent.first_token_ms,
+            "model": reply.model,
+            "first_token_ms": reply.first_token_ms,
             "llm_ms": round(llm_ms),
             "emotion": emotion,
             "created_at": stamp,
@@ -360,7 +341,7 @@ class VoiceApp:
         self,
         conversation_id: str,
         *,
-        agent: AgentReply,
+        reply: Reply,
         llm_ms: float,
         emotion: str,
         emotion_ms: float,
@@ -373,15 +354,15 @@ class VoiceApp:
         """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。"""
         return {
             "conversation_id": conversation_id,
-            "reply": agent.text,
-            "sources": agent.sources,
+            "reply": reply.text,
+            "sources": reply.sources,
             "audio": audio,
             "tts_ms": round(tts_ms, 1),
             "tts_error": tts_error,
             "llm_ms": round(llm_ms),
-            "first_token_ms": agent.first_token_ms,
-            "tool_rounds": agent.tool_rounds,
-            "model": agent.model,
+            "first_token_ms": reply.first_token_ms,
+            "tool_rounds": reply.tool_rounds,
+            "model": reply.model,
             "emotion": emotion,
             "emotion_ms": round(emotion_ms, 1),
             "web": bool(web),
@@ -448,14 +429,13 @@ class VoiceApp:
 
     def status(self) -> dict:
         # asr_loaded 原语义 = 底层 StreamingASR 已构造（懒加载后才 True）。
-        # adapter 用可选 `loaded` 属性暴露该状态；无此能力的 provider 记 False。
-        asr_loaded = bool(getattr(self._asr_provider, "loaded", False))
-        # model 原语义 = 首次对话构造客户端后才非 None。注入的 LLM adapter
-        # 用可选 `model` 属性暴露（DeepSeekLLM 懒构造 transport 前为 None）。
-        if self._llm is not None:
-            model = self._llm.model
-        else:
-            model = getattr(self._llm_provider, "model", None)
+        # adapter 用可选 `loaded` 属性暴露该状态；无此能力的 provider（含
+        # NullASR）记 False。status 只读可选能力，不触发任何加载/构造。
+        asr_loaded = bool(getattr(self.asr(), "loaded", False))
+        # model 原语义 = 首次对话构造 transport 后才非 None。LLM adapter
+        # 用可选 `model` 属性暴露（DeepSeekLLM 懒构造 transport 前为 None；
+        # NullLLM 无此能力 → None）。
+        model = getattr(self.llm_provider(), "model", None)
         return {
             "ok": True,
             "model": model,

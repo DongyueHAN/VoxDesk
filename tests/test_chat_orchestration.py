@@ -1,14 +1,18 @@
-"""voice_app.chat 的**临时特征化测试**（characterization tests，ticket 01 prefactor）。
+"""voice_app.chat 的 **seam 编排测试**（ticket 05 contract）。
 
-目的：在分解 chat god-method 之前钉死当前外部行为（响应字段、rollback、
-emotion 兜底、TTS 失败不丢文本、web/no-web 分叉、容量守卫 409/413），
-重构前后必须同样绿。**ticket 05 会以 seam 测试取代本文件（replace-don't-layer）。**
+取代临时特征化测试 `test_chat_characterization.py`（replace-don't-layer）：
+不再 monkeypatch 任何具体模型类，全部依赖经 **Provider 接口**注入——
+`ScriptedLLM`（LLMProvider）、`FakeTools`（ToolExecutor）、`FakeTTS`
+（TTSEngine）、`FakeASR`（ASRProvider）。**接口即测试面**（ADR-0012）：
+只断言可观察行为——响应 dict、存储落盘、rollback、emotion 兜底、
+TTS 失败不丢文本、web/no-web 分叉、409/413、avatar 旁路。
 
-手法：TTS 经 `TTSEngine` seam 注入 FakeTTS（ticket 02 起不再 monkeypatch
-具体 PiperEngine）；ASR 经 `ASRProvider` seam 注入 FakeASR（ticket 03 起
-不再 monkeypatch 具体 StreamingASR）；DeepSeekChat 仍 monkeypatch 为 fake
-（LLM seam 属 ticket 04）。store 用临时目录（injectable paths，
-仿 test_kb / test_memory prior art），不接真模型、不发网络请求。
+contract 新增面：未注入 → Null fail-fast（ProviderNotConfigured）；
+模块级 setter（AvatarSink 范式）；voice_app 无具体模型 import；
+web=True 经真共享循环（DeepSeekLLM + ScriptedTransport + FakeTools）。
+
+store 用临时目录（injectable paths，仿 test_kb / test_memory prior art），
+不接真模型、不发网络请求。
 
 跑法（仓库根）：
     & 'D:\\VoxDesk\\demo\\.venv\\Scripts\\python.exe' -m unittest discover -s tests -v
@@ -30,9 +34,17 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
 
 import avatar  # noqa: E402
 import prompts  # noqa: E402
+import providers  # noqa: E402
 import store  # noqa: E402
 import voice_app  # noqa: E402
-from llm import AgentReply, ChatReply, DeepSeekError  # noqa: E402
+from llm import ChatReply  # noqa: E402
+from providers import (  # noqa: E402
+    DeepSeekLLM,
+    LLMError,
+    ProviderNotConfigured,
+    Reply,
+    Transcript,
+)
 
 RESPONSE_KEYS = {
     "conversation_id",
@@ -51,54 +63,59 @@ RESPONSE_KEYS = {
     "mode",
 }
 
+PCM_1S = b"\x00\x00" * 1600  # 1s 16k 单声道 PCM16 静音
 
-class FakeLLM:
-    """替身 DeepSeekChat：脚本化 chat / complete_with_tools，记录调用。"""
 
-    def __init__(self) -> None:
-        self.chat_calls: list[dict] = []
-        self.tool_calls: list[dict] = []
-        self.chat_script: list = []  # 每次 chat() 消费一项：ChatReply 或 Exception
-        self.default_reply = ChatReply(text="默认回答", total_ms=12.3, model="fake-model")
-        self.tool_reply: AgentReply | Exception = AgentReply(
-            text="工具回答", model="fake-model"
-        )
+class ScriptedLLM:
+    """LLMProvider fake：canned Reply（或 Exception），记录 complete 调用。"""
 
-    def chat(self, messages, *, tools=None, max_tokens=900, temperature=0.7):
-        self.chat_calls.append(
+    def __init__(self, script=None) -> None:
+        self.calls: list[dict] = []
+        self.script = list(script or [])
+        self.default = Reply(text="默认回答", model="fake-model")
+
+    def complete(self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7):
+        self.calls.append(
             {
                 "messages": messages,
                 "tools": tools,
+                "max_rounds": max_rounds,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
             }
         )
-        item = self.chat_script.pop(0) if self.chat_script else self.default_reply
+        item = self.script.pop(0) if self.script else self.default
         if isinstance(item, Exception):
             raise item
         return item
 
-    def complete_with_tools(
-        self, messages, *, tools=None, execute_tool=None, max_rounds=3, max_tokens=900
-    ):
-        self.tool_calls.append(
-            {
-                "messages": messages,
-                "tools": tools,
-                "execute_tool": execute_tool,
-                "max_rounds": max_rounds,
-                "max_tokens": max_tokens,
-            }
+
+class FakeTools:
+    """ToolExecutor fake：canned (content, sources)，记录调用。"""
+
+    def __init__(self, content="工具结果", sources=None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.content = content
+        self.sources = (
+            sources
+            if sources is not None
+            else [{"title": "t", "url": "https://example.com", "snippet": "s", "date": ""}]
         )
-        if isinstance(self.tool_reply, Exception):
-            raise self.tool_reply
-        return self.tool_reply
+        self._schemas = [{"type": "function", "function": {"name": "web_search"}}]
+
+    @property
+    def schemas(self) -> list[dict]:
+        return self._schemas
+
+    def execute(self, name: str, arguments: dict):
+        self.calls.append((name, arguments))
+        return self.content, list(self.sources)
 
 
 class FakeTTS:
-    """替身 TTSEngine（经 seam 注入）：synth 写一个假 WAV 文件；可注入异常。"""
+    """TTSEngine fake：synth 写假 WAV 文件，记录调用；可注入异常。"""
 
-    signature = "fake|chat-characterization|rate=0"
+    signature = "fake|chat-orchestration|rate=0"
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, Path]] = []
@@ -115,10 +132,43 @@ class FakeTTS:
 
 
 class FakeASR:
-    """替身 ASRProvider（经 seam 注入）：chat 链路不用它，只保证不碰真模型。"""
+    """ASRProvider fake：scripted Transcript；chat 链路不应触发。"""
 
-    def transcribe(self, pcm16: bytes):  # pragma: no cover - chat 不触发
-        raise AssertionError("chat 不应调用 ASR")
+    def __init__(self) -> None:
+        self.calls: list[bytes] = []
+        self.transcript = Transcript(text="你好", audio_s=1.0, first_char_ms=42.0, total_ms=123.4)
+
+    def transcribe(self, pcm16: bytes) -> Transcript:
+        self.calls.append(bytes(pcm16))
+        return self.transcript
+
+
+class ScriptedTransport:
+    """内部 seam fake（单轮 chat 脚本）：只给"真共享循环"编排用例用。"""
+
+    model = "scripted-model"
+
+    def __init__(self, script=None) -> None:
+        self.calls: list[dict] = []
+        self.script = list(script or [])
+        self.default = ChatReply(text="最终回答", model=self.model)
+
+    def chat(self, messages, *, tools=None, max_tokens=900, temperature=0.7):
+        self.calls.append({"messages": messages, "tools": tools})
+        item = self.script.pop(0) if self.script else self.default
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def tool_call_reply(call_id="c1", name="web_search", arguments='{"query": "now"}'):
+    return ChatReply(
+        text="",
+        tool_calls=[
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+        ],
+        model="scripted-model",
+    )
 
 
 class RecordingSink:
@@ -134,28 +184,31 @@ class RaisingSink:
         raise RuntimeError("avatar down")
 
 
-class ChatCase(unittest.TestCase):
-    """每个用例：临时 store/out 目录 + fake 模型 + 记录型 avatar sink。"""
+class OrchestrationCase(unittest.TestCase):
+    """每个用例：临时 store/out 目录 + 四个 fake 经 Provider seam 注入。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
         self.out = base / "out"
         self.out.mkdir()
-        self.llm = FakeLLM()
+        self.llm = ScriptedLLM()
+        self.tools = FakeTools()
         self.tts = FakeTTS()
         self.asr = FakeASR()
         self._patches = [
-            mock.patch.object(voice_app, "DeepSeekChat", lambda *a, **k: self.llm),
             mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
             mock.patch.dict(os.environ, {}, clear=False),
         ]
         for p in self._patches:
             p.start()
         os.environ.pop("VOXDESK_AVATAR_DEBUG", None)
-        # ticket 02：TTS 经 TTSEngine seam 注入，不再 patch 具体 PiperEngine。
-        # ticket 03：ASR 经 ASRProvider seam 注入，不再 patch 具体 StreamingASR。
-        self.app = voice_app.VoiceApp(tts_engine=self.tts, asr_provider=self.asr)
+        self.app = voice_app.VoiceApp(
+            tts_engine=self.tts,
+            asr_provider=self.asr,
+            llm_provider=self.llm,
+            tools=self.tools,
+        )
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
         self.frames: list = []
         avatar.set_sink(RecordingSink(self.frames))
@@ -176,11 +229,9 @@ class ChatCase(unittest.TestCase):
         return list(self.app.store.active_dir.glob("*.json"))
 
 
-class ResponseShapeTests(ChatCase):
+class ResponseShapeTests(OrchestrationCase):
     def test_no_web_response_fields_and_values(self) -> None:
-        self.llm.default_reply = ChatReply(
-            text="你好！", total_ms=12.3, model="fake-model", usage={"total_tokens": 5}
-        )
+        self.llm.script = [Reply(text="你好！", model="fake-model", usage={"total_tokens": 5})]
         result = self.chat(text="你好", web=False, speak=False, mode="general")
         self.assertEqual(set(result), RESPONSE_KEYS)
         self.assertEqual(result["reply"], "你好！")
@@ -201,43 +252,35 @@ class ResponseShapeTests(ChatCase):
 
     def test_no_web_sends_closed_web_system_notice(self) -> None:
         self.chat(web=False)
-        msgs = self.llm.chat_calls[0]["messages"]
+        msgs = self.llm.calls[0]["messages"]
         self.assertEqual(msgs[0], {"role": "system", "content": prompts.system_prompt("general")})
         self.assertEqual(msgs[1]["role"], "system")
         self.assertIn("联网工具已关闭", msgs[1]["content"])
         self.assertEqual(msgs[2], {"role": "user", "content": "你好"})
         self.assertEqual(len(msgs), 3)
-        self.assertEqual(self.llm.tool_calls, [])
+        self.assertIsNone(self.llm.calls[0]["tools"])
 
-    def test_web_uses_complete_with_tools_budget_3(self) -> None:
+    def test_web_passes_injected_tool_executor_with_budget_3(self) -> None:
         sources = [{"title": "t", "url": "https://example.com", "snippet": "s", "date": ""}]
-        self.llm.tool_reply = AgentReply(
-            text="带来源",
-            sources=sources,
-            tool_rounds=2,
-            first_token_ms=42.0,
-            llm_ms=99.0,
-            model="fake-model",
-            usage={"total_tokens": 7},
-        )
+        self.llm.script = [
+            Reply(text="带来源", sources=sources, tool_rounds=2, first_token_ms=42.0, model="fake-model")
+        ]
         result = self.chat(web=True)
         self.assertEqual(result["reply"], "带来源")
         self.assertEqual(result["sources"], sources)
         self.assertEqual(result["tool_rounds"], 2)
         self.assertEqual(result["first_token_ms"], 42.0)
         self.assertIs(result["web"], True)
-        self.assertEqual(self.llm.chat_calls, [])
-        call = self.llm.tool_calls[0]
-        self.assertEqual(call["tools"], prompts.TOOLS)
+        call = self.llm.calls[0]
+        self.assertIs(call["tools"], self.tools)  # 注入的 ToolExecutor 原样过 seam
         self.assertEqual(call["max_rounds"], 3)
-        self.assertEqual(call["execute_tool"], self.app.search.execute_tool)
         msgs = call["messages"]
         self.assertEqual(msgs[0], {"role": "system", "content": prompts.system_prompt("general")})
         self.assertEqual(msgs[-1], {"role": "user", "content": "你好"})
         self.assertEqual(len(msgs), 2)  # web=True 不加“联网关闭”提示
 
     def test_persisted_turn_fields(self) -> None:
-        self.llm.default_reply = ChatReply(text="回答", model="fake-model")
+        self.llm.script = [Reply(text="回答", model="fake-model")]
         result = self.chat(text="  你好  ", source="mic", asr_ms=12.6, speak=True)
         data = self.app.store.get(result["conversation_id"])
         self.assertEqual(data["title"], "你好")
@@ -271,55 +314,60 @@ class ResponseShapeTests(ChatCase):
         with self.assertRaises(ValueError):
             self.chat(text="字" * (voice_app.MAX_TEXT_CHARS + 1))
         self.assertEqual(self.active_files(), [])
-        self.assertEqual(self.llm.chat_calls, [])
+        self.assertEqual(self.llm.calls, [])
 
 
-class ConversationTests(ChatCase):
+class ConversationTests(OrchestrationCase):
     def test_existing_conversation_mode_wins_and_history_reused(self) -> None:
         cid = self.app.store.create(mode="companion")["id"]
         first = self.chat(conversation_id=cid, mode="general", web=True, text="第一问")
         self.assertEqual(first["mode"], "companion")
         self.assertEqual(
-            self.llm.tool_calls[0]["messages"][0]["content"],
-            prompts.system_prompt("companion"),
+            self.llm.calls[0]["messages"][0]["content"], prompts.system_prompt("companion")
         )
         self.chat(conversation_id=cid, web=True, text="第二问")
-        msgs = self.llm.tool_calls[1]["messages"]
+        # 陪伴模式的 emotion 分类复用同一 complete 入口（tools=None），
+        # 与回答调用交错；按 tools 过滤出 web 回答调用。
+        answer_calls = [c for c in self.llm.calls if c["tools"] is not None]
+        msgs = answer_calls[1]["messages"]
         self.assertEqual(
             [(m["role"], m.get("content")) for m in msgs],
             [
                 ("system", prompts.system_prompt("companion")),
                 ("user", "第一问"),
-                ("assistant", "工具回答"),
+                ("assistant", "默认回答"),
                 ("user", "第二问"),
             ],
         )
 
     def test_new_conversation_rollback_on_llm_error(self) -> None:
-        self.llm.tool_reply = DeepSeekError("boom")
-        with self.assertRaises(DeepSeekError):
+        self.llm.script = [LLMError("boom")]
+        with self.assertRaises(LLMError):
             self.chat(web=True)
         self.assertEqual(self.active_files(), [])
         self.assertEqual(self.frames, [])
 
-    def test_new_conversation_rollback_on_empty_no_web_reply(self) -> None:
-        self.llm.chat_script = [ChatReply(text="")]
-        with self.assertRaises(DeepSeekError):
+    def test_new_conversation_rollback_on_empty_reply_via_shared_loop(self) -> None:
+        # 真 DeepSeekLLM adapter + 脚本 transport（仍经 LLMProvider seam 注入）：
+        # 空回复由共享循环抛 LLMError，编排 rollback。
+        transport = ScriptedTransport(script=[ChatReply(text="")])
+        self.app._llm_provider = DeepSeekLLM(transport_factory=lambda: transport)
+        with self.assertRaises(LLMError):
             self.chat(web=False)
         self.assertEqual(self.active_files(), [])
 
     def test_existing_empty_conversation_also_rolled_back(self) -> None:
         cid = self.app.store.create()["id"]  # POST /api/chats 先建的空会话
-        self.llm.tool_reply = DeepSeekError("boom")
-        with self.assertRaises(DeepSeekError):
+        self.llm.script = [LLMError("boom")]
+        with self.assertRaises(LLMError):
             self.chat(conversation_id=cid, web=True)
         self.assertEqual(self.active_files(), [])
 
     def test_existing_conversation_with_history_survives_llm_error(self) -> None:
         result = self.chat(text="第一问")
         cid = result["conversation_id"]
-        self.llm.chat_script = [DeepSeekError("第二次失败")]
-        with self.assertRaises(DeepSeekError):
+        self.llm.script = [LLMError("第二次失败")]
+        with self.assertRaises(LLMError):
             self.chat(conversation_id=cid, text="第二问")
         data = self.app.store.get(cid)
         self.assertEqual(len(data["messages"]), 2)
@@ -328,18 +376,17 @@ class ConversationTests(ChatCase):
     def test_unknown_conversation_raises_not_found(self) -> None:
         with self.assertRaises(store.ChatNotFound):
             self.chat(conversation_id="0" * 32)
-        self.assertEqual(self.llm.chat_calls, [])
+        self.assertEqual(self.llm.calls, [])
 
 
-class CapacityGuardTests(ChatCase):
+class CapacityGuardTests(OrchestrationCase):
     def test_active_limit_409_before_model(self) -> None:
         for _ in range(store.MAX_ACTIVE):
             self.app.store.create()
         with self.assertRaises(store.ChatLimit) as ctx:
             self.chat()
         self.assertEqual(ctx.exception.status, 409)
-        self.assertEqual(self.llm.chat_calls, [])
-        self.assertEqual(self.llm.tool_calls, [])
+        self.assertEqual(self.llm.calls, [])
 
     def test_chat_full_413_before_model_and_no_append(self) -> None:
         cid = self.app.store.create()["id"]
@@ -352,35 +399,36 @@ class CapacityGuardTests(ChatCase):
         with self.assertRaises(store.ChatFull) as ctx:
             self.chat(conversation_id=cid)
         self.assertEqual(ctx.exception.status, 413)
-        self.assertEqual(self.llm.chat_calls, [])
+        self.assertEqual(self.llm.calls, [])
         self.assertEqual(len(self.app.store.get(cid)["messages"]), 2)
 
 
-class EmotionTests(ChatCase):
-    def test_companion_classifies_emotion_with_short_call(self) -> None:
-        self.llm.chat_script = [ChatReply(text="回答"), ChatReply(text="positive")]
+class EmotionTests(OrchestrationCase):
+    def test_companion_classifies_emotion_and_avatar_frame_normalized(self) -> None:
+        self.llm.script = [Reply(text="回答"), Reply(text="positive")]
         result = self.chat(mode="companion")
         self.assertEqual(result["emotion"], "positive")
         self.assertGreaterEqual(result["emotion_ms"], 0.0)
-        self.assertEqual(len(self.llm.chat_calls), 2)
-        classify = self.llm.chat_calls[1]
+        self.assertEqual(len(self.llm.calls), 2)
+        classify = self.llm.calls[1]
         self.assertEqual(classify["max_tokens"], 8)
         self.assertEqual(classify["temperature"], 0.0)
+        self.assertIsNone(classify["tools"])
         self.assertEqual(classify["messages"][-1], {"role": "user", "content": "回答"})
-        # 现状quirk：avatar.emit 只认 EMOTIONS(neutral/happy/...)，"positive"
+        # 现状 quirk：avatar.emit 只认 EMOTIONS(neutral/happy/...)，"positive"
         # 不在其中 → 帧里被归一成 neutral；响应 dict 仍保留 "positive"。
         # （emotion 词表统一是加深候选 #5，本票不动。）
         self.assertEqual(self.frames, [("回答", "neutral")])
 
     def test_emotion_classifier_error_falls_back_neutral(self) -> None:
-        self.llm.chat_script = [ChatReply(text="回答"), DeepSeekError("分类失败")]
+        self.llm.script = [Reply(text="回答"), LLMError("分类失败")]
         result = self.chat(mode="companion")
         self.assertEqual(result["reply"], "回答")
         self.assertEqual(result["emotion"], "neutral")
         self.assertEqual(self.frames, [("回答", "neutral")])
 
     def test_emotion_unrecognized_label_falls_back_neutral(self) -> None:
-        self.llm.chat_script = [ChatReply(text="回答"), ChatReply(text="banana")]
+        self.llm.script = [Reply(text="回答"), Reply(text="banana")]
         result = self.chat(mode="companion")
         self.assertEqual(result["emotion"], "neutral")
 
@@ -388,7 +436,7 @@ class EmotionTests(ChatCase):
         result = self.chat(mode="general")
         self.assertEqual(result["emotion"], "neutral")
         self.assertEqual(result["emotion_ms"], 0.0)
-        self.assertEqual(len(self.llm.chat_calls), 1)
+        self.assertEqual(len(self.llm.calls), 1)
 
     def test_avatar_failure_does_not_break_chat(self) -> None:
         avatar.set_sink(RaisingSink())
@@ -396,9 +444,9 @@ class EmotionTests(ChatCase):
         self.assertEqual(result["reply"], "默认回答")
 
 
-class SpeakTests(ChatCase):
+class SpeakTests(OrchestrationCase):
     def test_speak_true_synthesizes_cleaned_text_to_wav(self) -> None:
-        self.llm.default_reply = ChatReply(text="**你好**`世界`")
+        self.llm.script = [Reply(text="**你好**`世界`")]
         result = self.chat(speak=True)
         self.assertEqual(len(self.tts.calls), 1)
         spoken, path = self.tts.calls[0]
@@ -431,12 +479,64 @@ class SpeakTests(ChatCase):
         self.assertIsNone(result["tts_error"])
 
     def test_unspeakable_text_reports_tts_error_not_crash(self) -> None:
-        self.llm.default_reply = ChatReply(text="```code only```")
+        self.llm.script = [Reply(text="```code only```")]
         result = self.chat(speak=True)
         self.assertEqual(result["reply"], "```code only```")
         self.assertIsNone(result["audio"])
         self.assertEqual(result["tts_error"], "ValueError: 可朗读文本为空")
         self.assertEqual(self.tts.calls, [])
+
+
+class ContractTests(OrchestrationCase):
+    """ticket 05 contract：只依赖抽象；未注入 → Null fail-fast。"""
+
+    def test_voice_app_has_no_concrete_model_imports(self) -> None:
+        for name in ("PiperEngine", "StreamingASR", "DeepSeekChat"):
+            self.assertFalse(hasattr(voice_app, name), f"voice_app 不应再 import {name}")
+        self.assertFalse(hasattr(voice_app.VoiceApp, "llm"), "旧 llm() 懒工厂应已删除")
+
+    def test_uninjected_providers_fail_fast_and_roll_back(self) -> None:
+        app = voice_app.VoiceApp()  # 不注入 → providers 模块 Null 默认
+        app.store = self.app.store
+        with self.assertRaises(ProviderNotConfigured):
+            app.chat(text="你好", web=False, speak=False)
+        self.assertEqual(self.active_files(), [])  # 新会话 rollback
+        with self.assertRaises(ProviderNotConfigured):
+            app.transcribe(PCM_1S)
+        with self.assertRaises(ProviderNotConfigured):
+            app.synth_wav("你好")
+
+    def test_module_setter_injection_used_when_not_constructor_injected(self) -> None:
+        scripted = ScriptedLLM(script=[Reply(text="模块注入回答", model="m-set")])
+        original = providers.get_llm()
+        try:
+            providers.set_llm(scripted)
+            app = voice_app.VoiceApp()  # 构造器不注入 → 走模块 getter
+            app.store = self.app.store
+            result = app.chat(text="你好", web=False, speak=False)
+            self.assertEqual(result["reply"], "模块注入回答")
+            self.assertEqual(result["model"], "m-set")
+        finally:
+            providers.set_llm(original)
+
+    def test_web_true_end_to_end_through_shared_loop(self) -> None:
+        # LLMProvider seam 注入真 DeepSeekLLM adapter（脚本 transport），
+        # ToolExecutor seam 注入 FakeTools：共享 ≤3 轮循环产生可观察响应。
+        transport = ScriptedTransport(script=[tool_call_reply(), tool_call_reply()])
+        self.app._llm_provider = DeepSeekLLM(transport_factory=lambda: transport)
+        result = self.chat(web=True)
+        self.assertEqual(result["reply"], "最终回答")
+        self.assertEqual(result["tool_rounds"], 2)
+        self.assertEqual(len(result["sources"]), 1)  # 两轮同 URL 去重
+        self.assertEqual(result["sources"][0]["url"], "https://example.com")
+        self.assertEqual(len(self.tools.calls), 2)
+        self.assertEqual(self.tools.calls[0], ("web_search", {"query": "now"}))
+        self.assertEqual(len(transport.calls), 3)  # 2 工具轮 + 1 收尾（提前收尾仍带 schema）
+        for call in transport.calls:
+            self.assertEqual(call["tools"], self.tools.schemas)
+        assistant = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertEqual(assistant["tool_rounds"], 2)
+        self.assertEqual(assistant["sources"], result["sources"])
 
 
 if __name__ == "__main__":

@@ -39,20 +39,21 @@ _wav_lock = threading.Lock()
 
 
 def app() -> voice_app.VoiceApp:
-    """组合根（ADR-0012）：构造 TTS/ASR adapter 并经 seam 注入编排。
+    """**唯一组合根**（ADR-0012，ticket 05 contract）：构造全部 adapter 并
+    经 seam 注入编排；voice_app 不再 import/构造任何具体模型类，未注入
+    只会落到 Null（fail-fast ProviderNotConfigured）。换模型只动这里。
 
-    换模型只动这里的 adapter，不改编排。
     TTS：make_engine(warmup=False) 构造不加载模型，加载发生在 main() 的
     warmup() 首次 synth；引擎非线程安全，串行化由 voice_app 的 _tts_lock 负责。
     ASR（ticket 03）：SherpaASR 构造同样不加载模型——底层 StreamingASR 在
-    首次 transcribe/load() 才懒构造，与原 voice_app.asr() 懒工厂时序一致；
-    缺模型时 app()/health 不报错（asr_loaded=False），加载失败只在
-    warmup/首次识别。_asr_lock 在 SherpaASR adapter 内，调用方可并发。
+    首次 transcribe/load() 才懒构造（保持原懒加载时序）；缺模型时
+    app()/health 不报错（asr_loaded=False），加载失败只在 warmup/首次识别。
+    _asr_lock 在 SherpaASR adapter 内，调用方可并发。
     LLM（ticket 04）：DeepSeekLLM 构造**不构造 DeepSeekChat**（其 __init__
-    缺 API key 会 raise）——首次 complete 才懒构造 transport，与原
-    voice_app.llm() 懒工厂时序一致；缺 key 时 app()/health 不报错
-    （api_key=false），失败只在首次对话。≤3 轮工具循环在共享实现
-    providers.run_tool_loop（写一次），adapter 只做单轮 transport。
+    缺 API key 会 raise）——首次 complete 才懒构造 transport（保持原懒构造
+    时序）；缺 key 时 app()/health 不报错（api_key=false），失败只在首次
+    对话。≤3 轮工具循环在共享实现 providers.run_tool_loop（写一次），
+    adapter 只做单轮 transport。
     SearchTools（ToolExecutor adapter）构造不发网络请求。
     """
     global APP
@@ -167,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
         except StoreError as exc:
             self._error(exc)
         except (DeepSeekError, LLMError) as exc:
-            # LLMError 是 seam 对 DeepSeekError 的翻译（ADR-0012）；expand 期
+            # LLMError 是 seam 对 DeepSeekError 的翻译（ADR-0012）；
             # wire 契约保持 502 + type=DeepSeekError 标签不变（API.md §2.4）。
             self._json({"error": str(exc), "type": "DeepSeekError"}, 502)
         except ValueError as exc:

@@ -6,11 +6,14 @@ ticket 04（LLM expand）：`LLMProvider` / `ToolExecutor` port + **共享 ≤3 
 adapter。内部 seam = 单轮 transport（`ChatTransport`，OpenAI-compatible）；
 具体 adapter 只实现 transport，不重写循环。TTS 复用现有 `TTSEngine`
 （ticket 02），不在这里重复定义。
+ticket 05（contract）：expand 期兼容 adapter（`LegacyChatLLM`/`CallableTools`）
+已删；编排（`voice_app`）只依赖本模块的抽象，不再 import 具体模型类。
 
 范式仿 `avatar.py`（AvatarSink）：Protocol + Null 默认 + get/set 注入点。
-组合根 `server.app()` 目前走**构造器注入**（ticket 02 先例）；模块级
-`get_asr()/set_asr()`、`get_llm()/set_llm()` 是 AvatarSink 式的全局注入点，
-供脚本/测试使用。
+组合根 `server.app()` 是**唯一构造点**（构造器注入，ticket 02 先例）；模块级
+`get_asr()/set_asr()`、`get_llm()/set_llm()`、`get_tts()/set_tts()`、
+`get_tools()/set_tools()` 是 AvatarSink 式的全局注入点，供脚本/测试使用。
+**未注入 → Null，调用即 fail-fast（`ProviderNotConfigured`）**，不静默兜底。
 
 错误族：`ProviderError` ← `ASRError` / `LLMError` / `ProviderNotConfigured`。
 `ASRError` 同时是 `ValueError`，server 的 400 映射原样保留；`LLMError`
@@ -30,6 +33,7 @@ import numpy as np
 
 if TYPE_CHECKING:  # 仅类型引用；port 模块不在 import 期拉起具体客户端
     from llm import ChatReply
+    from voxdesk_tts import TTSEngine
 
 SR = 16000
 """入口假设：16k 单声道 PCM16（AGENTS §3 硬约束 1）；重采样留客户端 app.js。"""
@@ -109,7 +113,7 @@ class SherpaASR:
     首次 `transcribe()`（或 warmup 调 `load()`）才构造 `StreamingASR`。
     缺模型时构造/health 不报错，加载失败只发生在 warmup/首次识别。
 
-    `engine_factory` 可注入（测试/兼容期兜底）；缺省时懒 import 具体
+    `engine_factory` 可注入（测试用）；缺省时懒 import 具体
     `StreamingASR`，port 模块不在 import 期拉起重依赖。
     """
 
@@ -171,6 +175,42 @@ class SherpaASR:
         )
 
 
+# ====================================================================== TTS seam
+# TTS port = 现有 `voxdesk_tts.TTSEngine` 原样（ticket 02，ADR-0012 决策 4），
+# 不在这里重复定义 Protocol；这里只补 Null 默认 + AvatarSink 式注入点。
+
+
+class NullTTS:
+    """默认实现：未注入即 fail-fast（不静默吞掉合成请求）。
+
+    满足 `TTSEngine` 形状（signature/voices/synth）；任何访问都抛
+    `ProviderNotConfigured`。`_tts_lock` 不变式仍在编排 `synth_wav`。
+    """
+
+    @property
+    def signature(self) -> str:
+        raise ProviderNotConfigured("TTS engine 未注入（组合根 server.app() 负责构造）")
+
+    def voices(self) -> list:
+        raise ProviderNotConfigured("TTS engine 未注入（组合根 server.app() 负责构造）")
+
+    def synth(self, text: str, out_path) -> None:  # noqa: ARG002 - 故意不合成
+        raise ProviderNotConfigured("TTS engine 未注入（组合根 server.app() 负责构造）")
+
+
+_tts: TTSEngine = NullTTS()
+
+
+def get_tts() -> TTSEngine:
+    return _tts
+
+
+def set_tts(engine: TTSEngine) -> None:
+    """AvatarSink 式全局注入点；测试里可注入 fake adapter。"""
+    global _tts
+    _tts = engine
+
+
 # ====================================================================== LLM seam
 # ticket 04（LLM expand）：外部单入口 LLMProvider + 共享循环写一次 + ToolExecutor port。
 
@@ -217,6 +257,30 @@ class ToolExecutor(Protocol):
     def schemas(self) -> list[dict]: ...
 
     def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]: ...
+
+
+class NullTools:
+    """默认实现：未注入即 fail-fast（web=True 时不静默跳过工具）。"""
+
+    @property
+    def schemas(self) -> list[dict]:
+        raise ProviderNotConfigured("ToolExecutor 未注入（组合根 server.app() 负责构造）")
+
+    def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]:  # noqa: ARG002
+        raise ProviderNotConfigured("ToolExecutor 未注入（组合根 server.app() 负责构造）")
+
+
+_tools: ToolExecutor = NullTools()
+
+
+def get_tools() -> ToolExecutor:
+    return _tools
+
+
+def set_tools(tools: ToolExecutor) -> None:
+    """AvatarSink 式全局注入点；测试里可注入 fake adapter。"""
+    global _tools
+    _tools = tools
 
 
 class ChatTransport(Protocol):
@@ -414,33 +478,12 @@ def run_tool_loop(
     )
 
 
-class CallableTools:
-    """`ToolExecutor` adapter：包旧式 `execute_tool` callable + schemas 列表。
-
-    供 `llm.complete_with_tools` 兼容 wrapper 把旧签名适配到 port；
-    schemas 可为 None（旧调用允许不传工具定义）。ticket 05 随 wrapper 删。
-    """
-
-    def __init__(
-        self,
-        execute: Callable[[str, dict], tuple[str, list[dict]]],
-        schemas: list[dict] | None = None,
-    ) -> None:
-        self.execute = execute
-        self._schemas = schemas
-
-    @property
-    def schemas(self) -> list[dict] | None:
-        return self._schemas
-
-
 class SearchTools:
     """`ToolExecutor` adapter：DeepSeek Search/Fetch（`search.py`）+ `prompts.TOOLS`。
 
-    `execute` 直接绑定 `search.execute_tool`（保持 bound-method 同一性，
-    旧调用方/特征化测试可按引用比较）；工具异常已在 `execute_tool` 内
-    转换成 content（total function）。构造不发网络请求；缺 key 只在
-    真正执行工具时回填错误文本（原语义）。
+    `execute` 直接绑定 `search.execute_tool`（保持 bound-method 同一性）；
+    工具异常已在 `execute_tool` 内转换成 content（total function）。
+    构造不发网络请求；缺 key 只在真正执行工具时回填错误文本（原语义）。
     """
 
     def __init__(self, search: object | None = None) -> None:
@@ -469,7 +512,7 @@ class DeepSeekLLM:
     `complete()` 才懒构造。缺 key 时 `server.app()`/`/api/health` 不报错
     （api_key=false），失败只发生在首次对话（LLMError 包 DeepSeekError）。
 
-    `transport_factory` 可注入（测试/兼容期兜底）；缺省时懒 import 具体
+    `transport_factory` 可注入（测试用）；缺省时懒 import 具体
     `DeepSeekChat`，port 模块不在 import 期拉起具体客户端。
     """
 
@@ -528,58 +571,3 @@ class DeepSeekLLM:
             )
         except DeepSeekError as exc:
             raise LLMError(str(exc)) from exc
-
-
-class LegacyChatLLM:
-    """expand–contract 兼容 adapter（**ticket 05 contract 删除**）。
-
-    把旧 `DeepSeekChat`（chat/complete_with_tools）路由进 `LLMProvider`
-    单入口，供 `voice_app.llm_provider()` 未注入时懒兜底。
-    **不是第二个循环**：`complete_with_tools` 自身已委托 `run_tool_loop`。
-    保留旧错误语义：空回复/transport 失败仍抛 `DeepSeekError`
-    （特征化测试与旧调用方保绿）。
-    """
-
-    def __init__(self, chat: object) -> None:
-        self._chat = chat
-
-    def complete(
-        self,
-        messages: list[dict],
-        *,
-        tools: ToolExecutor | None = None,
-        max_rounds: int = 3,
-        max_tokens: int = 900,
-        temperature: float = 0.7,
-    ) -> Reply:
-        if tools is not None:
-            agent = self._chat.complete_with_tools(
-                messages,
-                tools=tools.schemas,
-                execute_tool=tools.execute,
-                max_rounds=max_rounds,
-                max_tokens=max_tokens,
-            )
-            return Reply(
-                text=agent.text,
-                sources=agent.sources,
-                tool_rounds=agent.tool_rounds,
-                model=agent.model,
-                usage=agent.usage,
-                llm_ms=agent.llm_ms,
-                first_token_ms=agent.first_token_ms,
-            )
-        reply = self._chat.chat(messages, max_tokens=max_tokens, temperature=temperature)
-        if not reply.text:
-            from llm import DeepSeekError  # noqa: PLC0415 - 懒 import，port 保持轻
-
-            raise DeepSeekError("模型没有返回文本")
-        return Reply(
-            text=reply.text,
-            sources=[],
-            tool_rounds=0,
-            model=reply.model,
-            usage=reply.usage,
-            llm_ms=reply.total_ms,
-            first_token_ms=reply.first_token_ms,
-        )

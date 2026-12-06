@@ -5,7 +5,9 @@
   内部 seam = 单轮 transport（OpenAI-compatible ChatReply with tool_calls）。
   ScriptedTransport（多轮 tool_call→final）+ FakeTools 跨内部 seam 验证
   预算 ≤3、强制 no-tool 末轮、工具异常回填、内容截断 12000、来源去重、
-  Reply 字段；`llm.complete_with_tools` 兼容 wrapper 委托同一实现。
+  Reply 字段。ticket 05 contract：`llm.complete_with_tools` 兼容 wrapper
+  与 `LegacyChatLLM` 懒兜底已删——`run_tool_loop` 是**唯一**循环，
+  `llm.py` 只剩纯单轮 transport。
 - **外部单入口**：ScriptedLLM（canned Reply）经 `LLMProvider` seam 注入
   编排，验证 web/no-web 分叉、emotion 复用 complete(max_tokens=8)、
   响应 dict 形状不变、rollback。
@@ -40,10 +42,9 @@ import prompts  # noqa: E402
 import providers  # noqa: E402
 import store  # noqa: E402
 import voice_app  # noqa: E402
-from llm import ChatReply, DeepSeekChat, DeepSeekError  # noqa: E402
+from llm import ChatReply, DeepSeekError  # noqa: E402
 from providers import (  # noqa: E402
     DeepSeekLLM,
-    LegacyChatLLM,
     LLMError,
     NullLLM,
     ProviderNotConfigured,
@@ -329,48 +330,6 @@ class ReplyAndErrorTests(unittest.TestCase):
         self.assertIs(ctx.exception.__cause__, original)
 
 
-class LegacyWrapperTests(unittest.TestCase):
-    """llm.complete_with_tools 兼容 wrapper 委托**同一**共享循环（写一次）。"""
-
-    def setUp(self) -> None:
-        self.chat = DeepSeekChat(api_key="sk-test-dummy")  # 构造不发网络
-        self.transport = ScriptedTransport()
-        self.chat.chat = self.transport.chat
-
-    def test_wrapper_delegates_to_shared_run_tool_loop(self) -> None:
-        self.transport.script = [tool_call_reply(), tool_call_reply(), tool_call_reply()]
-        tools = FakeTools()
-        with mock.patch.object(providers, "run_tool_loop", wraps=providers.run_tool_loop) as loop:
-            agent = self.chat.complete_with_tools(
-                MESSAGES, tools=tools.schemas, execute_tool=tools.execute, max_rounds=3
-            )
-        loop.assert_called_once()  # 循环体只有一份：wrapper 委托共享实现
-        self.assertEqual(agent.tool_rounds, 3)
-        self.assertEqual(agent.text, "最终回答")
-        self.assertEqual(len(self.transport.calls), 4)
-        self.assertIsNone(self.transport.calls[3]["tools"])
-
-    def test_wrapper_empty_reply_keeps_deepseek_error_contract(self) -> None:
-        self.transport.script = [ChatReply(text="")]
-        with self.assertRaises(DeepSeekError) as ctx:
-            self.chat.complete_with_tools(MESSAGES, execute_tool=FakeTools().execute)
-        self.assertEqual(str(ctx.exception), "模型没有返回文本")
-
-    def test_wrapper_transport_error_stays_deepseek_error(self) -> None:
-        self.transport.script = [DeepSeekError("net down")]
-        with self.assertRaises(DeepSeekError):
-            self.chat.complete_with_tools(MESSAGES, execute_tool=FakeTools().execute)
-
-    def test_wrapper_requires_execute_tool(self) -> None:
-        with self.assertRaises(ValueError):
-            self.chat.complete_with_tools(MESSAGES)
-
-    def test_wrapper_without_schemas_passes_none_to_transport(self) -> None:
-        agent = self.chat.complete_with_tools(MESSAGES, tools=None, execute_tool=FakeTools().execute)
-        self.assertEqual(agent.text, "最终回答")
-        self.assertIsNone(self.transport.calls[0]["tools"])
-
-
 class LazyConstructionTests(unittest.TestCase):
     """懒构造时序 = 原 voice_app.llm() 懒工厂（tickets 02/03 教训）。"""
 
@@ -525,62 +484,13 @@ class OrchestrationSeamTests(unittest.TestCase):
             self.chat(web=True)
         self.assertEqual(list(self.app.store.active_dir.glob("*.json")), [])
 
-    def test_injected_provider_never_constructs_legacy_deepseek_chat(self) -> None:
-        def _no_chat(*a, **k):  # pragma: no cover - 触发即失败
-            raise AssertionError("注入后不应再构造具体 DeepSeekChat")
-
-        with mock.patch.object(voice_app, "DeepSeekChat", _no_chat):
-            result = self.chat(web=True)
+    def test_injected_provider_used_and_no_concrete_deepseek_chat_import(self) -> None:
+        # contract（ticket 05）：voice_app 不再 import 具体 DeepSeekChat
+        self.assertFalse(hasattr(voice_app, "DeepSeekChat"))
+        result = self.chat(web=True)
         self.assertEqual(result["reply"], "默认回答")
         self.assertIs(self.app.llm_provider(), self.llm)
         self.assertIs(self.app.tools(), self.tools)
-
-
-class LegacyFallbackTests(unittest.TestCase):
-    """expand–contract 兼容期：不注入时 LegacyChatLLM 懒包旧 llm()（ticket 05 删）。"""
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        base = Path(self._tmp.name)
-        self.out = base / "out"
-        self.out.mkdir()
-        self.transport = ScriptedTransport()
-        # 真 DeepSeekChat（显式 dummy key，构造不发网络）+ chat 换成脚本 transport：
-        # 兜底 web 路径走真 complete_with_tools wrapper → 同一共享循环。
-        self.chat_client = DeepSeekChat(api_key="sk-test-dummy")
-        self.chat_client.chat = self.transport.chat
-        self._patches = [
-            mock.patch.object(voice_app, "DeepSeekChat", lambda *a, **k: self.chat_client),
-            mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
-        ]
-        for p in self._patches:
-            p.start()
-        self.app = voice_app.VoiceApp(tts_engine=FakeTTS(), asr_provider=FakeASR())
-        self.app.store = store.ConversationStore(base / "chats", base / "archive")
-        # 兜底 SearchTools 包 app.search：置成无 key，工具执行只回填错误文本，
-        # 绝不发真实网络请求。
-        with mock.patch.object(llm_module, "ENV_FILES", NO_ENV_FILES), mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(llm_module.KEY_ENV, None)
-            self.app.search = DeepSeekSearch(api_key="")
-
-    def tearDown(self) -> None:
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
-
-    def test_fallback_wraps_legacy_chat_lazily(self) -> None:
-        self.assertIsInstance(self.app.llm_provider(), LegacyChatLLM)
-        result = self.app.chat(text="你好", web=False, speak=False)
-        self.assertEqual(result["reply"], "最终回答")
-        self.assertEqual(len(self.transport.calls), 1)
-
-    def test_fallback_web_path_uses_shared_loop_via_wrapper(self) -> None:
-        self.transport.script = [tool_call_reply()]
-        with mock.patch.object(providers, "run_tool_loop", wraps=providers.run_tool_loop) as loop:
-            result = self.app.chat(text="你好", web=True, speak=False)
-        loop.assert_called_once()  # 兜底路径也走同一共享循环
-        self.assertEqual(result["tool_rounds"], 1)
-        self.assertEqual(result["reply"], "最终回答")
 
 
 class NullAndModuleSetterTests(unittest.TestCase):

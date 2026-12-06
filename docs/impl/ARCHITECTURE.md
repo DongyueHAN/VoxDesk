@@ -50,10 +50,12 @@ CosyVoice `frontend.py::_extract_spk_embedding`：16k → Kaldi fbank(80, 25ms/1
 ```
 VoxDesk-Web/
 ├─ server.py       stdlib ThreadingHTTPServer + /api/*
-├─ voice_app.py    ASR → 多轮 LLM（工具）→ 可选 TTS
+├─ voice_app.py    编排（只依赖 Provider 抽象，无具体模型 import）：
+│                  ASR → LLM（共享工具循环）→ 可选 TTS
 ├─ providers.py    Provider seam：ASRProvider/LLMProvider/ToolExecutor + adapter
 │                  + 共享 ≤3 轮工具循环 run_tool_loop（写一次，ADR-0012）
-├─ llm.py          deepseek-flash 单轮 transport（complete_with_tools 兼容 wrapper）
+│                  + Null 默认/get-set 注入点（AvatarSink 范式；未注入 fail-fast）
+├─ llm.py          deepseek-flash 纯单轮 transport（唯一循环在 providers.run_tool_loop）
 ├─ search.py       DeepSeek Search/Fetch API 执行 + 缓存/cache-bust
 ├─ store.py        data/chats、data/archive、上限/归档
 ├─ prompts.py      DSH 风格 system prompt + web_search/web_fetch schema
@@ -191,17 +193,22 @@ decay()（定时或写入后）
 
 `ThreadingHTTPServer` 每请求一线程：
 
+- **seam 注入（ticket 05 contract）**：`server.app()` 是**唯一组合根**，构造
+  TTS/ASR/LLM/Tools 四个 adapter 并注入 `VoiceApp`；`voice_app` 不 import 任何
+  具体模型类（`PiperEngine`/`StreamingASR`/`DeepSeekChat`）。未注入 → 经
+  `providers` 模块 getter 落到 Null（`NullTTS`/`NullASR`/`NullLLM`/`NullTools`），
+  调用即 fail-fast `ProviderNotConfigured`；脚本/测试可用 `providers.set_*()`
+  （AvatarSink 范式）注入；
 - TTS 引擎非线程安全（`TTSEngine` seam 不变式：调用方串行化）→
   `VoiceApp._tts_lock` 留在 `synth_wav` 串行化 `synth()`；引擎由组合根
   `server.app()` 经 `make_engine("piper", warmup=False)` 构造注入（ADR-0012，
   ticket 02 expand；构造不加载，加载仍在 `main()` warmup 首次 synth，
-  保持原懒加载时序；未注入时懒工厂兜底，ticket 05 contract 删除）；
+  保持原懒加载时序）；
 - ASR 的 `_asr_lock` 已移入 `SherpaASR` adapter（ticket 03 expand，locality）：
   解码（bytes→float32/32768）/守卫（偶数长、0.1–30s）/计时都在 adapter 内，
   调用方可并发；adapter 由组合根 `server.app()` 构造注入，**构造不加载模型**，
   底层 `StreamingASR` 首次 transcribe/load() 才懒构造（保持原懒工厂时序；
   缺模型时 health `asr_loaded=false`，加载失败只在 warmup/首次识别）；
-  未注入时懒兜底，ticket 05 contract 删除；
 - `ConversationStore` 用 `RLock` 保护目录/元数据；文件原子替换；
 - LLM/Search 每请求独立，无共享状态；Search 结果有 5 分钟内存缓存；
 - 知识库构建/检索都在调用线程内完成；`_ROWS_CACHE` 是按索引 `mtime` 失效的只读缓存，

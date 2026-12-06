@@ -101,6 +101,26 @@ ASR 准确率未重新验收。
 7. **本地 venv / 部署**：按 requirements 建 `.venv`，start.ps1 优先本仓库。
 8. **ASR 复测**：用现有语料测 CER/首字，记录新数字。
 
+### 5.1 知识库（`CMP-12` / `IF-07`，独立进度）
+
+| 阶段 | 状态 |
+| --- | --- |
+| 内核：增量建索引 + BM25 检索（`kb.py` + `tests/test_kb.py` 27 项） | ✅ 已落（2026-11-19） |
+| HTTP：`/api/kb/stats`、`/api/kb/reindex`、`/api/kb/search` | ⬜ 待做 |
+| 对话接入：`kb_search` 工具 + 来源 `path:line` + 无命中拒答 | ⬜ 待做 |
+| 召回验收：30 条查询 `Recall@5 ≥ 80%`（`REQ-F-087`） | ⬜ 未验收 |
+| 向量检索（规范区 `ADR-0009` 的第二版） | ⬜ 不排期 |
+
+### 5.2 长期记忆（`ADR-0010`，独立进度）
+
+| 阶段 | 状态 |
+| --- | --- |
+| 内核：写入/检索/衰减遗忘（`memory.py` + `tests/test_memory.py` 40 项） | ✅ 已落（2026-11-19） |
+| 定义层：`data/profile/*.md` 拼装 system prompt | ⬜ 待做 |
+| 抽取：LLM 结构化抽取 + 域标签交叉校验 | ⬜ 待做 |
+| 注入：`voice_app.chat` 调 `format_for_prompt()` | ⬜ 待做 |
+| 接口：`/api/memory/*` | ⬜ 未排期 |
+
 ## 6. P3 · 后续（不排期）
 
 - Vtuber 模式（先静态像素角色 + 嘴型/表情，再做希尔伯特 ↔ 像素双向原型）。

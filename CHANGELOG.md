@@ -27,17 +27,59 @@
 
 ### Added
 
+- **`kb.py`**：知识库索引/检索内核（`CMP-12` / `IF-07`）——增量建索引（`mtime+size+sha1`）、
+  CJK 双字 + BM25、返回带 `path:起-止行` 的片段、覆盖率门槛挡住偶然命中（`REQ-F-089`）
+- **`tests/test_kb.py`**：27 项单测（stdlib `unittest`，零新依赖）
+- **`memory.py`**：长期记忆内核（`ADR-0010`）——五类记忆（event/schedule/preference/fact/summary）、
+  事件日期与写入时间分离、时间窗兜底检索、偏好与事实常驻注入、半衰期遗忘
+  （日程 7 / 事件 30 / 事实 90 / 摘要 45 / 偏好 180 天）+ 审计日志
+- **`tests/test_memory.py`**：40 项单测（不接 LLM，用固定数据验证"存得对、找得回、忘得掉"）
+- **`docs/impl/API.md`**：HTTP 接口契约手册——15 个 `/api/*` 端点的请求/响应字段、状态码矩阵、数据模型、`IF-01~10` 到 HTTP 的映射，成为接口的**唯一权威**
 - 正常开发文档：`docs/impl/DEVELOPING.md`、`docs/impl/SECURITY.md`、`docs/impl/DECISIONS.md`、`docs/impl/GLOSSARY.md`
 - README 文档阅读顺序与 Agent 开工规则
+- `docs/impl/DECISIONS.md` 新增实现 `ADR-0011`（架构迭代走 A / Provider seam 首候选）；`docs/impl/GLOSSARY.md` 增补架构迭代术语
+- `docs/impl/DECISIONS.md` `ADR-0012`（Provider seam hybrid 形状：单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine）；`docs/agents/` local markdown issue tracker 配置（`.scratch/` gitignored）
+- **`providers.py`**：Provider seam 首个 ASR 切片（实现 `ADR-0012`，ticket 03 expand）——`ASRProvider` Protocol + frozen `Transcript`（text/audio_s/first_char_ms/total_ms）+ `NullASR`/`ProviderNotConfigured`/`ASRError`（是 `ValueError`，server 400 映射保留）+ `SherpaASR` adapter（解码/守卫/`_asr_lock`/计时入 adapter；构造不加载模型，懒加载保持原懒工厂时序）
+- **`tests/test_asr_seam.py`**：26 项 seam 测试（FakeASR scripted Transcript、守卫/解码/并发/懒加载/懒兜底/组合根/缺模型路径）
+- **`providers.py` LLM 切片**（实现 `ADR-0012`，ticket 04 expand）：`LLMProvider` Protocol（单外部入口 `complete(messages, *, tools, max_rounds=3, max_tokens=900, temperature=0.7) -> Reply`）+ frozen `Reply`（text/sources/tool_rounds/model/usage/llm_ms/first_token_ms 可空=流式预留）+ `ToolExecutor` port（execute+schemas）+ **共享 ≤3 轮工具循环 `run_tool_loop`（写一次、模型无关；内部 seam = 单轮 OpenAI-compatible transport）** + `DeepSeekLLM`/`SearchTools` adapter + `NullLLM`/`LLMError`（翻译 `DeepSeekError`，502 映射保留）+ `get_llm()/set_llm()`
+- **`tests/test_llm_seam.py`**：41 项 seam 测试（ScriptedTransport 多轮 tool_call→final、ScriptedLLM/FakeTools 跨 seam、≤3 预算/强制 no-tool 末轮/异常回填/截断 12000/来源去重、emotion 复用 complete(max_tokens=8)、懒构造缺 key 路径、组合根注入）
+- **`tests/test_chat_orchestration.py`**：27 项 seam 编排测试（ticket 05，取代临时特征化 23 项，replace-don't-layer）——ScriptedLLM/FakeTools/FakeTTS/FakeASR 全部经 Provider 接口注入，断言响应 dict/落盘/rollback/emotion 兜底/TTS 失败不丢文本/web 分叉/409/413/avatar 旁路 + contract 面（未注入 Null fail-fast、模块 setter、voice_app 无具体模型 import、web=True 经真共享循环端到端）
+- `providers.py` 补 `NullTTS`/`NullTools` + `get_tts()/set_tts()`/`get_tools()/set_tools()`（AvatarSink 范式；ticket 05 contract，未注入 fail-fast `ProviderNotConfigured`）
 
 ### Changed
 
+- `voice_app.transcribe` 经 `ASRProvider` seam（编排不再解码/持 ASR 锁，`_asr_lock` 移入 `SherpaASR`）；`server.app()` 构造注入 `SherpaASR`；chat 特征化测试改经 seam 注入 FakeASR（23 项保绿）；未注入时懒兜底保留（ticket 05 contract 删除）；`/api/asr` 响应字段不变
+- `voice_app._answer`/`_classify_emotion` 经 `LLMProvider` seam 单入口（web=True 传 `ToolExecutor`，web=False tools=None 单轮；emotion 复用 `complete(max_tokens=8, temperature=0.0)`，无第二方法）；`llm.py` 缩为单轮 transport，`complete_with_tools` 变兼容 wrapper（委托 `providers.run_tool_loop`，ticket 05 删）；`server.app()` 注入 `DeepSeekLLM`（懒构造，缺 key 时 app()/health 照常）+ `SearchTools`；`Reply`→`AgentReply` 映射，`/api/chat` 响应 dict 形状与 502 wire 契约不变；chat 特征化 23 项未改保绿（懒兜底 `LegacyChatLLM`，ticket 05 删）
+- 根 `AGENTS.md` 吸收文档区操作规约（§10）；`docs/system/AGENTS.md` 退役为指针（旧原件进 archive）；新增 `docs/system/docs/adr/INDEX.md` 统一 ADR 索引（保留两区，不翻 `ADR-0011`）
+- `paths.py` 新增 `KB_INDEX_DIR`（`data/kb`）与 `MEMORY_DIR`（`data/memory`）；随 `data/` 一起 gitignore，语料与记忆原文不入库
+- `ARCHITECTURE.md` 增加 §3.7 知识库数据流与线程说明；`STATUS.md` 更新 WP3、实测数字与缺口
+- `AGENTS.md` §5 与 `DEVELOPING.md` §3 的验证命令加入 `python -m unittest discover -s tests`
+- `ARCHITECTURE.md` §4 删除重复的接口表（已过期：缺 `/api/ocr`、`/api/avatar`，并写了不存在的 `timings` 字段），改为指向 `API.md` 并只保留跨接口约定
+- `AGENTS.md` §2/§6、`README.md` 文档顺序、`DEVELOPING.md` §9 登记 `API.md`
 - 发布流程改为以本仓主仓库 + GitHub Desktop 为准
 - 明确 `web_fetch` SSRF、鉴权、CI、依赖锁定等待办
+- **Provider seam contract（ticket 05，ADR-0012 落地收尾）**：`voice_app` 删 `tts()/asr()/llm_provider()/tools()` 懒兜底与旧 `llm()` 工厂，删具体模型 import（`PiperEngine`/`StreamingASR`/`DeepSeekChat`）——编排只依赖 Provider 抽象；未注入 → Null fail-fast（`ProviderNotConfigured`）；`server.app()` 唯一组合根（TTS `make_engine(warmup=False)`/`SherpaASR`/`DeepSeekLLM`/`SearchTools`，懒加载/缺 key/缺模型语义保持）；`_tts_lock` 留 `synth_wav`（硬约束 3）、`_asr_lock` 在 `SherpaASR`；`/api/chat`、`/api/asr` 响应形状与 400/502 映射**不变**（API.md 无需改）；163 项单测绿 + 端口 8805 全冒烟（数字见 STATUS §5；浏览器/CDP/热键/真麦克风未验证）
+- `llm.py` 缩为**纯单轮 transport**（`DeepSeekChat.chat`/`ChatReply`/`DeepSeekError`/`get_api_key`）；编排直接用 seam 的 frozen `Reply`；文档同步：ARCHITECTURE（seam 注入/锁位置）、STATUS（能力 18 + 数字）、PITFALLS（#50 更新、#51/#52 新增）、DECISIONS（ADR-0012 Accepted·已落地）
+- **code-review 廉价重构（行为保持）**：`run_tool_loop` 三处 7 字段 Reply 构造收敛为共享 `_reply_from`（循环仍唯一）；`voice_app.llm_provider()` 更名 `llm()`（与 `asr()/tts()/tools()` 命名一致，ticket 05 删掉的旧懒工厂名字已释放；构造器参数名不变），调用方/测试同步。TurnResult data-clump、对象 typing/getattr 形式化**暂缓**（未来候选）
+
+### Removed
+
+- `llm.complete_with_tools` 兼容 wrapper 与 `AgentReply`；`providers.LegacyChatLLM`/`CallableTools` 兼容 adapter（expand–contract 的旧路径，ticket 05）
+- `tests/test_chat_characterization.py`（23 项临时特征化测试，monkeypatch 具体模型；由 `test_chat_orchestration.py` 27 项 seam 编排测试取代）；seam 测试中的懒兜底用例同步替换为 Null fail-fast/模块 setter 用例
+
+### Known issues
+
+- 联网"现在几点"预算用尽（3 轮）后强制无工具末轮，DeepSeek 把 DSML 工具调用标记写进 content，回复泄漏原始标记（**既有缺陷，非 seam 回归**：base `complete_with_tools` 与 seam `run_tool_loop` 差分环证实一致；`docs/impl/PITFALLS.md` #55）。本轮不修，转规范区 follow-up：`REQ-F-114` 可扩展工具调用（OS 时间工具 + 经 `ToolExecutor` 注册更多工具）/ `DEC-011` 工具扩展路线（`docs/system` v2.4.0，CHG-0232–0234）
+- `GET /static/*` 未校验路径是否越出 `static/` 目录，`..` 段可读到仓库内任意文件（已实测）；待独立 fix PR
+- `server.py` 的 `server_version` 仍为 `VoxDeskWeb/0.5`，与 `w0.7` 版本线不一致；待 chore PR
 
 ### Fixed
 
-- 无（待补）
+- **Provider seam code-review 修复（ADR-0012，provider-seam-review-fix）**：
+  - `SherpaASR.transcribe` 恢复 base/API.md §2.3 奇数长**截尾对齐**契约（`raw[: len//2*2]`，不报错；先截断后 0.1–30s 守卫）——ticket 03 误改为"偶数长守卫→400"；seam 测试改断言截尾后转写（+截断先于 min 守卫用例）；API.md 未改（本就准确）
+  - `/api/health` `tts_loaded` 改读引擎可选 `loaded` **模型常驻态**（`PiperEngine._voice is not None`、`SapiEngine` 构造即就绪），与 `asr_loaded` 对称；修复 `make_engine(warmup=False)` 构造即 true 的假阳性（缺模型/warmup 前现报 false）；构造器与模块 setter 注入都生效；新增 `LoadedStatusTests` 5 项
+  - `TTSEngine` Protocol docstring 补不变式声明："引擎非线程安全，调用方串行化（_tts_lock 在 voice_app.synth_wav）；WAV 是边界，synth 只产出文件路径、服务端不播"（ADR-0012 决策 4，仅 docstring）
+  - 文档同步：DECISIONS（ADR-0012 决策 1 措辞"截尾对齐"非"守卫拒绝" + 修复记录）、ARCHITECTURE（守卫/常驻态措辞）、STATUS（169 项 + 端口 8806 冒烟数字）、PITFALLS（#53/#54）；浏览器/CDP/F2/F3/真麦克风**未验证**（无浏览器环境）
 
 ## [w0.6] - 2026-11-06
 

@@ -79,6 +79,20 @@
 | 45 | TTS 把 Markdown、链接、`[1]` 念出来 | 回复是给屏幕看的 | `clean_for_tts()` 去代码块/链接/引用标记，限长 1200 字 | Web |
 | 46 | 新 `/api/chat` 改了返回字段后 `/voice` 颜色不更新 | 旧页面读 `data.timbre` | `/api/chat` 在合成后继续返回 `timbre`，并预热 timbre 分析 | Web |
 
+## 7. Provider seam prefactor（w0.8）
+
+| # | 现象 | 原因 | 对策 | 来源 |
+| --- | --- | --- | --- | --- |
+| 47 | 陪伴模式响应 `emotion=positive/negative`，但形象帧永远是 neutral | 分类器词表（positive/negative/neutral）与 `avatar.EMOTIONS`（neutral/happy/confused/angry/surprised）不一致，`avatar.emit` 把未知值归一成 neutral | ticket 01 特征化测试已钉死现状（行为保持，不修）；词表统一属加深候选 #5，接线时加映射并同步更新测试 | Web |
+| 48 | 组合根构造 adapter 时急切加载模型 → 缺模型时 `app()` 直接抛错、`/api/health` 的 `asr_loaded` 语义漂移 | 原 `voice_app.asr()` 是懒工厂：`StreamingASR` 首次 transcribe/warmup 才构造 | adapter 构造不得加载模型（`SherpaASR` 首次 transcribe/`load()` 才懒构造引擎）；缺模型时 `app()`/health 照常（`asr_loaded=false`），加载失败只在 warmup/首次识别（ticket 03 实测，端口 8803） | Web |
+| 49 | 组合根急切构造 `DeepSeekChat` → 缺 API key 时 `app()` 直接抛错、`/api/health` 挂掉 | `DeepSeekChat.__init__` 缺 key 即 raise；原 `voice_app.llm()` 是懒工厂（首次使用才构造） | `DeepSeekLLM` adapter 构造不构造 transport，首次 `complete()` 才懒构造；缺 key 时 `app()`/health 照常（`api_key=false`、`model=null`），失败只在首次对话（`LLMError` 包 `DeepSeekError`，502 映射保留；ticket 04 单测 + 端口 8804 冒烟） | Web |
+| 50 | 每个 LLM adapter 各写一份工具循环 → 换模型重写循环、预算/回填语义漂移 | 循环折叠进 adapter 是 ADR-0012 否决的方案①②③ | ≤3 轮循环唯一实现在 `providers.run_tool_loop`（内部 seam = 单轮 transport）；`llm.complete_with_tools` 兼容 wrapper 已删（ticket 05），`llm.py` 纯 transport；新 adapter（Ollama 等）只实现 `ChatTransport.chat`，不碰循环 | Web |
+| 51 | contract 后脚本/测试直接 `VoiceApp()` 不注入 → 调用即 `ProviderNotConfigured`（不再静默懒兜底） | ticket 05 删了 `tts()/asr()/llm_provider()/tools()` 的懒工厂与具体模型 import；未注入落到 `providers` 模块 Null 默认 | 构造点唯一 = 组合根 `server.app()`；脚本/测试要么构造器注入 fake/adapter，要么 `providers.set_*()`（AvatarSink 范式）；fail-fast 是故意行为，不是 bug | Web |
+| 52 | 陪伴模式下 fake LLM 的调用记录里"第二问"不见了/历史断言错位 | emotion 分类与回答**共用同一 `complete` 入口**（tools=None、max_tokens=8），调用交错 | 断言历史/回答调用时按 `tools is not None`（或 max_tokens）过滤，别按调用序号硬取（ticket 05 编排测试实测） | Web |
+| 53 | seam 化后奇数长 PCM 被 400 拒绝，违反 API.md §2.3"截尾对齐不报错" | ticket 03 把 base 的"截掉奇数尾字节"误写成"偶数长守卫"，seam 测试还钉死了错误行为 | adapter 守卫语义必须逐条对照 base/API.md：空→raise、**奇数→`raw[: len//2*2]` 截尾（先截断后 0.1–30s 守卫）**；测试断言截尾后样本数=字节//2（code-review 修复，端口 8806 实测奇数 150079B→200） | Web |
+| 54 | `/api/health` `tts_loaded=true` 但模型根本没加载（缺模型/warmup 失败也报 true） | `status()` 用 `self._tts is not None` 判"已构造"，而 `make_engine(warmup=False)` 构造不加载——构造 ≠ 常驻 | `tts_loaded` 读引擎可选 `loaded` 属性（Piper=`_voice is not None`、SAPI 构造即就绪），与 `asr_loaded` 对称、duck-typed 不进 Protocol；构造器/模块 setter 注入都生效（code-review 修复，LoadedStatusTests 5 项钉死） | Web |
+| 55 | 联网"现在几点"预算用尽（3 轮）后强制无工具末轮，模型把 DSML 工具调用标记写进 content，回复泄漏原始标记 | **既有缺陷，非 seam 回归**：base `complete_with_tools` 与 seam `run_tool_loop` 差分环行为证实一致；DeepSeek 在被强制无工具时仍可能输出 DSML 标记 | 本轮不修，转 `REQ-F-114`/`DEC-011` 工具调用扩展工作（OS 时间工具 + 经 `ToolExecutor` 注册更多工具，见 `docs/system/docs/02-requirements.md` §1.3 与 `11-decisions.md` §1） | Web |
+
 ## 快速自检顺序
 
 出现"没反应"时按这个顺序查，多数问题能定位：

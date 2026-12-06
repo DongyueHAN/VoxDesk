@@ -16,7 +16,7 @@
 看（OCR）、演（皮套人）、做（agent 输出）都还停在规范阶段，代码未落地——见 [`docs/system/docs/08-M2process.md`](docs/system/docs/08-M2process.md) §0 的进度看板。
 
 完整意图与边界：[`docs/system/docs/01-scope.md`](docs/system/docs/01-scope.md)；
-需求 93 条：[`docs/system/docs/02-requirements.md`](docs/system/docs/02-requirements.md)；
+需求 96 条：[`docs/system/docs/02-requirements.md`](docs/system/docs/02-requirements.md)；
 架构 14 组件：[`docs/system/docs/03-architecture.md`](docs/system/docs/03-architecture.md)。
 
 ## 这个仓有两个区

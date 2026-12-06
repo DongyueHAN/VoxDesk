@@ -15,7 +15,7 @@
 补充：
 
 - `sherpa-onnx`、`ONNX Runtime` 是推理运行时，不是模型。
-- 当前**没有使用** CosyVoice、Whisper、BGE、CLIP、Qwen0.8B。
+- 当前**没有使用** CosyVoice、Whisper、BGE、CLIP、Qwen0.8B（CosyVoice3 / GPT-SoVITS 是 `DEC-116` 的接入目标，尚未实现）。
 - 模型文件不随仓库分发，放在 `audio/models`、`tts/models`。
 - 说话人/情绪分类：陪伴模式用 DeepSeek 极短分类调用，不加载本地情绪模型。
 
@@ -76,5 +76,15 @@
 | ToolPort | tool port | 工具执行器的抽象接口（`execute(name, arguments)` + `schemas`）；search/未来 KB 工具是不同 adapter |
 | 内部 seam | internal seam | 深模块实现内部、私有于其实现的 seam（如 LLM 共享循环背后的单轮 transport）；不经外部接口暴露 |
 | 组合根 | composition root | 唯一构造并注入 adapter 的位置（本仓 `server.app()`）；accept dependencies, don't create them |
+
+### 形象 / TTS 接入（2026-12-07 增补）
+
+| 术语 | 英文 | 项目中的含义 |
+| --- | --- | --- |
+| VRM | VRM avatar format | 基于 glTF 2.0 的人形 3D 模型格式（`.vrm`）；许可是 VRM Public License 1.0 + 每模型内嵌 License Settings，**不是开源许可**（`DEC-117`） |
+| three-vrm | @pixiv/three-vrm | pixiv 官方 three.js VRM 加载/驱动库（MIT）；v3 支持 VRM 0.x/1.0，浏览器 importmap + CDN ESM 可用（`DEC-117`） |
+| viseme | visual phoneme | 口型单元；VRM 标准 5 元音 `aa/ih/ou/ee/oh`，本项目先由 TTS 音频 RMS 驱动 `aa`（`F-116`） |
+| emotion canonical set | canonical emotion set | 形象情绪词表 `neutral/happy/confused/angry/surprised`（`REQ-F-102`）；`/api/chat` 现有 `positive/negative/neutral` 待统一（`PITFALLS` #47、`DEC-117`） |
+| TTSEngine adapter | TTS engine adapter | 把独立本地 TTS 服务包装成 `TTSEngine`（`signature/voices/synth`）的适配器；WAV 边界与 `_tts_lock` 不变（`REQ-F-115`/`DEC-116`） |
 
 > 战队名（BLG、DK、T1、KC）不是通用缩写；答辩演示中出现的 LPL/LCK/BO5/S16 属于电竞语境，不应写进工程术语。

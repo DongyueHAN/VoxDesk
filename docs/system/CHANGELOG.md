@@ -7,6 +7,7 @@
 
 | 版本 | 日期 | 主题 |
 | --- | --- | --- |
+| v2.5.0 | 2026-12-07 | 需求：REQ-F-115 TTS 引擎接入 + REQ-F-116 VRM 皮套人；决策：DEC-116/117 已定、DEC-012/013 未决 |
 | v2.4.0 | 2026-12-06 | 需求：REQ-F-114 可扩展工具调用 + DEC-011 工具扩展路线（DSML 健壮性） |
 | v2.3.0 | 2026-12-05 | 治理：统一 ADR 索引 + AGENTS 合一（保留两区） |
 | v2.2.0 | 2026-11-12 | **合仓**：文档区并入代码仓 `docs/system/` |`n| v2.1.0 | 2026-11-12 | 08 改造为进度看板 + 07 补 M8–M10 + 组 C/D 重划 |
@@ -54,6 +55,23 @@
 
 > **未决项标题**：v1.3.0 起统一为 `### 未决事项`；更早用过 `仍需你决定` / `仍未决定` / `未决`。
 > 检索未决项请 grep **`未决`**——旧标题里也含这两个字，能一次捞全。
+
+---
+
+## [v2.5.0] · 2026-12-07 00:42 +08:00 · 需求：TTS 引擎接入（REQ-F-115）+ VRM 皮套人（REQ-F-116）
+
+**类型**：修订（MINOR：需求新增 2 条 + 决策 2 已定 / 2 未决）
+**触发**：`D:\Models` 现有 CosyVoice3 / GPT-SoVITS 权重需经 TTS seam 接入；皮套人渲染路线（`DEC-003`）经 3D 调研后收敛为 VRM + three-vrm 浏览器方案（调研结论按 `DEC-112` 不入库）
+
+| ID | 变更 | 文件 |
+| --- | --- | --- |
+| CHG-0235 | `02` 新增 §1.15 + `REQ-F-115`（TTS 引擎接入：独立本地服务 + `TTSEngine` adapter，P2 草案）；§1.12 新增 `REQ-F-116`（VRM 浏览器渲染与控制，P3 草案）；§1.12 注记 `DEC-003` → `DEC-117`；§4 变更说明；§5 矩阵；头部 v0.6.0 → v0.7.0，规模 94 → 96 条 | `docs/02-requirements.md` |
+| CHG-0236 | `11` §2 新增 `DEC-116`（TTS 模型经独立本地服务 + adapter 接入）与 `DEC-117`（VRM + three-vrm 浏览器运行时/控制，取代 `DEC-003`）；§1 新增 `DEC-012`（默认动作集）/ `DEC-013`（CosyVoice3 接入时机）；`DEC-001`/`DEC-003` 状态更新；头部 v0.3.0 → v0.4.0 | `docs/11-decisions.md` |
+| CHG-0237 | `06` TTS 选型表、本地服务层与 §9 摘要同步 `DEC-116`（GPT-SoVITS 经独立服务 + adapter 接入；轻量 ASR/TTS 仍进程内），并补形象渲染行（`DEC-117`）；`05` 补重型 TTS 内存另计注记 | `docs/06-tech-stack.md`、`docs/05-model-layer.md` |
+| CHG-0238 | `04` 缺口行、`07` M9 与悬空项、`08` WP4/WP5 卡点、`12` WP4/WP5 需求块同步；`README`（文档区）版本与需求数对齐 v2.5.0 / 96 条；根 `README` 需求数对齐；`GLOSSARY` 补 VRM/viseme/emotion/TTS adapter 词条；`API` 的 `/api/avatar` 占位注记（规范已定 `DEC-117`、代码未改） | `docs/04-oss-and-products.md`、`docs/07-roadmap.md`、`docs/08-M2process.md`、`docs/12-team-and-workpackages.md`、`README.md`、`../README.md`、`../impl/GLOSSARY.md`、`../impl/API.md` |
+
+> 本轮 **doc-only**：不改代码；`F-115`/`F-116` 的实现排期与验收由后续 ticket 决定。
+> 需求状态仍为「草案」——没有实现证据，不写"已实现"。
 
 ---
 

@@ -185,8 +185,8 @@ vad:
 | **Piper**（现 `OHF-Voice/piper1-gpl`） | ONNX，分句流式 | 首音 **56–169ms**；RTF **0.026** | 中等（`zh_CN-huayan`） | **GPL-3.0**（原 MIT 仓库 2025-08 归档） | ✅ **S2 已上线**（模型 60MB，加载 2.23s）；开源分发需评估 |
 | MeloTTS | PyTorch | 200–400ms | 较好 | MIT | 备选，替换成本低 |
 | Kokoro-82M | ONNX / PyTorch | 150–300ms | 好（中文音色有限） | Apache-2.0 | 备选 |
-| CosyVoice 2/3（0.5B） | 流式 LLM-TTS（全栈引擎） | 150ms 流式（README，GPU）；CPU 上 RTF > 1 | 最好（CER 1.21 / SS 78.0；人类 1.26 / 75.5） | Apache-2.0 | ✅ **M6 音质上限**；9 语种 + 18 方言（`08` §3.1） |
-| GPT-SoVITS | **应用**（WebUI + 克隆） | RTF 0.53（M4 CPU）/ 0.028（4060Ti） | 最好（可克隆） | MIT | ❌ 是应用不是引擎；克隆场景留到 M6 后（`08` §3.2） |
+| CosyVoice 2/3（0.5B） | 流式 LLM-TTS（全栈引擎） | 150ms 流式（README，GPU）；CPU 上 RTF > 1 | 最好（CER 1.21 / SS 78.0；人类 1.26 / 75.5） | Apache-2.0 | ✅ **M6 音质上限**；9 语种 + 18 方言（`08` §3.1）；经独立服务 + adapter 接入的**第二目标**（`DEC-116`，等推理环境就绪） |
+| GPT-SoVITS | **应用**（WebUI + 克隆） | RTF 0.53（M4 CPU）/ 0.028（4060Ti） | 最好（可克隆） | MIT | ✅ 经独立本地服务 + `TTSEngine` adapter 接入（首个验收目标，`DEC-116`）；仍不并入主进程 |
 | Silero TTS | 模型库（`torch.hub`） | 未给数字；CPU 可跑 | ❌ 无中文 | **CC BY-NC 4.0** | ❌ 语种 + 非商用，双重不合格（`08` §3.2） |
 
 **工程要点**：
@@ -198,6 +198,9 @@ vad:
 **2026-11-10 决策**：Piper 为**现役**（已上线）；**CosyVoice2 是确定的迭代目标**，
 并且可能**基于 CosyVoice2 扩展**（例如音色克隆、情感控制），而不是把它当"又一个引擎"直接替换。
 迁移时机由 §3.7 的评测与 M6 音质需求共同决定。
+
+> **2026-12-07 更新（`DEC-116`）**：TTS 模型接入方式定为**独立本地服务 + `TTSEngine` adapter**；首个验收目标是 GPT-SoVITS v5（`/tts` 现成），CosyVoice3 待推理环境就绪后作为第二目标。
+> Piper 仍是当前主链路现役引擎；本决策**不替换 Piper**，只增加可切换的 adapter。
 
 ### 3.5 唤醒
 
@@ -247,7 +250,8 @@ vad:
 | 能力 | 选型 | 说明 |
 | --- | --- | --- |
 | LLM 服务 | **Ollama**（`localhost:11434`） | OpenAI 兼容，模型管理开箱即用 |
-| ASR / TTS / VAD | **进程内**（sherpa-onnx / onnxruntime） | 延迟敏感，不走 HTTP 绕圈 |
+| ASR / 轻量 TTS / VAD | **进程内**（sherpa-onnx / onnxruntime / Piper） | 延迟敏感，不走 HTTP 绕圈 |
+| 重型 TTS（CosyVoice / GPT-SoVITS） | **独立本地服务 + `TTSEngine` adapter** | 模型运行时与主进程隔离；首个目标 GPT-SoVITS（`DEC-116`） |
 | 编排 | `asyncio` + 自研状态机 | 见 §3.1 |
 | 调度 | APScheduler + SQLite JobStore | 沿用 [ADR-0003](adr/ADR-0003-scheduler.md) |
 | 存储 | SQLite（SQLModel） | 会话 / 任务 / 审计 |
@@ -255,7 +259,7 @@ vad:
 | 配置 | `pydantic-settings` + `.env` | 类型校验 + 环境变量覆盖 |
 | 日志 | `loguru` | 结构化 JSON sink |
 
-> **为什么 ASR/TTS 不走 HTTP**：进程内调用省掉每次 5–20ms 的往返；流式场景下每帧都过一遍，累计足以吃掉 VAD 省下的延迟。LLM 例外——它天然"一次请求、流式返回"，走 HTTP 反而便于换引擎。
+> **为什么轻量 ASR/TTS 不走 HTTP**：进程内调用省掉每次 5–20ms 的往返；流式场景下每帧都过一遍，累计足以吃掉 VAD 省下的延迟。LLM 例外——它天然"一次请求、流式返回"，走 HTTP 反而便于换引擎。**重型 TTS 例外**：CosyVoice / GPT-SoVITS 的模型运行时重、加载慢，经独立本地服务 + adapter 接入（`DEC-116`），主进程不加载权重。
 
 ## 5. 模型层（摘要）
 
@@ -321,7 +325,7 @@ vault 本质是装满 `.md` 的目录，接入分四档：
 | 降噪 | **谱减**（已实现，可 bypass） | RNNoise / DeepFilterNet3 / speexdsp | 备选不排期；先用 CER 验证再升级 |
 | KWS | `openWakeWord` | sherpa-onnx KWS | 可自训、体积小 |
 | ASR | `sherpa-onnx` + Paraformer（现役） | **FunASR**（迭代）/ faster-whisper | 流式 + CPU 友好；现役准确率不足，待评测后迁移 |
-| TTS | `Piper`（现役） | **CosyVoice2**（确定迭代）/ MeloTTS | 首包最快；CosyVoice2 可能作为扩展基座 |
+| TTS | `Piper`（现役，轻量） | **GPT-SoVITS v5**（首个 adapter 目标）/ CosyVoice 3 / MeloTTS | 首包最快；重模型经独立服务接入（`DEC-116`） |
 | LLM 运行时 | **待定**：云端 DeepSeek（提示词工程 + 多轮） | Ollama / llama.cpp | 取决于需求与开发难度；本地是终态，云端是过渡 |
 | 结构化输出 | `pydantic` + 约束解码 | Outlines / instructor | 先约束解码，再校验重试 |
 | Agent 协议 | MCP Python SDK | 自研 JSON-RPC | 生态标准，简历加分 |
@@ -332,6 +336,7 @@ vault 本质是装满 `.md` 的目录，接入分四档：
 | 日志 | `loguru` | 标准 logging | 结构化日志开箱即用 |
 | 测试 | `pytest` + 音频回放夹具 | — | 语音链路必须能脱麦回归 |
 | 交付形态 | **桌面（A 线）+ 浏览器（B 线）** | — | 共用端侧模型；差异在采集与推理位置（§2.1） |
+| 形象渲染 | **three.js + `@pixiv/three-vrm`**（MIT） | Live2D（商用需授权）/ 贴图 | 浏览器 importmap + CDN ESM，无构建（`DEC-117`） |
 | Web 栈 | **stdlib `http.server` + 原生 HTML/CSS/JS** | FastAPI + 前端框架 | 无构建、以迭代速度优先（B 线现状） |
 
 ## 8. 明确不选
@@ -369,7 +374,7 @@ vault 本质是装满 `.md` 的目录，接入分四档：
 | CPU 跑 LLM 首 token 慢 | 首音超 3s，体验崩 | 短回答 + 分句流式 TTS + 4B 模型 + 提示词约束篇幅 |
 | 降噪伤语音 | ASR 反而变差 | 默认 bypass 可切，用 CER 做 A/B |
 | 唤醒误触发 | 半夜自己说话 | 二级 ASR 确认 + 静音时段禁用 |
-| Piper 中文音色机械 | 听感差 | M6 换 CosyVoice2，接口早已抽象 |
+| Piper 中文音色机械 | 听感差 | 经 `TTSEngine` adapter 接 CosyVoice / GPT-SoVITS（`DEC-116`），接口早已抽象 |
 | Piper 原仓库归档、继任转 GPL-3.0 | 维护性与许可 | 备选 CosyVoice（Apache-2.0）/ MeloTTS（MIT，已停更）；详见 `archive/08-oss-shortlist.md` |
 | **Piper 继任者也缺维护者** | 长期可能无人修 bug | README 顶部公开招募 maintainer（2026-11-05 核实）；缓解同上，且接口已抽象为 `TTSEngine` |
 | 模型许可 | 商用受限 | 全部选 Apache/MIT，逐一登记到 `docs/07` 的许可列 |

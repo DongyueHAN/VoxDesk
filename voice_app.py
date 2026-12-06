@@ -7,8 +7,6 @@ import threading
 import time
 import uuid
 
-import numpy as np
-
 import avatar  # IF-10 形象驱动（旁路）
 import paths
 
@@ -16,13 +14,12 @@ paths.install_sys_path()
 
 from llm import AgentReply, DeepSeekChat, DeepSeekError, get_api_key  # noqa: E402
 from prompts import TOOLS, system_prompt  # noqa: E402
+from providers import ASRProvider, SherpaASR  # noqa: E402
 from search import DeepSeekSearch  # noqa: E402
 from store import ConversationStore  # noqa: E402
-from voxdesk_audio import StreamingASR  # noqa: E402
+from voxdesk_audio import StreamingASR  # noqa: E402  （懒兜底工厂用；ticket 05 删）
 from voxdesk_tts import PiperEngine, TTSEngine  # noqa: E402
 
-SR = 16000
-MAX_AUDIO_SECONDS = 30
 MAX_TEXT_CHARS = 4000
 HISTORY_MESSAGES = 20
 HISTORY_CHARS = 12000
@@ -46,28 +43,37 @@ def clean_for_tts(text: str) -> str:
 
 
 class VoiceApp:
-    def __init__(self, tts_engine: TTSEngine | None = None) -> None:
+    def __init__(
+        self,
+        tts_engine: TTSEngine | None = None,
+        asr_provider: ASRProvider | None = None,
+    ) -> None:
         """tts_engine：经 TTS seam（= `TTSEngine` Protocol）注入的 adapter，
         由组合根 `server.app()` 用 `make_engine` 构造（ADR-0012）。
+        asr_provider：经 ASR seam（= `ASRProvider` Protocol）注入的 adapter，
+        组合根构造 `SherpaASR`（ticket 03）；解码/守卫/锁/计时都在 adapter 内。
 
-        不变式：**引擎非线程安全，调用方串行化**——`_tts_lock` 留在
-        `synth_wav`/`warmup`，引擎自身不保证并发安全。
-        expand–contract：不注入时 `tts()` 懒工厂兜底（ticket 05 才删除）。
+        不变式：**TTS 引擎非线程安全，调用方串行化**——`_tts_lock` 留在
+        `synth_wav`/`warmup`，引擎自身不保证并发安全。ASR 的 `_asr_lock`
+        已移入 `SherpaASR` adapter（locality），编排不再持 ASR 锁。
+        expand–contract：不注入时 `tts()`/`asr()` 懒工厂兜底（ticket 05 才删除）。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
         self.search = DeepSeekSearch()
         self._llm: DeepSeekChat | None = None
-        self._asr: StreamingASR | None = None
+        self._asr_provider: ASRProvider | None = asr_provider
         self._tts: TTSEngine | None = tts_engine
-        self._asr_lock = threading.Lock()
         self._tts_lock = threading.Lock()
 
     # ------------------------------------------------------------------ 模型
 
     def warmup(self) -> dict:
         t0 = time.perf_counter()
-        self.asr()
+        asr = self.asr()
+        load = getattr(asr, "load", None)
+        if callable(load):
+            load()  # adapter 懒加载：与原 asr() 懒工厂构造 StreamingASR 的时序一致
         asr_ms = (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
         tts = self.tts()
@@ -77,10 +83,20 @@ class VoiceApp:
         tts_ms = (time.perf_counter() - t0) * 1000
         return {"asr_ms": round(asr_ms, 1), "tts_ms": round(tts_ms, 1)}
 
-    def asr(self) -> StreamingASR:
-        if self._asr is None:
-            self._asr = StreamingASR(paths.ASR_MODEL_DIR)
-        return self._asr
+    def asr(self) -> ASRProvider:
+        """ASR seam = `ASRProvider` Protocol（`transcribe(bytes) -> Transcript`）。
+
+        解码/守卫/`_asr_lock`/计时都在 adapter 内（ADR-0012，locality）；
+        16k 单声道 PCM16 入口假设由 adapter 校验，重采样留客户端 app.js。
+        expand–contract 兼容期：未注入时懒构造 `SherpaASR` 兜底（引擎仍经
+        本模块的 `StreamingASR` 工厂、首次使用才加载，保原懒加载时序与
+        旧调用方/测试绿）；删懒兜底与具体 import 属 ticket 05（contract）。
+        """
+        if self._asr_provider is None:
+            self._asr_provider = SherpaASR(
+                engine_factory=lambda: StreamingASR(paths.ASR_MODEL_DIR)
+            )
+        return self._asr_provider
 
     def tts(self) -> TTSEngine:
         """TTS seam = `TTSEngine` Protocol（`signature`/`voices()`/`synth(text, out_path)`）。
@@ -102,24 +118,20 @@ class VoiceApp:
     # ------------------------------------------------------------------ ASR
 
     def transcribe(self, raw: bytes) -> dict:
-        if not raw:
-            raise ValueError("没有收到音频数据")
-        raw = raw[: len(raw) // 2 * 2]
-        if len(raw) < 3200:
-            raise ValueError("音频太短（至少 0.1 秒）")
-        if len(raw) > MAX_AUDIO_SECONDS * SR * 2:
-            raise ValueError(f"音频超过 {MAX_AUDIO_SECONDS} 秒")
+        """经 `ASRProvider` seam 识别：编排只转发 bytes、拼响应 dict。
 
-        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-        t0 = time.perf_counter()
-        with self._asr_lock:
-            result = self.asr().transcribe(samples)
-        total_ms = (time.perf_counter() - t0) * 1000
+        解码（bytes→float32/32768）/守卫（偶数长、0.1–30s → `ASRError`，
+        是 `ValueError`，server 400 映射保留）/`_asr_lock`/计时都在 adapter。
+        响应字段与 seam 前完全一致（/api/asr 契约，docs/impl/API.md）。
+        """
+        transcript = self.asr().transcribe(raw)
         return {
-            "text": result.text.strip(),
-            "asr_ms": round(total_ms, 1),
-            "first_char_ms": round(result.first_char_ms, 1) if result.first_char_ms is not None else None,
-            "audio_s": round(result.audio_s, 2),
+            "text": transcript.text.strip(),
+            "asr_ms": round(transcript.total_ms, 1),
+            "first_char_ms": round(transcript.first_char_ms, 1)
+            if transcript.first_char_ms is not None
+            else None,
+            "audio_s": round(transcript.audio_s, 2),
         }
 
     # ------------------------------------------------------------------ 对话
@@ -184,7 +196,7 @@ class VoiceApp:
 
     # ------------------------------------------------- chat 的 7 个私有步骤
     # 纯结构 prefactor（ticket 01）：行为与分解前完全一致。
-    # TTS 已经 `TTSEngine` seam 调用（ticket 02）；ASR/LLM seam 见 ticket 03/04。
+    # TTS/ASR 已经 seam 调用（ticket 02/03）；LLM seam 见 ticket 04。
 
     def _resolve_conversation(
         self, conversation_id: str, mode: str
@@ -389,12 +401,15 @@ class VoiceApp:
     # ------------------------------------------------------------------ 状态
 
     def status(self) -> dict:
+        # asr_loaded 原语义 = 底层 StreamingASR 已构造（懒加载后才 True）。
+        # adapter 用可选 `loaded` 属性暴露该状态；无此能力的 provider 记 False。
+        asr_loaded = bool(getattr(self._asr_provider, "loaded", False))
         return {
             "ok": True,
             "model": self._llm.model if self._llm else None,
             "default_model": "deepseek-flash",
             "api_key": bool(get_api_key()),
-            "asr_loaded": self._asr is not None,
+            "asr_loaded": asr_loaded,
             "tts_loaded": self._tts is not None,
             "search": "deepseek",
             "store": self.store.stats(),

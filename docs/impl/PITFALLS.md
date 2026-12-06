@@ -84,6 +84,7 @@
 | # | 现象 | 原因 | 对策 | 来源 |
 | --- | --- | --- | --- | --- |
 | 47 | 陪伴模式响应 `emotion=positive/negative`，但形象帧永远是 neutral | 分类器词表（positive/negative/neutral）与 `avatar.EMOTIONS`（neutral/happy/confused/angry/surprised）不一致，`avatar.emit` 把未知值归一成 neutral | ticket 01 特征化测试已钉死现状（行为保持，不修）；词表统一属加深候选 #5，接线时加映射并同步更新测试 | Web |
+| 48 | 组合根构造 adapter 时急切加载模型 → 缺模型时 `app()` 直接抛错、`/api/health` 的 `asr_loaded` 语义漂移 | 原 `voice_app.asr()` 是懒工厂：`StreamingASR` 首次 transcribe/warmup 才构造 | adapter 构造不得加载模型（`SherpaASR` 首次 transcribe/`load()` 才懒构造引擎）；缺模型时 `app()`/health 照常（`asr_loaded=false`），加载失败只在 warmup/首次识别（ticket 03 实测，端口 8803） | Web |
 
 ## 快速自检顺序
 

@@ -51,6 +51,7 @@ CosyVoice `frontend.py::_extract_spk_embedding`：16k → Kaldi fbank(80, 25ms/1
 VoxDesk-Web/
 ├─ server.py       stdlib ThreadingHTTPServer + /api/*
 ├─ voice_app.py    ASR → 多轮 LLM（工具）→ 可选 TTS
+├─ providers.py    Provider seam：ASRProvider + SherpaASR adapter（ADR-0012）
 ├─ llm.py          deepseek-flash 客户端 + 3 轮工具循环
 ├─ search.py       DeepSeek Search/Fetch API 执行 + 缓存/cache-bust
 ├─ store.py        data/chats、data/archive、上限/归档
@@ -72,7 +73,7 @@ VoxDesk-Web/
 %% diagram: WEB-05 语音对话 | updated: 2026-12-06
 flowchart LR
     U["浏览器 app.html"] -->|"文字 / F2 麦克风 / F3 桌面音频"| A["WebAudio<br/>16k PCM16"]
-    A -->|"POST /api/asr"| ASR["voxdesk_audio.StreamingASR<br/>Paraformer"]
+    A -->|"POST /api/asr"| ASR["ASRProvider seam<br/>SherpaASR adapter（组合根注入）<br/>StreamingASR Paraformer"]
     ASR -->|"text"| S["server.py"]
     S --> ST["store.py<br/>读最近多轮"]
     ST --> P["prompts.py<br/>system + tools"]
@@ -192,7 +193,12 @@ decay()（定时或写入后）
   `server.app()` 经 `make_engine("piper", warmup=False)` 构造注入（ADR-0012，
   ticket 02 expand；构造不加载，加载仍在 `main()` warmup 首次 synth，
   保持原懒加载时序；未注入时懒工厂兜底，ticket 05 contract 删除）；
-- `StreamingASR` 用 `_asr_lock` 串行化（保守处理）；
+- ASR 的 `_asr_lock` 已移入 `SherpaASR` adapter（ticket 03 expand，locality）：
+  解码（bytes→float32/32768）/守卫（偶数长、0.1–30s）/计时都在 adapter 内，
+  调用方可并发；adapter 由组合根 `server.app()` 构造注入，**构造不加载模型**，
+  底层 `StreamingASR` 首次 transcribe/load() 才懒构造（保持原懒工厂时序；
+  缺模型时 health `asr_loaded=false`，加载失败只在 warmup/首次识别）；
+  未注入时懒兜底，ticket 05 contract 删除；
 - `ConversationStore` 用 `RLock` 保护目录/元数据；文件原子替换；
 - LLM/Search 每请求独立，无共享状态；Search 结果有 5 分钟内存缓存；
 - 知识库构建/检索都在调用线程内完成；`_ROWS_CACHE` 是按索引 `mtime` 失效的只读缓存，

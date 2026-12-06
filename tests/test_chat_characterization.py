@@ -5,8 +5,9 @@ emotion 兜底、TTS 失败不丢文本、web/no-web 分叉、容量守卫 409/4
 重构前后必须同样绿。**ticket 05 会以 seam 测试取代本文件（replace-don't-layer）。**
 
 手法：TTS 经 `TTSEngine` seam 注入 FakeTTS（ticket 02 起不再 monkeypatch
-具体 PiperEngine）；DeepSeekChat / StreamingASR 仍 monkeypatch 为 fake
-（ASR/LLM seam 属 ticket 03/04）。store 用临时目录（injectable paths，
+具体 PiperEngine）；ASR 经 `ASRProvider` seam 注入 FakeASR（ticket 03 起
+不再 monkeypatch 具体 StreamingASR）；DeepSeekChat 仍 monkeypatch 为 fake
+（LLM seam 属 ticket 04）。store 用临时目录（injectable paths，
 仿 test_kb / test_memory prior art），不接真模型、不发网络请求。
 
 跑法（仓库根）：
@@ -114,9 +115,9 @@ class FakeTTS:
 
 
 class FakeASR:
-    """替身 StreamingASR：chat 链路不用它，只保证构造不碰真模型。"""
+    """替身 ASRProvider（经 seam 注入）：chat 链路不用它，只保证不碰真模型。"""
 
-    def transcribe(self, samples):  # pragma: no cover - chat 不触发
+    def transcribe(self, pcm16: bytes):  # pragma: no cover - chat 不触发
         raise AssertionError("chat 不应调用 ASR")
 
 
@@ -146,7 +147,6 @@ class ChatCase(unittest.TestCase):
         self.asr = FakeASR()
         self._patches = [
             mock.patch.object(voice_app, "DeepSeekChat", lambda *a, **k: self.llm),
-            mock.patch.object(voice_app, "StreamingASR", lambda *a, **k: self.asr),
             mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
             mock.patch.dict(os.environ, {}, clear=False),
         ]
@@ -154,7 +154,8 @@ class ChatCase(unittest.TestCase):
             p.start()
         os.environ.pop("VOXDESK_AVATAR_DEBUG", None)
         # ticket 02：TTS 经 TTSEngine seam 注入，不再 patch 具体 PiperEngine。
-        self.app = voice_app.VoiceApp(tts_engine=self.tts)
+        # ticket 03：ASR 经 ASRProvider seam 注入，不再 patch 具体 StreamingASR。
+        self.app = voice_app.VoiceApp(tts_engine=self.tts, asr_provider=self.asr)
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
         self.frames: list = []
         avatar.set_sink(RecordingSink(self.frames))

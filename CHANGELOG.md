@@ -39,9 +39,12 @@
 - README 文档阅读顺序与 Agent 开工规则
 - `docs/impl/DECISIONS.md` 新增实现 `ADR-0011`（架构迭代走 A / Provider seam 首候选）；`docs/impl/GLOSSARY.md` 增补架构迭代术语
 - `docs/impl/DECISIONS.md` `ADR-0012`（Provider seam hybrid 形状：单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine）；`docs/agents/` local markdown issue tracker 配置（`.scratch/` gitignored）
+- **`providers.py`**：Provider seam 首个 ASR 切片（实现 `ADR-0012`，ticket 03 expand）——`ASRProvider` Protocol + frozen `Transcript`（text/audio_s/first_char_ms/total_ms）+ `NullASR`/`ProviderNotConfigured`/`ASRError`（是 `ValueError`，server 400 映射保留）+ `SherpaASR` adapter（解码/守卫/`_asr_lock`/计时入 adapter；构造不加载模型，懒加载保持原懒工厂时序）
+- **`tests/test_asr_seam.py`**：26 项 seam 测试（FakeASR scripted Transcript、守卫/解码/并发/懒加载/懒兜底/组合根/缺模型路径）
 
 ### Changed
 
+- `voice_app.transcribe` 经 `ASRProvider` seam（编排不再解码/持 ASR 锁，`_asr_lock` 移入 `SherpaASR`）；`server.app()` 构造注入 `SherpaASR`；chat 特征化测试改经 seam 注入 FakeASR（23 项保绿）；未注入时懒兜底保留（ticket 05 contract 删除）；`/api/asr` 响应字段不变
 - 根 `AGENTS.md` 吸收文档区操作规约（§10）；`docs/system/AGENTS.md` 退役为指针（旧原件进 archive）；新增 `docs/system/docs/adr/INDEX.md` 统一 ADR 索引（保留两区，不翻 `ADR-0011`）
 - `paths.py` 新增 `KB_INDEX_DIR`（`data/kb`）与 `MEMORY_DIR`（`data/memory`）；随 `data/` 一起 gitignore，语料与记忆原文不入库
 - `ARCHITECTURE.md` 增加 §3.7 知识库数据流与线程说明；`STATUS.md` 更新 WP3、实测数字与缺口

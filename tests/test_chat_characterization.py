@@ -4,9 +4,10 @@
 emotion 兜底、TTS 失败不丢文本、web/no-web 分叉、容量守卫 409/413），
 重构前后必须同样绿。**ticket 05 会以 seam 测试取代本文件（replace-don't-layer）。**
 
-手法：monkeypatch 具体类 DeepSeekChat / StreamingASR / PiperEngine 为 fake，
-store 用临时目录（injectable paths，仿 test_kb / test_memory prior art），
-不接真模型、不发网络请求。
+手法：TTS 经 `TTSEngine` seam 注入 FakeTTS（ticket 02 起不再 monkeypatch
+具体 PiperEngine）；DeepSeekChat / StreamingASR 仍 monkeypatch 为 fake
+（ASR/LLM seam 属 ticket 03/04）。store 用临时目录（injectable paths，
+仿 test_kb / test_memory prior art），不接真模型、不发网络请求。
 
 跑法（仓库根）：
     & 'D:\\VoxDesk\\demo\\.venv\\Scripts\\python.exe' -m unittest discover -s tests -v
@@ -94,11 +95,16 @@ class FakeLLM:
 
 
 class FakeTTS:
-    """替身 PiperEngine：synth 写一个假 WAV 文件；可注入异常。"""
+    """替身 TTSEngine（经 seam 注入）：synth 写一个假 WAV 文件；可注入异常。"""
+
+    signature = "fake|chat-characterization|rate=0"
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, Path]] = []
         self.error: Exception | None = None
+
+    def voices(self) -> list[str]:
+        return ["fake-voice"]
 
     def synth(self, text: str, out_path) -> None:
         self.calls.append((text, Path(out_path)))
@@ -140,7 +146,6 @@ class ChatCase(unittest.TestCase):
         self.asr = FakeASR()
         self._patches = [
             mock.patch.object(voice_app, "DeepSeekChat", lambda *a, **k: self.llm),
-            mock.patch.object(voice_app, "PiperEngine", lambda *a, **k: self.tts),
             mock.patch.object(voice_app, "StreamingASR", lambda *a, **k: self.asr),
             mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
             mock.patch.dict(os.environ, {}, clear=False),
@@ -148,7 +153,8 @@ class ChatCase(unittest.TestCase):
         for p in self._patches:
             p.start()
         os.environ.pop("VOXDESK_AVATAR_DEBUG", None)
-        self.app = voice_app.VoiceApp()
+        # ticket 02：TTS 经 TTSEngine seam 注入，不再 patch 具体 PiperEngine。
+        self.app = voice_app.VoiceApp(tts_engine=self.tts)
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
         self.frames: list = []
         avatar.set_sink(RecordingSink(self.frames))

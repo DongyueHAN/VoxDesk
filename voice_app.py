@@ -19,7 +19,7 @@ from prompts import TOOLS, system_prompt  # noqa: E402
 from search import DeepSeekSearch  # noqa: E402
 from store import ConversationStore  # noqa: E402
 from voxdesk_audio import StreamingASR  # noqa: E402
-from voxdesk_tts import PiperEngine  # noqa: E402
+from voxdesk_tts import PiperEngine, TTSEngine  # noqa: E402
 
 SR = 16000
 MAX_AUDIO_SECONDS = 30
@@ -46,13 +46,20 @@ def clean_for_tts(text: str) -> str:
 
 
 class VoiceApp:
-    def __init__(self) -> None:
+    def __init__(self, tts_engine: TTSEngine | None = None) -> None:
+        """tts_engine：经 TTS seam（= `TTSEngine` Protocol）注入的 adapter，
+        由组合根 `server.app()` 用 `make_engine` 构造（ADR-0012）。
+
+        不变式：**引擎非线程安全，调用方串行化**——`_tts_lock` 留在
+        `synth_wav`/`warmup`，引擎自身不保证并发安全。
+        expand–contract：不注入时 `tts()` 懒工厂兜底（ticket 05 才删除）。
+        """
         paths.ensure_dirs()
         self.store = ConversationStore()
         self.search = DeepSeekSearch()
         self._llm: DeepSeekChat | None = None
         self._asr: StreamingASR | None = None
-        self._tts: PiperEngine | None = None
+        self._tts: TTSEngine | None = tts_engine
         self._asr_lock = threading.Lock()
         self._tts_lock = threading.Lock()
 
@@ -75,7 +82,14 @@ class VoiceApp:
             self._asr = StreamingASR(paths.ASR_MODEL_DIR)
         return self._asr
 
-    def tts(self) -> PiperEngine:
+    def tts(self) -> TTSEngine:
+        """TTS seam = `TTSEngine` Protocol（`signature`/`voices()`/`synth(text, out_path)`）。
+
+        不变式：**引擎非线程安全，调用方串行化**（`synth_wav` 持 `_tts_lock`）。
+        WAV 边界：`synth` 只产出文件路径，服务端不播放。
+        expand–contract 兼容期：未注入时仍走懒工厂构造具体 `PiperEngine`，
+        保旧调用方/测试绿；删懒工厂与具体 import 属 ticket 05（contract）。
+        """
         if self._tts is None:
             self._tts = PiperEngine(paths.PIPER_MODEL, warmup=True)
         return self._tts
@@ -169,8 +183,8 @@ class VoiceApp:
         )
 
     # ------------------------------------------------- chat 的 7 个私有步骤
-    # 纯结构 prefactor（ticket 01）：行为与分解前完全一致；
-    # Provider seam 接线见 ticket 02–04 / ADR-0012，本处不引入接口。
+    # 纯结构 prefactor（ticket 01）：行为与分解前完全一致。
+    # TTS 已经 `TTSEngine` seam 调用（ticket 02）；ASR/LLM seam 见 ticket 03/04。
 
     def _resolve_conversation(
         self, conversation_id: str, mode: str
@@ -356,6 +370,11 @@ class VoiceApp:
     # ------------------------------------------------------------------ TTS
 
     def synth_wav(self, text: str) -> tuple[str, float]:
+        """经 `TTSEngine` seam 合成 WAV，返回 (文件名, 耗时 ms)。
+
+        不变式：引擎非线程安全，调用方串行化——`_tts_lock` 必须留在这里
+        （AGENTS §3 硬约束 3）；WAV 是边界，只返回文件路径、服务端不播。
+        """
         spoken = clean_for_tts(text)
         if not spoken:
             raise ValueError("可朗读文本为空")

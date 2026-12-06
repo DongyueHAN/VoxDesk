@@ -23,9 +23,10 @@ sys.path.insert(0, str(ROOT))
 
 import paths  # noqa: E402
 import timbre  # noqa: E402
-import voice_app  # noqa: E402
+import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError  # noqa: E402
 from store import StoreError  # noqa: E402
+from voxdesk_tts import make_engine  # noqa: E402
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
@@ -37,9 +38,17 @@ _wav_lock = threading.Lock()
 
 
 def app() -> voice_app.VoiceApp:
+    """组合根（ADR-0012）：构造 TTS adapter 并经 `TTSEngine` seam 注入编排。
+
+    换 TTS 模型只动这里（make_engine 的 adapter），不改编排；
+    引擎非线程安全，串行化由 voice_app.synth_wav 的 _tts_lock 负责。
+    warmup=False：构造不加载模型，保持原懒加载时序——加载发生在
+    main() 的 warmup() 首次 synth（缺模型时 app()/health 语义与原先一致）。
+    """
     global APP
     if APP is None:
-        APP = voice_app.VoiceApp()
+        engine = make_engine("piper", model=paths.PIPER_MODEL, warmup=False)
+        APP = voice_app.VoiceApp(tts_engine=engine)
     return APP
 
 

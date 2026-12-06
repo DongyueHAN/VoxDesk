@@ -69,7 +69,7 @@ VoxDesk-Web/
 ### 3.2 数据流
 
 ```mermaid
-%% diagram: WEB-05 语音对话 | updated: 2026-11-06
+%% diagram: WEB-05 语音对话 | updated: 2026-12-06
 flowchart LR
     U["浏览器 app.html"] -->|"文字 / F2 麦克风 / F3 桌面音频"| A["WebAudio<br/>16k PCM16"]
     A -->|"POST /api/asr"| ASR["voxdesk_audio.StreamingASR<br/>Paraformer"]
@@ -81,7 +81,7 @@ flowchart LR
     T -->|"结果/sources"| L
     L -->|"reply"| S
     S --> ST
-    S -->|"speak=true"| TTS["PiperEngine<br/>out/&lt;id&gt;.wav"]
+    S -->|"speak=true"| TTS["TTSEngine seam<br/>PiperEngine adapter（组合根注入）<br/>out/&lt;id&gt;.wav"]
     S -->|"reply, sources, audio"| U
 ```
 
@@ -187,7 +187,11 @@ decay()（定时或写入后）
 
 `ThreadingHTTPServer` 每请求一线程：
 
-- `PiperEngine` 非线程安全 → `VoiceApp._tts_lock` 串行化 `synth()`；
+- TTS 引擎非线程安全（`TTSEngine` seam 不变式：调用方串行化）→
+  `VoiceApp._tts_lock` 留在 `synth_wav` 串行化 `synth()`；引擎由组合根
+  `server.app()` 经 `make_engine("piper", warmup=False)` 构造注入（ADR-0012，
+  ticket 02 expand；构造不加载，加载仍在 `main()` warmup 首次 synth，
+  保持原懒加载时序；未注入时懒工厂兜底，ticket 05 contract 删除）；
 - `StreamingASR` 用 `_asr_lock` 串行化（保守处理）；
 - `ConversationStore` 用 `RLock` 保护目录/元数据；文件原子替换；
 - LLM/Search 每请求独立，无共享状态；Search 结果有 5 分钟内存缓存；

@@ -41,10 +41,13 @@
 - `docs/impl/DECISIONS.md` `ADR-0012`（Provider seam hybrid 形状：单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine）；`docs/agents/` local markdown issue tracker 配置（`.scratch/` gitignored）
 - **`providers.py`**：Provider seam 首个 ASR 切片（实现 `ADR-0012`，ticket 03 expand）——`ASRProvider` Protocol + frozen `Transcript`（text/audio_s/first_char_ms/total_ms）+ `NullASR`/`ProviderNotConfigured`/`ASRError`（是 `ValueError`，server 400 映射保留）+ `SherpaASR` adapter（解码/守卫/`_asr_lock`/计时入 adapter；构造不加载模型，懒加载保持原懒工厂时序）
 - **`tests/test_asr_seam.py`**：26 项 seam 测试（FakeASR scripted Transcript、守卫/解码/并发/懒加载/懒兜底/组合根/缺模型路径）
+- **`providers.py` LLM 切片**（实现 `ADR-0012`，ticket 04 expand）：`LLMProvider` Protocol（单外部入口 `complete(messages, *, tools, max_rounds=3, max_tokens=900, temperature=0.7) -> Reply`）+ frozen `Reply`（text/sources/tool_rounds/model/usage/llm_ms/first_token_ms 可空=流式预留）+ `ToolExecutor` port（execute+schemas）+ **共享 ≤3 轮工具循环 `run_tool_loop`（写一次、模型无关；内部 seam = 单轮 OpenAI-compatible transport）** + `DeepSeekLLM`/`SearchTools` adapter + `NullLLM`/`LLMError`（翻译 `DeepSeekError`，502 映射保留）+ `get_llm()/set_llm()`
+- **`tests/test_llm_seam.py`**：41 项 seam 测试（ScriptedTransport 多轮 tool_call→final、ScriptedLLM/FakeTools 跨 seam、≤3 预算/强制 no-tool 末轮/异常回填/截断 12000/来源去重、emotion 复用 complete(max_tokens=8)、懒构造缺 key 路径、组合根注入）
 
 ### Changed
 
 - `voice_app.transcribe` 经 `ASRProvider` seam（编排不再解码/持 ASR 锁，`_asr_lock` 移入 `SherpaASR`）；`server.app()` 构造注入 `SherpaASR`；chat 特征化测试改经 seam 注入 FakeASR（23 项保绿）；未注入时懒兜底保留（ticket 05 contract 删除）；`/api/asr` 响应字段不变
+- `voice_app._answer`/`_classify_emotion` 经 `LLMProvider` seam 单入口（web=True 传 `ToolExecutor`，web=False tools=None 单轮；emotion 复用 `complete(max_tokens=8, temperature=0.0)`，无第二方法）；`llm.py` 缩为单轮 transport，`complete_with_tools` 变兼容 wrapper（委托 `providers.run_tool_loop`，ticket 05 删）；`server.app()` 注入 `DeepSeekLLM`（懒构造，缺 key 时 app()/health 照常）+ `SearchTools`；`Reply`→`AgentReply` 映射，`/api/chat` 响应 dict 形状与 502 wire 契约不变；chat 特征化 23 项未改保绿（懒兜底 `LegacyChatLLM`，ticket 05 删）
 - 根 `AGENTS.md` 吸收文档区操作规约（§10）；`docs/system/AGENTS.md` 退役为指针（旧原件进 archive）；新增 `docs/system/docs/adr/INDEX.md` 统一 ADR 索引（保留两区，不翻 `ADR-0011`）
 - `paths.py` 新增 `KB_INDEX_DIR`（`data/kb`）与 `MEMORY_DIR`（`data/memory`）；随 `data/` 一起 gitignore，语料与记忆原文不入库
 - `ARCHITECTURE.md` 增加 §3.7 知识库数据流与线程说明；`STATUS.md` 更新 WP3、实测数字与缺口

@@ -1,4 +1,8 @@
-"""DeepSeek Chat 客户端：多轮、函数工具（web_search / web_fetch）与非流式调用。
+"""DeepSeek Chat 客户端：单轮 transport（OpenAI-compatible，非流式）。
+
+ticket 04（LLM expand）起本模块缩为 **transport**：≤3 轮工具循环的唯一
+共享实现在 `providers.run_tool_loop`（ADR-0012，写一次、模型无关）；
+`complete_with_tools` 是兼容 wrapper（委托共享循环，ticket 05 contract 删除）。
 
 模型默认 `deepseek-flash`（官方版本 DeepSeek-V4.1-Flash-1017；`deepseek-v4.1`
 不是 API 接受的模型 ID）。不注入当前时间，实时信息由模型调用工具获得。
@@ -154,7 +158,7 @@ class DeepSeekChat:
             usage=data.get("usage"),
         )
 
-    # ------------------------------------------------------------------ 工具循环
+    # ------------------------------------------------------------------ 工具循环（兼容 wrapper）
 
     def complete_with_tools(
         self,
@@ -165,92 +169,38 @@ class DeepSeekChat:
         max_rounds: int = 3,
         max_tokens: int = 900,
     ) -> AgentReply:
-        """执行“模型请求工具 → 服务端执行 → 回填 → 再请求”的循环。
+        """兼容 wrapper（expand–contract；**ticket 05 删除**）。
+
+        ≤3 轮工具循环的**唯一共享实现**在 `providers.run_tool_loop`
+        （ADR-0012：循环写一次、模型无关，内部 seam = 单轮 transport）。
+        本方法只做三件事：旧签名（execute_tool callable + schemas 列表）
+        适配到 `ToolExecutor` port；`LLMError` 翻回 `DeepSeekError` 保旧
+        错误契约；`Reply` 映射回 `AgentReply`。不自带循环体。
 
         `execute_tool(name, arguments) -> (content: str, sources: list[dict])`
         """
         if execute_tool is None:
             raise ValueError("execute_tool 不能为空")
 
-        start = time.perf_counter()
-        working = list(messages)
-        sources: list[dict] = []
-        rounds = 0
+        import providers  # noqa: PLC0415 - 懒 import，transport 模块保持轻、避免环
 
-        for _ in range(max_rounds):
-            reply = self.chat(working, tools=tools, max_tokens=max_tokens)
-            if not reply.tool_calls:
-                if not reply.text:
-                    raise DeepSeekError("模型没有返回文本")
-                return AgentReply(
-                    text=reply.text,
-                    sources=_dedupe_sources(sources),
-                    tool_rounds=rounds,
-                    first_token_ms=reply.first_token_ms,
-                    llm_ms=(time.perf_counter() - start) * 1000,
-                    model=reply.model,
-                    usage=reply.usage,
-                )
-
-            working.append(
-                {
-                    "role": "assistant",
-                    "content": reply.text or None,
-                    "tool_calls": reply.tool_calls,
-                }
+        executor = providers.CallableTools(execute_tool, schemas=tools)
+        try:
+            reply = providers.run_tool_loop(
+                self,
+                messages,
+                tools=executor,
+                max_rounds=max_rounds,
+                max_tokens=max_tokens,
             )
-            for call in reply.tool_calls:
-                fn = call.get("function") or {}
-                name = str(fn.get("name") or "")
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    arguments = {}
-                try:
-                    content, found = execute_tool(name, arguments)
-                except Exception as exc:  # noqa: BLE001 - 工具异常回填，不打断整轮
-                    content, found = f"工具执行异常：{type(exc).__name__}: {exc}", []
-                if found:
-                    sources.extend(found)
-                working.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.get("id", ""),
-                        "content": content[:12000],
-                    }
-                )
-            rounds += 1
-
-        # 工具轮次用尽：强制模型在没有工具的情况下给出最终回答
-        final = self.chat(working, tools=None, max_tokens=max_tokens)
-        if not final.text:
-            raise DeepSeekError("工具调用后模型仍未返回文本")
+        except providers.LLMError as exc:
+            raise DeepSeekError(str(exc)) from exc
         return AgentReply(
-            text=final.text,
-            sources=_dedupe_sources(sources),
-            tool_rounds=rounds,
-            first_token_ms=final.first_token_ms,
-            llm_ms=(time.perf_counter() - start) * 1000,
-            model=final.model,
-            usage=final.usage,
+            text=reply.text,
+            sources=reply.sources,
+            tool_rounds=reply.tool_rounds,
+            first_token_ms=reply.first_token_ms,
+            llm_ms=reply.llm_ms,
+            model=reply.model,
+            usage=reply.usage,
         )
-
-
-def _dedupe_sources(sources: list[dict]) -> list[dict]:
-    seen: set[str] = set()
-    out: list[dict] = []
-    for item in sources:
-        url = str(item.get("url") or "").strip()
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        out.append(
-            {
-                "title": str(item.get("title") or url)[:160],
-                "url": url,
-                "snippet": str(item.get("snippet") or "")[:240],
-                "date": str(item.get("date") or ""),
-            }
-        )
-    return out

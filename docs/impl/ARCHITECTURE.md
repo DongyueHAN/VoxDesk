@@ -51,8 +51,9 @@ CosyVoice `frontend.py::_extract_spk_embedding`：16k → Kaldi fbank(80, 25ms/1
 VoxDesk-Web/
 ├─ server.py       stdlib ThreadingHTTPServer + /api/*
 ├─ voice_app.py    ASR → 多轮 LLM（工具）→ 可选 TTS
-├─ providers.py    Provider seam：ASRProvider + SherpaASR adapter（ADR-0012）
-├─ llm.py          deepseek-flash 客户端 + 3 轮工具循环
+├─ providers.py    Provider seam：ASRProvider/LLMProvider/ToolExecutor + adapter
+│                  + 共享 ≤3 轮工具循环 run_tool_loop（写一次，ADR-0012）
+├─ llm.py          deepseek-flash 单轮 transport（complete_with_tools 兼容 wrapper）
 ├─ search.py       DeepSeek Search/Fetch API 执行 + 缓存/cache-bust
 ├─ store.py        data/chats、data/archive、上限/归档
 ├─ prompts.py      DSH 风格 system prompt + web_search/web_fetch schema
@@ -77,9 +78,9 @@ flowchart LR
     ASR -->|"text"| S["server.py"]
     S --> ST["store.py<br/>读最近多轮"]
     ST --> P["prompts.py<br/>system + tools"]
-    P --> L["llm.py<br/>deepseek-flash"]
-    L -->|"tool_calls"| T["search.py<br/>Search / Fetch API"]
-    T -->|"结果/sources"| L
+    P --> L["LLMProvider seam<br/>DeepSeekLLM adapter（组合根注入，懒构造）<br/>共享 ≤3 轮循环 providers.run_tool_loop<br/>llm.py 单轮 transport deepseek-flash"]
+    L -->|"tool_calls"| T["ToolExecutor seam<br/>SearchTools adapter（组合根注入）<br/>search.py Search / Fetch API"]
+    T -->|"结果/sources（数据非指令）"| L
     L -->|"reply"| S
     S --> ST
     S -->|"speak=true"| TTS["TTSEngine seam<br/>PiperEngine adapter（组合根注入）<br/>out/&lt;id&gt;.wav"]
@@ -99,7 +100,9 @@ flowchart LR
 - Chat Completions，`thinking: disabled`，`tools` 传两个函数：
   - `web_search(query)` → `POST /v1/tools/search`
   - `web_fetch(url)` → `POST /v1/tools/fetch`；抓取时追加 `_voxdesk_ts` 防缓存。
-- 模型自行决定工具调用；最多 3 轮，之后强制无工具收尾。
+- 模型自行决定工具调用；最多 3 轮，之后强制无工具收尾。循环唯一实现在
+  `providers.run_tool_loop`（共享、模型无关；ticket 04）：工具异常回填为
+  content、工具内容截断 12000 字、工具结果是数据（role=tool）不是指令。
 - **不注入当前时间**；时间问题必须由模型调用工具（search → 必要时 fetch 实时时钟页）。
 - 失败/无结果时如实返回“无法确认”，不伪造。
 - 来源 URL 随 assistant 消息保存，前端展示 chips。

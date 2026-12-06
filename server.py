@@ -25,7 +25,7 @@ import paths  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError  # noqa: E402
-from providers import SherpaASR  # noqa: E402
+from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
 from store import StoreError  # noqa: E402
 from voxdesk_tts import make_engine  # noqa: E402
 
@@ -48,12 +48,22 @@ def app() -> voice_app.VoiceApp:
     首次 transcribe/load() 才懒构造，与原 voice_app.asr() 懒工厂时序一致；
     缺模型时 app()/health 不报错（asr_loaded=False），加载失败只在
     warmup/首次识别。_asr_lock 在 SherpaASR adapter 内，调用方可并发。
+    LLM（ticket 04）：DeepSeekLLM 构造**不构造 DeepSeekChat**（其 __init__
+    缺 API key 会 raise）——首次 complete 才懒构造 transport，与原
+    voice_app.llm() 懒工厂时序一致；缺 key 时 app()/health 不报错
+    （api_key=false），失败只在首次对话。≤3 轮工具循环在共享实现
+    providers.run_tool_loop（写一次），adapter 只做单轮 transport。
+    SearchTools（ToolExecutor adapter）构造不发网络请求。
     """
     global APP
     if APP is None:
         engine = make_engine("piper", model=paths.PIPER_MODEL, warmup=False)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
-        APP = voice_app.VoiceApp(tts_engine=engine, asr_provider=asr)
+        llm = DeepSeekLLM()
+        tools = SearchTools()
+        APP = voice_app.VoiceApp(
+            tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools
+        )
     return APP
 
 
@@ -156,7 +166,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
         except StoreError as exc:
             self._error(exc)
-        except DeepSeekError as exc:
+        except (DeepSeekError, LLMError) as exc:
+            # LLMError 是 seam 对 DeepSeekError 的翻译（ADR-0012）；expand 期
+            # wire 契约保持 502 + type=DeepSeekError 标签不变（API.md §2.4）。
             self._json({"error": str(exc), "type": "DeepSeekError"}, 502)
         except ValueError as exc:
             self._json({"error": str(exc), "type": "ValueError"}, 400)

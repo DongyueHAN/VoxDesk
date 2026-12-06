@@ -12,9 +12,16 @@ import paths
 
 paths.install_sys_path()
 
-from llm import AgentReply, DeepSeekChat, DeepSeekError, get_api_key  # noqa: E402
-from prompts import TOOLS, system_prompt  # noqa: E402
-from providers import ASRProvider, SherpaASR  # noqa: E402
+from llm import AgentReply, DeepSeekChat, get_api_key  # noqa: E402
+from prompts import system_prompt  # noqa: E402
+from providers import (  # noqa: E402
+    ASRProvider,
+    LegacyChatLLM,
+    LLMProvider,
+    SearchTools,
+    SherpaASR,
+    ToolExecutor,
+)
 from search import DeepSeekSearch  # noqa: E402
 from store import ConversationStore  # noqa: E402
 from voxdesk_audio import StreamingASR  # noqa: E402  （懒兜底工厂用；ticket 05 删）
@@ -47,22 +54,32 @@ class VoiceApp:
         self,
         tts_engine: TTSEngine | None = None,
         asr_provider: ASRProvider | None = None,
+        llm_provider: LLMProvider | None = None,
+        tools: ToolExecutor | None = None,
     ) -> None:
         """tts_engine：经 TTS seam（= `TTSEngine` Protocol）注入的 adapter，
         由组合根 `server.app()` 用 `make_engine` 构造（ADR-0012）。
         asr_provider：经 ASR seam（= `ASRProvider` Protocol）注入的 adapter，
         组合根构造 `SherpaASR`（ticket 03）；解码/守卫/锁/计时都在 adapter 内。
+        llm_provider：经 LLM seam（= `LLMProvider` Protocol）注入的 adapter，
+        组合根构造 `DeepSeekLLM`（ticket 04）；≤3 轮工具循环在共享实现
+        `providers.run_tool_loop`（写一次），adapter 只做单轮 transport。
+        tools：经 `ToolExecutor` port 注入的工具 adapter（组合根构造
+        `SearchTools`）；web=True 时传给 `complete`。
 
         不变式：**TTS 引擎非线程安全，调用方串行化**——`_tts_lock` 留在
         `synth_wav`/`warmup`，引擎自身不保证并发安全。ASR 的 `_asr_lock`
         已移入 `SherpaASR` adapter（locality），编排不再持 ASR 锁。
-        expand–contract：不注入时 `tts()`/`asr()` 懒工厂兜底（ticket 05 才删除）。
+        expand–contract：不注入时 `tts()`/`asr()`/`llm_provider()`/`tools()`
+        懒兜底（ticket 05 才删除）。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
         self.search = DeepSeekSearch()
         self._llm: DeepSeekChat | None = None
         self._asr_provider: ASRProvider | None = asr_provider
+        self._llm_provider: LLMProvider | None = llm_provider
+        self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
         self._tts_lock = threading.Lock()
 
@@ -111,9 +128,36 @@ class VoiceApp:
         return self._tts
 
     def llm(self) -> DeepSeekChat:
+        """旧懒工厂（expand–contract 兼容兜底用；ticket 05 删）。
+
+        构造时序原样：首次使用才构造 `DeepSeekChat`，缺 key 在此 raise。
+        """
         if self._llm is None:
             self._llm = DeepSeekChat()
         return self._llm
+
+    def llm_provider(self) -> LLMProvider:
+        """LLM seam = `LLMProvider` Protocol（`complete(messages, *, tools, ...) -> Reply`）。
+
+        ≤3 轮工具循环在共享实现 `providers.run_tool_loop`（写一次，
+        ADR-0012）；`DeepSeekLLM` adapter 只做单轮 transport + 错误翻译，
+        且懒构造（缺 key 时构造/health 不报错，首次 complete 才失败）。
+        expand–contract 兼容期：未注入时用 `LegacyChatLLM` 懒包旧 `llm()`
+        对象兜底（保旧错误语义与特征化测试绿）；删兜底属 ticket 05。
+        """
+        if self._llm_provider is None:
+            self._llm_provider = LegacyChatLLM(self.llm())
+        return self._llm_provider
+
+    def tools(self) -> ToolExecutor:
+        """ToolExecutor seam：web=True 的工具执行经此 port（search adapter）。
+
+        expand–contract 兼容期：未注入时懒包 `self.search` 兜底
+        （ticket 05 删）。
+        """
+        if self._tools is None:
+            self._tools = SearchTools(self.search)
+        return self._tools
 
     # ------------------------------------------------------------------ ASR
 
@@ -226,27 +270,25 @@ class VoiceApp:
         return messages
 
     def _answer(self, messages: list[dict], *, web: bool) -> tuple[AgentReply, float]:
-        """web=True 走工具循环（预算 3 轮）；否则单次调用。返回 (回答, 耗时 ms)。"""
+        """经 `LLMProvider` seam 单入口：web=True 传 ToolExecutor（共享 ≤3 轮
+        工具循环）；web=False tools=None 单轮。返回 (回答, 耗时 ms)。
+
+        `Reply` → `AgentReply` 映射，下游（_persist/_assemble）字段契约不变
+        （/api/chat 响应 dict 形状与 seam 前完全一致）。
+        """
         t0 = time.perf_counter()
-        if web:
-            agent = self.llm().complete_with_tools(
-                messages,
-                tools=TOOLS,
-                execute_tool=self.search.execute_tool,
-                max_rounds=3,
-            )
-        else:
-            reply = self.llm().chat(messages)
-            if not reply.text:
-                raise DeepSeekError("模型没有返回文本")
-            agent = AgentReply(
-                text=reply.text,
-                sources=[],
-                tool_rounds=0,
-                llm_ms=reply.total_ms,
-                model=reply.model,
-                usage=reply.usage,
-            )
+        reply = self.llm_provider().complete(
+            messages, tools=self.tools() if web else None, max_rounds=3
+        )
+        agent = AgentReply(
+            text=reply.text,
+            sources=reply.sources,
+            tool_rounds=reply.tool_rounds,
+            first_token_ms=reply.first_token_ms,
+            llm_ms=reply.llm_ms,
+            model=reply.model,
+            usage=reply.usage,
+        )
         llm_ms = (time.perf_counter() - t0) * 1000
         return agent, llm_ms
 
@@ -347,7 +389,11 @@ class VoiceApp:
         }
 
     def _classify_emotion(self, text: str) -> str:
-        """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。"""
+        """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。
+
+        复用 LLM seam 单入口 `complete(max_tokens=8, temperature=0.0)`
+        （tools=None 单轮；无第二方法，ADR-0012）。
+        """
         messages = [
             {
                 "role": "system",
@@ -355,7 +401,7 @@ class VoiceApp:
             },
             {"role": "user", "content": str(text)[:1200]},
         ]
-        reply = self.llm().chat(messages, max_tokens=8, temperature=0.0)
+        reply = self.llm_provider().complete(messages, max_tokens=8, temperature=0.0)
         raw = (reply.text or "").strip().lower()
         for label in ("negative", "positive", "neutral"):
             if label in raw:
@@ -404,9 +450,15 @@ class VoiceApp:
         # asr_loaded 原语义 = 底层 StreamingASR 已构造（懒加载后才 True）。
         # adapter 用可选 `loaded` 属性暴露该状态；无此能力的 provider 记 False。
         asr_loaded = bool(getattr(self._asr_provider, "loaded", False))
+        # model 原语义 = 首次对话构造客户端后才非 None。注入的 LLM adapter
+        # 用可选 `model` 属性暴露（DeepSeekLLM 懒构造 transport 前为 None）。
+        if self._llm is not None:
+            model = self._llm.model
+        else:
+            model = getattr(self._llm_provider, "model", None)
         return {
             "ok": True,
-            "model": self._llm.model if self._llm else None,
+            "model": model,
             "default_model": "deepseek-flash",
             "api_key": bool(get_api_key()),
             "asr_loaded": asr_loaded,

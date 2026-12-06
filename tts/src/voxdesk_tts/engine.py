@@ -31,7 +31,15 @@ class EngineVoice:
 
 
 class TTSEngine(Protocol):
-    """引擎要满足的两件事：报音色、把文本写成 WAV。"""
+    """引擎要满足的两件事：报音色、把文本写成 WAV。
+
+    不变式（ADR-0012 决策 4）：引擎非线程安全，调用方串行化（_tts_lock 在
+    voice_app.synth_wav）；WAV 是边界，synth 只产出文件路径、服务端不播。
+
+    `loaded` 是 adapter 的**可选能力**（duck-typed，仿 SherpaASR.loaded），
+    供 /api/health 的 tts_loaded（"模型是否已常驻"，API.md §2.1）读取；
+    不进 Protocol，保持单入口形状。
+    """
 
     signature: str
     """缓存键的一部分。换引擎 / 换音色 / 改语速必须变，否则会读到旧音频。"""
@@ -50,6 +58,12 @@ class SapiEngine:
     def __init__(self, voice: str | None = None, rate: int = 0) -> None:
         self.voice = voice
         self.rate = rate
+
+    @property
+    def loaded(self) -> bool:
+        """常驻态（/api/health tts_loaded 可选能力）：SAPI 是系统组件，
+        零模型零下载，构造即就绪，恒 True。"""
+        return True
 
     @property
     def signature(self) -> str:
@@ -92,6 +106,15 @@ class PiperEngine:
             self._load()
 
     # ---- 协议 ----
+
+    @property
+    def loaded(self) -> bool:
+        """模型是否已常驻（/api/health tts_loaded 可选能力，API.md §2.1）。
+
+        反映真实加载态而非构造：warmup=False 构造后 / 缺模型加载失败后
+        为 False；首次 synth 或 warmup() 成功加载后才 True。
+        """
+        return self._voice is not None
 
     @property
     def signature(self) -> str:

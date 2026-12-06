@@ -5,6 +5,8 @@
 `_tts_lock` 留在 voice_app 串行化非线程安全引擎，WAV 边界（只产文件不播）。
 ticket 05 contract：懒工厂已删——未注入 → NullTTS fail-fast
 （ProviderNotConfigured），模块级 set_tts 是 AvatarSink 式注入点。
+code-review 修复：tts_loaded 反映模型常驻态（adapter 可选 `loaded` 能力，
+与 asr_loaded 对称；Piper 懒加载 / SAPI 构造即就绪），见 LoadedStatusTests。
 
 stdlib unittest + 临时目录（仿 test_kb / test_memory prior art），
 不接真模型、不发网络请求。
@@ -218,6 +220,99 @@ class CompositionRootTests(unittest.TestCase):
                 "piper", model=server.paths.PIPER_MODEL, warmup=False
             )
             self.assertIs(app.tts(), fake)
+
+
+class LoadedStatusTests(unittest.TestCase):
+    """tts_loaded = 模型是否已常驻（API.md §2.1，code-review 修复）。
+
+    构造 ≠ 加载：make_engine(warmup=False) 构造后 / 缺模型加载失败后
+    status()["tts_loaded"] 必须 False；warmup 成功加载后才 True。
+    与 asr_loaded 对称：读 adapter 可选 `loaded` 能力（duck-typed），
+    构造器注入与模块 setter 注入都生效。不接真模型（piper 用替身模块）。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.out = base / "out"
+        self.out.mkdir()
+        self._patch = mock.patch.object(voice_app.paths, "OUT_DIR", self.out)
+        self._patch.start()
+        self.base = base
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        self._tmp.cleanup()
+
+    def _app(self, engine) -> voice_app.VoiceApp:
+        app = voice_app.VoiceApp(tts_engine=engine)
+        app.store = store.ConversationStore(self.base / "chats", self.base / "archive")
+        return app
+
+    def _fake_piper(self):
+        """替身 piper 模块：PiperVoice.load 返回哨兵，不接真模型。"""
+        import types
+
+        module = types.ModuleType("piper")
+        module.PiperVoice = mock.Mock()
+        module.PiperVoice.load.return_value = object()
+        return module
+
+    def test_missing_model_constructed_but_not_loaded_status_false(self) -> None:
+        from voxdesk_tts import PiperEngine
+
+        engine = PiperEngine(self.base / "no-such-model.onnx", warmup=False)
+        app = self._app(engine)
+        self.assertFalse(engine.loaded)  # 构造 ≠ 常驻
+        self.assertFalse(app.status()["tts_loaded"])
+        with self.assertRaises(FileNotFoundError):
+            engine.warmup()  # 缺模型：加载失败只在 warmup
+        self.assertFalse(engine.loaded)
+        self.assertFalse(app.status()["tts_loaded"])  # 失败后仍 False，无假阳性
+
+    def test_warmup_success_flips_loaded_and_status_true(self) -> None:
+        from voxdesk_tts import PiperEngine
+
+        model = self.base / "fake-model.onnx"
+        model.write_bytes(b"fake")  # 只过 exists() 检查；load 用替身
+        engine = PiperEngine(model, warmup=False)
+        app = self._app(engine)
+        self.assertFalse(app.status()["tts_loaded"])  # warmup 前
+        with mock.patch.dict(sys.modules, {"piper": self._fake_piper()}):
+            engine.warmup()
+        self.assertTrue(engine.loaded)
+        self.assertTrue(app.status()["tts_loaded"])  # 成功加载后常驻
+
+    def test_sapi_ready_at_construction_status_true(self) -> None:
+        from voxdesk_tts import SapiEngine
+
+        engine = SapiEngine()  # 系统组件，零模型，构造即就绪
+        self.assertTrue(engine.loaded)
+        self.assertTrue(self._app(engine).status()["tts_loaded"])
+
+    def test_module_setter_injection_reflects_loaded_symmetrically(self) -> None:
+        from voxdesk_tts import PiperEngine
+
+        model = self.base / "fake-model.onnx"
+        model.write_bytes(b"fake")
+        engine = PiperEngine(model, warmup=False)
+        original = providers.get_tts()
+        try:
+            providers.set_tts(engine)
+            app = voice_app.VoiceApp()  # 构造器不注入 → 模块 getter
+            app.store = store.ConversationStore(self.base / "chats", self.base / "archive")
+            self.assertFalse(app.status()["tts_loaded"])
+            with mock.patch.dict(sys.modules, {"piper": self._fake_piper()}):
+                engine.warmup()
+            self.assertTrue(app.status()["tts_loaded"])
+        finally:
+            providers.set_tts(original)
+
+    def test_engine_without_loaded_capability_reports_false(self) -> None:
+        # loaded 是可选能力（不进 Protocol）：无此能力的 adapter 记 False
+        app = self._app(FakeTTS())
+        self.assertFalse(hasattr(app.tts(), "loaded"))
+        self.assertFalse(app.status()["tts_loaded"])
 
 
 if __name__ == "__main__":

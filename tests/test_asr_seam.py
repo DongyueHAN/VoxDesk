@@ -2,8 +2,9 @@
 
 测试面 = 接口（ADR-0012）：FakeASR（scripted Transcript、断言 16k mono
 PCM16 入口）跨 seam 注入，验证 transcribe 只依赖 `transcribe(bytes) ->
-Transcript`；SherpaASR adapter 的守卫（偶数长/0.1–30s → ASRError，是
-ValueError，server 400 映射保留）、解码（float32/32768）、`_asr_lock`
+Transcript`；SherpaASR adapter 的奇数长截尾对齐（API.md §2.3，不报错）+
+空/太短/太长守卫（0.1–30s → ASRError，是 ValueError，server 400 映射
+保留）、解码（float32/32768）、`_asr_lock`
 串行化（已移入 adapter）、懒加载时序（构造不加载，首次 transcribe/load
 才构造引擎；缺模型只在加载时报错）与组合根注入。
 ticket 05 contract：懒兜底已删——未注入 → NullASR fail-fast
@@ -211,8 +212,20 @@ class SherpaGuardTests(unittest.TestCase):
     def test_empty_rejected(self) -> None:
         self.assert_guard(b"", "没有收到音频数据")
 
-    def test_odd_byte_length_rejected(self) -> None:
-        self.assert_guard(b"\x00" * 3201, "偶数")
+    def test_odd_byte_length_truncated_not_rejected(self) -> None:
+        # API.md §2.3（base 契约，code-review 修复恢复）：奇数长度截掉尾
+        # 字节（int16 对齐），不报错；截断后再过 0.1–30s 守卫。
+        raw = b"\x00\x00" * 1600 + b"\x7f"  # 3201 bytes：1s + 1 个奇数尾字节
+        transcript = self.asr.transcribe(raw)
+        self.assertIsInstance(transcript, Transcript)
+        self.assertEqual(len(self.engine.calls), 1)
+        samples = self.engine.calls[0]
+        self.assertEqual(len(samples), 1600)  # 尾字节被截掉，偶数对齐进引擎
+        self.assertEqual(samples.dtype.name, "float32")
+
+    def test_odd_length_truncated_before_min_guard(self) -> None:
+        # 截尾后不足 0.1s 仍按"太短"拒绝（守卫顺序与 base 一致：先截断后守卫）
+        self.assert_guard(b"\x00" * 3199, "音频太短（至少 0.1 秒）")
 
     def test_too_short_rejected(self) -> None:
         self.assert_guard(b"\x00\x00" * 1599, "音频太短（至少 0.1 秒）")

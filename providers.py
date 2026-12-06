@@ -74,8 +74,9 @@ class Transcript:
 class ASRProvider(Protocol):
     """ASR seam 单动词入口：16k 单声道 PCM16 bytes 进，`Transcript` 出。
 
-    adapter 负责解码（bytes→float32/32768）、守卫（偶数长、0.1–30s）、
-    串行化锁与计时（locality，ADR-0012）；调用方可并发调用。
+    adapter 负责解码（bytes→float32/32768）、奇数长截尾对齐（API.md §2.3，
+    不报错）+ 空/太短/太长守卫（0.1–30s）、串行化锁与计时（locality，
+    ADR-0012）；调用方可并发调用。
     生命周期/状态（`load()`/`loaded`）是 adapter 的可选能力，供 warmup 与
     /api/health 使用，不进 Protocol（保持单入口形状）。
     """
@@ -155,8 +156,9 @@ class SherpaASR:
         raw = bytes(pcm16)
         if not raw:
             raise ASRError("没有收到音频数据")
-        if len(raw) % 2:
-            raise ASRError("音频字节长度必须为偶数（16k 单声道 PCM16）")
+        # 奇数长度：截掉尾字节对齐 int16，不报错（API.md §2.3，与 seam 前
+        # base 语义一致）；截断后再做 0.1–30s 守卫（顺序也与 base 一致）。
+        raw = raw[: len(raw) // 2 * 2]
         if len(raw) < MIN_AUDIO_BYTES:
             raise ASRError("音频太短（至少 0.1 秒）")
         if len(raw) > MAX_AUDIO_BYTES:
@@ -369,6 +371,25 @@ def dedupe_sources(sources: list[dict]) -> list[dict]:
     return out
 
 
+def _reply_from(
+    reply: ChatReply, *, sources: list[dict], rounds: int, start: float
+) -> Reply:
+    """单轮 `ChatReply` → frozen `Reply`（循环三个出口共用，7 字段只写一处）。
+
+    `llm_ms` 是调用方视角墙钟（从 `start` 起算，含全部工具轮）；
+    `first_token_ms` 透传 transport（非流式恒 None）。
+    """
+    return Reply(
+        text=reply.text,
+        sources=sources,
+        tool_rounds=rounds,
+        model=reply.model,
+        usage=reply.usage,
+        llm_ms=(time.perf_counter() - start) * 1000,
+        first_token_ms=reply.first_token_ms,
+    )
+
+
 def run_tool_loop(
     transport: ChatTransport,
     messages: list[dict],
@@ -401,15 +422,7 @@ def run_tool_loop(
         )
         if not reply.text:
             raise LLMError("模型没有返回文本")
-        return Reply(
-            text=reply.text,
-            sources=[],
-            tool_rounds=0,
-            model=reply.model,
-            usage=reply.usage,
-            llm_ms=(time.perf_counter() - start) * 1000,
-            first_token_ms=reply.first_token_ms,
-        )
+        return _reply_from(reply, sources=[], rounds=0, start=start)
 
     schemas = tools.schemas
     sources: list[dict] = []
@@ -423,14 +436,8 @@ def run_tool_loop(
         if not reply.tool_calls:
             if not reply.text:
                 raise LLMError("模型没有返回文本")
-            return Reply(
-                text=reply.text,
-                sources=dedupe_sources(sources),
-                tool_rounds=rounds,
-                model=reply.model,
-                usage=reply.usage,
-                llm_ms=(time.perf_counter() - start) * 1000,
-                first_token_ms=reply.first_token_ms,
+            return _reply_from(
+                reply, sources=dedupe_sources(sources), rounds=rounds, start=start
             )
 
         working.append(
@@ -467,14 +474,8 @@ def run_tool_loop(
     final = transport.chat(working, tools=None, max_tokens=max_tokens, temperature=temperature)
     if not final.text:
         raise LLMError("工具调用后模型仍未返回文本")
-    return Reply(
-        text=final.text,
-        sources=dedupe_sources(sources),
-        tool_rounds=rounds,
-        model=final.model,
-        usage=final.usage,
-        llm_ms=(time.perf_counter() - start) * 1000,
-        first_token_ms=final.first_token_ms,
+    return _reply_from(
+        final, sources=dedupe_sources(sources), rounds=rounds, start=start
     )
 
 

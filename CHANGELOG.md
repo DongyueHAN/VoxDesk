@@ -60,6 +60,7 @@
 - 明确 `web_fetch` SSRF、鉴权、CI、依赖锁定等待办
 - **Provider seam contract（ticket 05，ADR-0012 落地收尾）**：`voice_app` 删 `tts()/asr()/llm_provider()/tools()` 懒兜底与旧 `llm()` 工厂，删具体模型 import（`PiperEngine`/`StreamingASR`/`DeepSeekChat`）——编排只依赖 Provider 抽象；未注入 → Null fail-fast（`ProviderNotConfigured`）；`server.app()` 唯一组合根（TTS `make_engine(warmup=False)`/`SherpaASR`/`DeepSeekLLM`/`SearchTools`，懒加载/缺 key/缺模型语义保持）；`_tts_lock` 留 `synth_wav`（硬约束 3）、`_asr_lock` 在 `SherpaASR`；`/api/chat`、`/api/asr` 响应形状与 400/502 映射**不变**（API.md 无需改）；163 项单测绿 + 端口 8805 全冒烟（数字见 STATUS §5；浏览器/CDP/热键/真麦克风未验证）
 - `llm.py` 缩为**纯单轮 transport**（`DeepSeekChat.chat`/`ChatReply`/`DeepSeekError`/`get_api_key`）；编排直接用 seam 的 frozen `Reply`；文档同步：ARCHITECTURE（seam 注入/锁位置）、STATUS（能力 18 + 数字）、PITFALLS（#50 更新、#51/#52 新增）、DECISIONS（ADR-0012 Accepted·已落地）
+- **code-review 廉价重构（行为保持）**：`run_tool_loop` 三处 7 字段 Reply 构造收敛为共享 `_reply_from`（循环仍唯一）；`voice_app.llm_provider()` 更名 `llm()`（与 `asr()/tts()/tools()` 命名一致，ticket 05 删掉的旧懒工厂名字已释放；构造器参数名不变），调用方/测试同步。TurnResult data-clump、对象 typing/getattr 形式化**暂缓**（未来候选）
 
 ### Removed
 
@@ -73,7 +74,11 @@
 
 ### Fixed
 
-- 无（待补）
+- **Provider seam code-review 修复（ADR-0012，provider-seam-review-fix）**：
+  - `SherpaASR.transcribe` 恢复 base/API.md §2.3 奇数长**截尾对齐**契约（`raw[: len//2*2]`，不报错；先截断后 0.1–30s 守卫）——ticket 03 误改为"偶数长守卫→400"；seam 测试改断言截尾后转写（+截断先于 min 守卫用例）；API.md 未改（本就准确）
+  - `/api/health` `tts_loaded` 改读引擎可选 `loaded` **模型常驻态**（`PiperEngine._voice is not None`、`SapiEngine` 构造即就绪），与 `asr_loaded` 对称；修复 `make_engine(warmup=False)` 构造即 true 的假阳性（缺模型/warmup 前现报 false）；构造器与模块 setter 注入都生效；新增 `LoadedStatusTests` 5 项
+  - `TTSEngine` Protocol docstring 补不变式声明："引擎非线程安全，调用方串行化（_tts_lock 在 voice_app.synth_wav）；WAV 是边界，synth 只产出文件路径、服务端不播"（ADR-0012 决策 4，仅 docstring）
+  - 文档同步：DECISIONS（ADR-0012 决策 1 措辞"截尾对齐"非"守卫拒绝" + 修复记录）、ARCHITECTURE（守卫/常驻态措辞）、STATUS（169 项 + 端口 8806 冒烟数字）、PITFALLS（#53/#54）；浏览器/CDP/F2/F3/真麦克风**未验证**（无浏览器环境）
 
 ## [w0.6] - 2026-11-06
 

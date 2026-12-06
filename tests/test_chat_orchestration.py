@@ -493,7 +493,14 @@ class ContractTests(OrchestrationCase):
     def test_voice_app_has_no_concrete_model_imports(self) -> None:
         for name in ("PiperEngine", "StreamingASR", "DeepSeekChat"):
             self.assertFalse(hasattr(voice_app, name), f"voice_app 不应再 import {name}")
-        self.assertFalse(hasattr(voice_app.VoiceApp, "llm"), "旧 llm() 懒工厂应已删除")
+        # code-review 修复：llm_provider() 更名 llm()（与 asr()/tts()/tools()
+        # 命名一致）。llm() 现在是 seam 访问器而非旧懒工厂——未注入返回
+        # 模块 Null 默认，不自建任何具体模型。
+        self.assertFalse(
+            hasattr(voice_app.VoiceApp, "llm_provider"), "llm_provider() 应已更名 llm()"
+        )
+        app = voice_app.VoiceApp()
+        self.assertIsInstance(app.llm(), providers.NullLLM)
 
     def test_uninjected_providers_fail_fast_and_roll_back(self) -> None:
         app = voice_app.VoiceApp()  # 不注入 → providers 模块 Null 默认

@@ -37,7 +37,7 @@
 | 15 | 模型本地化 | 停外部源码 | `audio/`、`tts/` 源码 + 模型都在本仓库 |
 | 16 | 知识库索引与检索 | `python kb.py --build` / `--search "词"` | 本仓 `docs/` 43 篇 → 682 片段；命中带 `path:起-止行` |
 | 17 | 长期记忆（内核） | `python memory.py --add / --search / --decay` | 事件/日程/偏好三类写入；"昨天早饭"命中 11-18；"明天有什么安排"时间兜底命中；技术内容被域过滤拒收 |
-| 18 | Provider seam（换模型只动 adapter） | 163 项单测 + 端口 8805 冒烟 | **已落地**（ADR-0012，tickets 01–05）：编排只依赖 `ASRProvider`/`LLMProvider`/`TTSEngine`/`ToolExecutor` 抽象；`server.app()` 唯一组合根；未注入 Null fail-fast；≤3 轮工具循环唯一实现 `providers.run_tool_loop`；`_tts_lock` 留 `synth_wav`、`_asr_lock` 在 `SherpaASR` |
+| 18 | Provider seam（换模型只动 adapter） | 169 项单测 + 端口 8805/8806 冒烟 | **已落地**（ADR-0012，tickets 01–05 + code-review 修复）：编排只依赖 `ASRProvider`/`LLMProvider`/`TTSEngine`/`ToolExecutor` 抽象；`server.app()` 唯一组合根；未注入 Null fail-fast；≤3 轮工具循环唯一实现 `providers.run_tool_loop`；`_tts_lock` 留 `synth_wav`、`_asr_lock` 在 `SherpaASR`；奇数长截尾对齐（API.md §2.3）、`tts_loaded` 反映模型常驻态（可选 `loaded`，与 `asr_loaded` 对称）、`llm()` 访问器命名统一 |
 
 ## 2. 不能跑 / 只做了一半
 
@@ -65,8 +65,8 @@
 | 文件 | 行数 | 作用 |
 | --- | --- | --- |
 | `server.py` | 325 | HTTP 路由、静态、ASR/chat/chats/timbre；唯一组合根 `app()` |
-| `voice_app.py` | 448 | ASR → LLM → 存储 → TTS 编排（只依赖 Provider 抽象） |
-| `providers.py` | 573 | Provider seam：ports/Null/get-set + adapter + 共享工具循环 |
+| `voice_app.py` | 458 | ASR → LLM → 存储 → TTS 编排（只依赖 Provider 抽象） |
+| `providers.py` | 574 | Provider seam：ports/Null/get-set + adapter + 共享工具循环 |
 | `llm.py` | 149 | DeepSeek Chat 纯单轮 transport（循环在 providers） |
 | `search.py` | 174 | Search/Fetch API + 缓存 + 防缓存抓取 |
 | `store.py` | 273 | 会话 JSON、1MB/30/100、归档清理 |
@@ -74,9 +74,9 @@
 | `memory.py` | 664 | 长期记忆：写入/检索/遗忘（`ADR-0010`） |
 | `tests/test_kb.py` | 246 | `kb.py` 单测（27 项，stdlib unittest） |
 | `tests/test_memory.py` | 308 | `memory.py` 单测（40 项，不接 LLM） |
-| `tests/test_chat_orchestration.py` | 543 | chat 编排 seam 测试（27 项，fake 经 Provider 接口注入；取代临时特征化 23 项） |
-| `tests/test_tts_seam.py` | 224 | TTS seam 测试（10 项） |
-| `tests/test_asr_seam.py` | 408 | ASR seam 测试（25 项） |
+| `tests/test_chat_orchestration.py` | 550 | chat 编排 seam 测试（27 项，fake 经 Provider 接口注入；取代临时特征化 23 项） |
+| `tests/test_tts_seam.py` | 319 | TTS seam 测试（15 项，含 tts_loaded 常驻态 5 项） |
+| `tests/test_asr_seam.py` | 421 | ASR seam 测试（26 项，含奇数长截尾 2 项） |
 | `tests/test_llm_seam.py` | 554 | LLM seam 测试（34 项，共享循环/懒构造/组合根） |
 | `prompts.py` | 95 | DSH 风格提示词 + 工具 schema |
 | `static/app.html` | 105 | 对话应用骨架 |
@@ -117,9 +117,10 @@
 | 知识库 1 万篇全量建索引 | 冷缓存 111s / 热缓存 6.5s（验收线 5min，**通过**） |
 | 知识库 1 万篇单篇增量 | 0.9–2.4s（验收线 5s，**通过**） |
 | 知识库检索 1 万篇 | 87ms 冷 / 72ms 热（预分词缓存后） |
-| 单测总量 | 163 项 / 2.5s（`unittest discover -s tests`：知识库 27 + 长期记忆 40 + chat 编排 seam 27 + TTS seam 10 + ASR seam 25 + LLM seam 34；2026-12-06，provider-seam-05 worktree；临时特征化 23 项已被 seam 编排测试取代，replace-don't-layer） |
+| 单测总量 | 169 项 / 1.7s（`unittest discover -s tests`：知识库 27 + 长期记忆 40 + chat 编排 seam 27 + TTS seam 15 + ASR seam 26 + LLM seam 34；2026-12-06，provider-seam-review-fix worktree；code-review 修复新增 tts_loaded 常驻态 5 项 + 奇数长截尾 2 项替换原"奇数→400"1 项） |
 | contract 冒烟（端口 8805，ticket 05） | 预热 ASR 1023.2ms + TTS 2705.0ms；general web=false llm_ms 451；companion+speak emotion=positive（emotion_ms 361.6）、tts_ms 222.8、wav 335916B（/api/wav 200）；web=true 时间问题 tool_rounds=3、6 来源、llm_ms 25794，答案与实时时钟一致（14:08）；/api/asr 10.05s 模型自带 test wav asr_ms 1628.1、首字 326.6；health 首次对话前 model=null、对话后 deepseek-flash；31st 新建 409；归档/恢复/删除/刷新 GET 通过；`/`、`/voice` 200（2026-12-06，worktree provider-seam-05） |
-| 浏览器/CDP/热键/真麦克风 | **未验证**（ticket 05 无浏览器环境；F2/F3、陪伴表情 UI、413 前端提示未跑真机；413 守卫由单测覆盖） |
+| code-review 修复冒烟（端口 8806） | 预热 ASR 1178.5ms + TTS 3299.7ms；**warmup 前 tts_loaded=false/asr_loaded=false（进程内实测），warmup 后均 true**；缺模型 PiperEngine loaded=false（单测钉死）；**奇数长 150079B（4.69s test wav 截尾 1 字节）POST /api/asr → 200**（asr_ms 678.9、首字 95.2、audio_s 5.19，非 400）；空 body/太短仍 400；general web=false llm_ms 594；companion+speak emotion=positive（emotion_ms 355）、tts_ms 760.5、wav 421932B（/api/wav 200）；web=true 时间问题 tool_rounds=1、5 来源、llm_ms 1656，答案与实时时钟一致（14:19）；health 首次对话前 model=null、对话后 deepseek-flash；`/`、`/voice` 200（2026-12-06，worktree provider-seam-review-fix） |
+| 浏览器/CDP/热键/真麦克风 | **未验证**（ticket 05 与 code-review 修复均无浏览器环境；F2/F3、陪伴表情 UI、413 前端提示未跑真机；413 守卫由单测覆盖） |
 
 ## 6. 与原框架的差距
 

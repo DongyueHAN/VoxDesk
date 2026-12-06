@@ -489,7 +489,7 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertFalse(hasattr(voice_app, "DeepSeekChat"))
         result = self.chat(web=True)
         self.assertEqual(result["reply"], "默认回答")
-        self.assertIs(self.app.llm_provider(), self.llm)
+        self.assertIs(self.app.llm(), self.llm)
         self.assertIs(self.app.tools(), self.tools)
 
 
@@ -519,9 +519,9 @@ class CompositionRootTests(unittest.TestCase):
             server, "make_engine", return_value=FakeTTS()
         ), mock.patch.object(server, "SherpaASR", return_value=FakeASR()):
             app = server.app()
-            self.assertIsInstance(app.llm_provider(), DeepSeekLLM)
+            self.assertIsInstance(app.llm(), DeepSeekLLM)
             self.assertIsInstance(app.tools(), SearchTools)
-            self.assertIsNone(app.llm_provider().model)  # transport 未构造
+            self.assertIsNone(app.llm().model)  # transport 未构造
             status = app.status()
             self.assertTrue(status["ok"])
             self.assertIsNone(status["model"])

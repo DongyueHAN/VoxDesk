@@ -125,8 +125,11 @@ class VoiceApp:
             return self._tts
         return providers.get_tts()
 
-    def llm_provider(self) -> LLMProvider:
+    def llm(self) -> LLMProvider:
         """LLM seam = `LLMProvider` Protocol（`complete(messages, *, tools, ...) -> Reply`）。
+
+        命名与 asr()/tts()/tools() 一致（code-review 修复；原 llm_provider()，
+        ticket 05 删掉的旧 llm() 懒工厂名字已释放）。
 
         ≤3 轮工具循环在共享实现 `providers.run_tool_loop`（写一次，
         ADR-0012）；`DeepSeekLLM` adapter 只做单轮 transport + 错误翻译，
@@ -153,8 +156,9 @@ class VoiceApp:
     def transcribe(self, raw: bytes) -> dict:
         """经 `ASRProvider` seam 识别：编排只转发 bytes、拼响应 dict。
 
-        解码（bytes→float32/32768）/守卫（偶数长、0.1–30s → `ASRError`，
-        是 `ValueError`，server 400 映射保留）/`_asr_lock`/计时都在 adapter。
+        解码（bytes→float32/32768）/奇数长截尾对齐（API.md §2.3，不报错）/
+        空/太短/太长守卫（0.1–30s → `ASRError`，是 `ValueError`，server 400
+        映射保留）/`_asr_lock`/计时都在 adapter。
         响应字段与 seam 前完全一致（/api/asr 契约，docs/impl/API.md）。
         """
         transcript = self.asr().transcribe(raw)
@@ -267,7 +271,7 @@ class VoiceApp:
         形状与 seam 前完全一致）。
         """
         t0 = time.perf_counter()
-        reply = self.llm_provider().complete(
+        reply = self.llm().complete(
             messages, tools=self.tools() if web else None, max_rounds=3
         )
         llm_ms = (time.perf_counter() - t0) * 1000
@@ -382,7 +386,7 @@ class VoiceApp:
             },
             {"role": "user", "content": str(text)[:1200]},
         ]
-        reply = self.llm_provider().complete(messages, max_tokens=8, temperature=0.0)
+        reply = self.llm().complete(messages, max_tokens=8, temperature=0.0)
         raw = (reply.text or "").strip().lower()
         for label in ("negative", "positive", "neutral"):
             if label in raw:
@@ -432,17 +436,23 @@ class VoiceApp:
         # adapter 用可选 `loaded` 属性暴露该状态；无此能力的 provider（含
         # NullASR）记 False。status 只读可选能力，不触发任何加载/构造。
         asr_loaded = bool(getattr(self.asr(), "loaded", False))
+        # tts_loaded 语义 = 模型是否已常驻（API.md §2.1），不是"已构造"：
+        # make_engine(warmup=False) 构造后 / 缺模型加载失败后为 False，
+        # warmup 成功加载后才 True。与 asr_loaded 对称，读 adapter 可选
+        # `loaded` 能力（PiperEngine/SapiEngine 提供；NullTTS 等无此能力
+        # 记 False）；构造器注入与模块 setter 注入都生效，只读不触发加载。
+        tts_loaded = bool(getattr(self.tts(), "loaded", False))
         # model 原语义 = 首次对话构造 transport 后才非 None。LLM adapter
         # 用可选 `model` 属性暴露（DeepSeekLLM 懒构造 transport 前为 None；
         # NullLLM 无此能力 → None）。
-        model = getattr(self.llm_provider(), "model", None)
+        model = getattr(self.llm(), "model", None)
         return {
             "ok": True,
             "model": model,
             "default_model": "deepseek-flash",
             "api_key": bool(get_api_key()),
             "asr_loaded": asr_loaded,
-            "tts_loaded": self._tts is not None,
+            "tts_loaded": tts_loaded,
             "search": "deepseek",
             "store": self.store.stats(),
         }

@@ -203,9 +203,12 @@ decay()（定时或写入后）
   `VoiceApp._tts_lock` 留在 `synth_wav` 串行化 `synth()`；引擎由组合根
   `server.app()` 经 `make_engine("piper", warmup=False)` 构造注入（ADR-0012，
   ticket 02 expand；构造不加载，加载仍在 `main()` warmup 首次 synth，
-  保持原懒加载时序）；
+  保持原懒加载时序）；health `tts_loaded` 读引擎可选 `loaded` 属性
+  （**模型常驻态，非构造**，与 `asr_loaded` 对称；Piper 懒加载 voice、
+  SAPI 构造即就绪，无此能力的 adapter 记 false）；
 - ASR 的 `_asr_lock` 已移入 `SherpaASR` adapter（ticket 03 expand，locality）：
-  解码（bytes→float32/32768）/守卫（偶数长、0.1–30s）/计时都在 adapter 内，
+  解码（bytes→float32/32768）/奇数长截尾对齐（API.md §2.3，不报错）+
+  空/太短/太长守卫（0.1–30s）/计时都在 adapter 内，
   调用方可并发；adapter 由组合根 `server.app()` 构造注入，**构造不加载模型**，
   底层 `StreamingASR` 首次 transcribe/load() 才懒构造（保持原懒工厂时序；
   缺模型时 health `asr_loaded=false`，加载失败只在 warmup/首次识别）；

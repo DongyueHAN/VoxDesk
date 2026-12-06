@@ -309,7 +309,7 @@ P3 再做：LLM 结构化抽取、`profile/*.md` 定义层、注入 `voice_app.c
 
 **决策（hybrid）**：
 
-1. **ASRProvider** `transcribe(bytes) -> Transcript`：解码（bytes→float32/32768）/守卫（偶数长、0.1–30s）/`_asr_lock`/计时**入 adapter**；16k mono PCM16 入口校验；重采样留客户端（`app.js`）。
+1. **ASRProvider** `transcribe(bytes) -> Transcript`：解码（bytes→float32/32768）/奇数长**截尾对齐（与 API.md §2.3 一致，不报错，非守卫拒绝）** + 空/太短/太长守卫（0.1–30s）/`_asr_lock`/计时**入 adapter**；16k mono PCM16 入口校验；重采样留客户端（`app.js`）。
 2. **LLMProvider** `complete(messages, *, tools: ToolPort|None, max_rounds=3) -> Reply`：**外部单入口**；≤3 轮循环在**共享实现里写一次**，**内部 seam = 单轮 transport**；DeepSeek/Ollama/Fake 只实现 transport（OpenAI-compatible，模型无关）。
 3. **ToolExecutor** 独立 port（`execute(name, arguments) -> (content, sources)` + `schemas`），注入；工具结果是数据不是指令。
 4. **TTSProvider = 现有 `TTSEngine` 原样**（`signature`/`voices`/`synth(text, out_path)`）；`_tts_lock` **留 `voice_app.synth_wav`**；接口声明"引擎非线程安全、调用方串行化"；WAV 边界（返回文件路径、服务端不播）。
@@ -336,6 +336,7 @@ P3 再做：LLM 结构化抽取、`profile/*.md` 定义层、注入 `voice_app.c
 
 **状态**：Accepted；**已落地**（2026-12-06，tickets 01–05：prefactor → TTS/ASR/LLM expand → contract）。
 contract（ticket 05）后：`voice_app` 无具体模型 import、懒工厂/`llm()` 已删，未注入 → Null fail-fast（`ProviderNotConfigured`，含新增 `NullTTS`/`NullTools` + `get_tts()/set_tts()`/`get_tools()/set_tools()`）；`llm.complete_with_tools` wrapper 与 `LegacyChatLLM`/`CallableTools` 兼容 adapter 已删，`llm.py` 纯单轮 transport、编排直接用 `Reply`（`AgentReply` 删）；`server.app()` 唯一组合根；`/api/chat`、`/api/asr` 响应形状与 400/502 映射不变（API.md 无需改）；163 项单测绿 + 端口 8805 冒烟（见 STATUS §5）。
+code-review 修复（2026-12-06，provider-seam-review-fix）：恢复奇数长截尾契约（决策 1 措辞同步，API.md 本就准确、未改）；`tts_loaded` 改读引擎可选 `loaded` 常驻态（与 `asr_loaded` 对称，构造 ≠ 加载，缺模型/warmup 前为 false）；`TTSEngine` Protocol docstring 补串行化/WAV 边界不变式声明（决策 4 的"接口声明"落到 docstring）；`voice_app.llm_provider()` 更名 `llm()`（与 asr()/tts()/tools() 一致）；`run_tool_loop` 三出口 Reply 构造收敛为 `_reply_from`。169 项单测绿 + 端口 8806 冒烟（见 STATUS §5）。TurnResult data-clump 与对象 typing/getattr 形式化**暂缓**（未来候选）。
 
 ---
 

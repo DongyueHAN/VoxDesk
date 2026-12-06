@@ -27,6 +27,8 @@ import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
 from store import StoreError  # noqa: E402
+from auto_turn import TurnError, TurnManager  # noqa: E402
+from turn_scorer import SmartTurnProcess  # noqa: E402
 from voxdesk_tts import make_engine  # noqa: E402
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
@@ -62,8 +64,13 @@ def app() -> voice_app.VoiceApp:
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         tools = SearchTools()
+        def make_vad():
+            from voxdesk_audio.vad import SileroVAD
+            return SileroVAD(paths.VAD_MODEL)
+        turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
-            tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools
+            tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
+            turn_manager=turns,
         )
     return APP
 
@@ -125,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             target = STATIC / path[len("/static/"):]
             ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
             self._file(target, ctype)
-        elif path in ("/app.css", "/app.js", "/favicon.ico"):
+        elif path in ("/app.css", "/app.js", "/auto-turn.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
             ctype = "text/css; charset=utf-8" if path.endswith(".css") else (
                 "application/javascript; charset=utf-8" if path.endswith(".js") else "image/x-icon"
             )
@@ -137,6 +144,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path.startswith("/api/turn/"):
+                self._turn_post(path)
+                return
             if path == "/api/asr":
                 self._asr_post()
                 return
@@ -165,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(app().store.restore(chat_id))
                 return
             self._json({"error": "not found"}, 404)
+        except TurnError as exc:
+            self._json({"error": str(exc), "type": "TurnError"}, exc.status)
         except StoreError as exc:
             self._error(exc)
         except (DeepSeekError, LLMError) as exc:
@@ -206,6 +218,30 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, 500)
 
     # ------------------------------------------------------------------ API
+    def _turn_post(self, path: str) -> None:
+        turns = app().turns
+        if turns is None:
+            raise TurnError("自动话轮未配置", 503)
+        if path == "/api/turn/audio":
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 8192:
+                raise TurnError("音频批次超过 8 帧或为空", 400)
+            raw = self.rfile.read(length)
+            turn = turns.get(self.headers.get("X-Turn-Id", ""))
+            result = turn.feed(raw, int(self.headers.get("X-Sequence", "0")),
+                               float(self.headers.get("X-Sent-Ms", "nan")))
+        else:
+            body = self._read_json()
+            if path == "/api/turn/start":
+                result = turns.start(str(body.get("policy") or "fixed1376"))
+            elif path in ("/api/turn/status", "/api/turn/cancel"):
+                turn = turns.get(str(body.get("turn_id") or ""))
+                result = turn.cancel() if path.endswith("cancel") else turn.snapshot()
+            else:
+                self._json({"error": "not found"}, 404)
+                return
+        self._json(result)
+
     def _asr_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -220,6 +256,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_post(self) -> None:
         body = self._read_json()
+        trace = None
+        if body.get("turn_id"):
+            if app().turns is None:
+                raise TurnError("自动话轮未配置", 503)
+            trace = app().turns.get(str(body["turn_id"])).claim()
+            body["text"] = trace["text"]
+            body["source"] = "mic"
         text = str(body.get("text") or "").strip()
         if not text:
             self._json({"error": "text 为空"}, 400)
@@ -232,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
             web=bool(body.get("web", True)),
             source=str(body.get("source") or "text"),
             asr_ms=float(body.get("asr_ms") or 0),
+            turn_trace=trace,
         )
         name = result.get("audio")
         if name:

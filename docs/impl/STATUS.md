@@ -1,4 +1,6 @@
 # 已实现功能（STATUS）
+
+> **2026-12-06 增量**：`codex/auto-turn-main-compat` 基于main/7a048ed接入单轮自动输入，适配Provider与`_persist`；181项Python测试、分帧、真实模型/HTTP、DeepSeek/TTS、浏览器假麦克风/F2回归通过。旧v1分支曾获用户无明显bug反馈；本兼容分支尚未新增人工麦克风验收。证据及工程差异见 [AUTO_TURN.md](AUTO_TURN.md)。B仅为可选策略，不是已证实升级。
 > **2026-11-12 起按工作包看**（六 WP 划分见 `docs/system/docs/12-team-and-workpackages.md`）：
 >
 > | WP | 模块 | 现状 |

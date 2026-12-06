@@ -3,6 +3,14 @@
 本项目从快速 demo 进入正常开发后，发布记录以本文 + Git tag 为准。
 格式参考 Keep a Changelog；版本号按需使用 `w0.x` / SemVer。
 
+## [Unreleased] - 2026-12-06
+
+### Added
+
+- 单轮自动输入：固定等待1376ms / 冻结B工程接入，独立AudioWorklet连续分帧、队列过载终止、取消/epoch隔离与唯一动作文本领取；保留F2/F3。
+- 独立在线ASR会话接口；Sherpa adapter管理模型与共享锁，组合根注入TurnManager，沿用现有Provider seam与`chat -> _persist`。实现ADR-0013，API.md登记四个新端点及可选turn_id。
+- 基于main/7a048ed的兼容检查及隔离真实模型/HTTP/浏览器回归；证据和人工验收限制见docs/impl/AUTO_TURN.md。
+
 ## [w0.7] - 2026-11-12
 
 ### Added

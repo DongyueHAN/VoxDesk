@@ -325,3 +325,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
   .welcome { margin-top: 7vh; }
   .msg.user .bubble { max-width: 90%; }
 }
+/* Automatic input is a separate, single-round control alongside F2. */
+.auto-turn-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; }
+.auto-turn-controls select { color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+#autoTurnStatus { flex: 1 1 240px; overflow-wrap: anywhere; opacity: .8; }

@@ -1,5 +1,7 @@
 # 架构（当前 Web 版 + 合并后的切片）
 
+> 2026-12-06 增量：单轮自动输入的数据流、线程与冻结 B 工程差异见 [AUTO_TURN.md](AUTO_TURN.md)（实现 ADR-0013），HTTP 契约以 [API.md](API.md) 为准。旧 F2/F3 保持；`server.app()` 注入 TurnManager、在线 ASR Provider 和 VAD/评分器 factory。Sherpa adapter 维护每轮 stream 和同步/在线共用锁；VoiceApp 沿用七步聊天编排，经 `_persist` 保存动作追踪。
+
 > w0.6：把 `D:\VoxDesk` 的 `tts` / `audio` 源码与模型合并进本仓库，
 > 在浏览器里完成「语音/文字 → ASR → DeepSeek（联网工具）→ 文字 + Piper 语音」。
 > 外部 `D:\VoxDesk` 保持只读。

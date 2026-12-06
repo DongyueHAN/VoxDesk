@@ -426,6 +426,7 @@ function applyMode(mode) {
 }
 
 function newChat() {
+  autoTurn.cancel("已切换对话，本轮已取消");
   state.currentId = null;
   state.archived = false;
   state.readOnly = false;
@@ -442,7 +443,9 @@ function newChat() {
 }
 
 async function loadChat(id, archived = false) {
+  autoTurn.cancel("已切换对话，本轮已取消");
   const data = await api(`/api/chats/${encodeURIComponent(id)}${archived ? "?archived=1" : ""}`);
+  autoTurn.cancel("已切换对话，本轮已取消");
   state.currentId = data.id;
   state.archived = archived;
   state.readOnly = archived;
@@ -500,7 +503,8 @@ async function deleteChat(id, archived) {
 /* ============================================================
  * 发送对话
  * ============================================================ */
-async function submit(text, source = "text", asrMs = 0) {
+async function submit(text, source = "text", asrMs = 0, turnId = null) {
+  if (autoTurn.active) return;
   const value = String(text || "").trim();
   if (!value || state.busy || state.readOnly) return;
   if (state.mode === "companion" && source === "text") {
@@ -525,6 +529,7 @@ async function submit(text, source = "text", asrMs = 0) {
         web: state.webOn,
         source,
         asr_ms: asrMs || 0,
+        turn_id: turnId,
       }),
     });
     thinking.remove();
@@ -647,6 +652,7 @@ function toPcm16(input) {
 }
 
 async function startRecording(kind) {
+  if (autoTurn.active) return;
   if (state.readOnly || state.busy) return;
   if (recorder.stream) {
     await stopRecording(true);
@@ -819,6 +825,8 @@ async function showHealth() {
 }
 
 function bind() {
+  $("autoTurnStart").addEventListener("click", () => autoTurn.start($("autoTurnPolicy").value));
+  $("autoTurnCancel").addEventListener("click", () => autoTurn.cancel());
   $("newChat").addEventListener("click", newChat);
   $("sendBtn").addEventListener("click", () => {
     const text = $("textInput").value.trim();
@@ -869,7 +877,7 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { stopAudio(); if (recorder.stream) stopRecording(false); return; }
+    if (e.key === "Escape") { autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
     if (e.key === "F3") {
       e.preventDefault();
       if (e.repeat) return;
@@ -894,9 +902,10 @@ function bind() {
     }
   });
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) autoTurn.cancel("页面已隐藏，本轮已取消");
     if (document.hidden && recorder.stream) stopRecording(false);
   });
-  window.addEventListener("beforeunload", () => { try { stopAudio(); } catch { /* ignore */ } });
+  window.addEventListener("beforeunload", () => { try { autoTurn.cancel(); stopAudio(); } catch { /* ignore */ } });
 }
 
 function autoGrow() {
@@ -921,6 +930,13 @@ async function init() {
   setComposerEnabled(!state.readOnly);
   $("textInput").focus();
 }
+
+const autoTurn = new AutoTurnCapture({
+  canStart: () => !state.busy && !state.readOnly && !recorder.stream && $("voicePanel").hidden,
+  onActivity: (active) => setComposerEnabled(!state.readOnly && !active),
+  stopAudio,
+  submit: (text, turnId) => submit(text, "mic", 0, turnId),
+});
 
 init().catch((err) => {
   console.error(err);

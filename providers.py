@@ -91,6 +91,49 @@ class NullASR:
         raise ProviderNotConfigured("ASR provider 未注入（组合根 server.app() 负责构造）")
 
 
+class OnlineASRSession(Protocol):
+    """A single causal 16k mono stream; close releases it without EOF flush."""
+
+    def accept_frame(self, pcm16: bytes) -> str: ...
+
+    def close(self) -> None: ...
+
+
+class OnlineASRProvider(Protocol):
+    """Optional online seam, independent of the synchronous ASRProvider."""
+
+    def open_stream(self) -> OnlineASRSession: ...
+
+
+class NullOnlineASR:
+    def open_stream(self) -> OnlineASRSession:
+        raise ProviderNotConfigured("当前 ASR provider 未配置在线话轮能力")
+
+
+class _SherpaOnlineSession:
+    def __init__(self, recognizer, stream, lock):
+        self._recognizer = recognizer
+        self._stream = stream
+        self._lock = lock
+
+    def accept_frame(self, pcm16: bytes) -> str:
+        if len(pcm16) != 1024:
+            raise ASRError("在线 ASR 每帧必须是 512 点 16k 单声道 PCM16")
+        samples = np.frombuffer(pcm16, dtype="<i2").astype(np.float32) / 32768.0
+        with self._lock:
+            if self._stream is None:
+                raise ASRError("在线 ASR 会话已关闭")
+            self._stream.accept_waveform(SR, samples)
+            while self._recognizer.is_ready(self._stream):
+                self._recognizer.decode_stream(self._stream)
+            return self._recognizer.get_result(self._stream).strip()
+
+    def close(self) -> None:
+        with self._lock:
+            # Do not call input_finished(), decode or the offline transcriber.
+            self._stream = None
+
+
 _asr: ASRProvider = NullASR()
 
 
@@ -175,6 +218,21 @@ class SherpaASR:
             first_char_ms=result.first_char_ms,
             total_ms=total_ms,
         )
+
+    def open_stream(self) -> OnlineASRSession:
+        """Warm a separate silence stream, then create a fresh user stream.
+
+        The adapter owns the recognizer and the same lock used by transcribe().
+        No native recognizer or lock escapes through the online protocol.
+        """
+        with self._asr_lock:
+            recognizer = self._ensure_engine().recognizer
+            warm = recognizer.create_stream()
+            for _ in range(32):
+                warm.accept_waveform(SR, np.zeros(512, np.float32))
+                while recognizer.is_ready(warm):
+                    recognizer.decode_stream(warm)
+            return _SherpaOnlineSession(recognizer, recognizer.create_stream(), self._asr_lock)
 
 
 # ====================================================================== TTS seam

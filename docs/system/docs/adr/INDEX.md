@@ -3,9 +3,9 @@
 | 字段 | 值 |
 | --- | --- |
 | 文档 | `docs/adr/INDEX.md` |
-| 版本 | v1.0.0 |
+| 版本 | v1.0.1 |
 | 状态 | 现行 |
-| 更新 | 2026-12-05 14:48 +08:00 |
+| 更新 | 2026-12-06 21:24 +08:00 |
 | 生效范围 | 登记规范区与实现区全部 ADR 的状态与取代链；只索引、不复述结论 |
 
 > **位置**：组 C · 治理（决策索引，不随版本过期）
@@ -51,6 +51,8 @@
 | 实现 ADR-0009 | Accepted（内核） | KB：JSON 索引 + CJK 双字 + BM25 |
 | 实现 ADR-0010 | Accepted（内核） | 长期记忆：两层分离 + 时间衰减遗忘 |
 | 实现 ADR-0011 | Accepted | 架构迭代走 A（原地加深），首个候选 Provider seam；不重开 |
+| 实现 ADR-0012 | Accepted（已落地） | Provider seam hybrid；组合根注入，工具循环共享一次 |
+| 实现 ADR-0013 | Accepted | 单轮自动输入；独立在线ASR会话接口；动作文本冻结（实现取舍见 DECISIONS） |
 
 > 实现区 ADR 正文与索引表在 [`docs/impl/DECISIONS.md`](../../../impl/DECISIONS.md)。
 

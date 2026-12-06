@@ -1,0 +1,5 @@
+# Optional isolated Smart Turn scorer only; keep the main application environment.
+# Python 3.11, NumPy feature backend, CPU ONNX, matching frozen P03.
+numpy==2.3.4
+onnxruntime==1.23.2
+transformers==4.48.2

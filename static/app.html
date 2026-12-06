@@ -77,6 +77,16 @@
     </section>
 
     <footer class="composer-wrap">
+      <div class="auto-turn-controls">
+        <label for="autoTurnPolicy">自动话轮</label>
+        <select id="autoTurnPolicy">
+          <option value="fixed1376">固定等待 1376ms</option>
+          <option value="frozenB">冻结 B（工程接入）</option>
+        </select>
+        <button class="ghost-btn" id="autoTurnStart">开始一轮</button>
+        <button class="ghost-btn" id="autoTurnCancel" hidden>取消本轮</button>
+        <span id="autoTurnStatus" role="status">每轮点击开始；F2 仍可按住说话</span>
+      </div>
       <div class="voice-panel" id="voicePanel" hidden>
         <span class="voice-dot"></span>
         <span id="voiceText">正在听…</span>
@@ -105,6 +115,7 @@
 </div>
 
 <audio id="player" preload="auto"></audio>
+<script src="/auto-turn.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

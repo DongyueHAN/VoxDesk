@@ -76,5 +76,7 @@
 | ToolPort | tool port | 工具执行器的抽象接口（`execute(name, arguments)` + `schemas`）；search/未来 KB 工具是不同 adapter |
 | 内部 seam | internal seam | 深模块实现内部、私有于其实现的 seam（如 LLM 共享循环背后的单轮 transport）；不经外部接口暴露 |
 | 组合根 | composition root | 唯一构造并注入 adapter 的位置（本仓 `server.app()`）；accept dependencies, don't create them |
+| 在线 ASR Provider | OnlineASRProvider | 独立于同步 `ASRProvider` 的 `open_stream()` 接口；实现 ADR-0013，Sherpa adapter 保持模型与共享锁的所有权 |
+| 在线识别会话 | OnlineASRSession | 一轮16k mono PCM16流；`accept_frame` 接受512点并返回当时partial，`close` 不补静音、不EOF flush |
 
 > 战队名（BLG、DK、T1、KC）不是通用缩写；答辩演示中出现的 LPL/LCK/BO5/S16 属于电竞语境，不应写进工程术语。

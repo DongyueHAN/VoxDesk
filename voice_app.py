@@ -128,51 +128,13 @@ class VoiceApp:
             raise ValueError(f"单条消息超过 {MAX_TEXT_CHARS} 字")
         mode = mode if mode in ("general", "companion") else "general"
 
-        if conversation_id:
-            chat = self.store.get(conversation_id)
-            mode = chat.get("mode") or mode
-        else:
-            chat = self.store.create(mode=mode)
-            conversation_id = chat["id"]
-
-        created_new = not chat.get("messages")
+        conversation_id, chat, mode, created_new = self._resolve_conversation(
+            conversation_id, mode
+        )
         try:
             self.store.capacity_guard(conversation_id)
-
-            messages = [{"role": "system", "content": system_prompt(mode)}]
-            if not web:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": "本次会话的联网工具已关闭。不要声称你查询了网页；实时信息无法确认时请直接说明。",
-                    }
-                )
-
-            history = self._recent_history(chat.get("messages") or [])
-            messages.extend(history)
-            messages.append({"role": "user", "content": text})
-
-            t0 = time.perf_counter()
-            if web:
-                agent: AgentReply = self.llm().complete_with_tools(
-                    messages,
-                    tools=TOOLS,
-                    execute_tool=self.search.execute_tool,
-                    max_rounds=3,
-                )
-            else:
-                reply = self.llm().chat(messages)
-                if not reply.text:
-                    raise DeepSeekError("模型没有返回文本")
-                agent = AgentReply(
-                    text=reply.text,
-                    sources=[],
-                    tool_rounds=0,
-                    llm_ms=reply.total_ms,
-                    model=reply.model,
-                    usage=reply.usage,
-                )
-            llm_ms = (time.perf_counter() - t0) * 1000
+            messages = self._build_messages(chat, mode=mode, text=text, web=web)
+            agent, llm_ms = self._answer(messages, web=web)
         except Exception:
             if created_new:
                 try:
@@ -181,6 +143,89 @@ class VoiceApp:
                     pass
             raise
 
+        emotion, emotion_ms = self._express(agent.text, mode=mode)
+        self._persist(
+            conversation_id,
+            text=text,
+            source=source,
+            asr_ms=asr_ms,
+            agent=agent,
+            llm_ms=llm_ms,
+            emotion=emotion,
+            speak=speak,
+        )
+        audio, tts_ms, tts_error = self._speak(agent.text, speak=speak)
+        return self._assemble(
+            conversation_id,
+            agent=agent,
+            llm_ms=llm_ms,
+            emotion=emotion,
+            emotion_ms=emotion_ms,
+            audio=audio,
+            tts_ms=tts_ms,
+            tts_error=tts_error,
+            web=web,
+            mode=mode,
+        )
+
+    # ------------------------------------------------- chat 的 7 个私有步骤
+    # 纯结构 prefactor（ticket 01）：行为与分解前完全一致；
+    # Provider seam 接线见 ticket 02–04 / ADR-0012，本处不引入接口。
+
+    def _resolve_conversation(
+        self, conversation_id: str, mode: str
+    ) -> tuple[str, dict, str, bool]:
+        """取已有会话（其 mode 优先）或新建；返回 (id, 会话, mode, 是否空会话)。"""
+        if conversation_id:
+            chat = self.store.get(conversation_id)
+            mode = chat.get("mode") or mode
+        else:
+            chat = self.store.create(mode=mode)
+            conversation_id = chat["id"]
+        created_new = not chat.get("messages")
+        return conversation_id, chat, mode, created_new
+
+    def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
+        """system 提示（+关网声明）→ 截断历史 → 本轮用户消息。"""
+        messages = [{"role": "system", "content": system_prompt(mode)}]
+        if not web:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "本次会话的联网工具已关闭。不要声称你查询了网页；实时信息无法确认时请直接说明。",
+                }
+            )
+        messages.extend(self._recent_history(chat.get("messages") or []))
+        messages.append({"role": "user", "content": text})
+        return messages
+
+    def _answer(self, messages: list[dict], *, web: bool) -> tuple[AgentReply, float]:
+        """web=True 走工具循环（预算 3 轮）；否则单次调用。返回 (回答, 耗时 ms)。"""
+        t0 = time.perf_counter()
+        if web:
+            agent = self.llm().complete_with_tools(
+                messages,
+                tools=TOOLS,
+                execute_tool=self.search.execute_tool,
+                max_rounds=3,
+            )
+        else:
+            reply = self.llm().chat(messages)
+            if not reply.text:
+                raise DeepSeekError("模型没有返回文本")
+            agent = AgentReply(
+                text=reply.text,
+                sources=[],
+                tool_rounds=0,
+                llm_ms=reply.total_ms,
+                model=reply.model,
+                usage=reply.usage,
+            )
+        llm_ms = (time.perf_counter() - t0) * 1000
+        return agent, llm_ms
+
+    def _express(self, text: str, *, mode: str) -> tuple[str, float]:
+        """陪伴模式语气分类（失败兜底 neutral）+ IF-10 形象旁路。返回 (emotion, 耗时 ms)。"""
         # 陪伴模式：用一次极短分类调用判断语气，供像素表情使用。
         # 分类失败不阻断回答，按 neutral 处理。
         emotion = "neutral"
@@ -188,15 +233,29 @@ class VoiceApp:
         if mode == "companion":
             t_emotion = time.perf_counter()
             try:
-                emotion = self._classify_emotion(agent.text)
+                emotion = self._classify_emotion(text)
             except Exception:  # noqa: BLE001 - 表情分类失败不影响主链路
                 emotion = "neutral"
             emotion_ms = (time.perf_counter() - t_emotion) * 1000
 
         # IF-10：把这一轮的回答交给形象（当前是 NullAvatar，什么都不做）。
         # 形象是旁路，抛异常也不许影响播报；渲染器路线见 DEC-003。
-        avatar.emit(agent.text, emotion)
+        avatar.emit(text, emotion)
+        return emotion, emotion_ms
 
+    def _persist(
+        self,
+        conversation_id: str,
+        *,
+        text: str,
+        source: str,
+        asr_ms: float | None,
+        agent: AgentReply,
+        llm_ms: float,
+        emotion: str,
+        speak: bool,
+    ) -> None:
+        """把本轮 user/assistant 两条消息原子追加进会话存储。"""
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         user_msg = {
             "role": "user",
@@ -219,15 +278,31 @@ class VoiceApp:
         }
         self.store.append_turns(conversation_id, user_msg, assistant_msg)
 
-        audio = None
-        tts_ms = 0.0
-        tts_error = None
-        if speak:
-            try:
-                audio, tts_ms = self.synth_wav(agent.text)
-            except Exception as exc:  # noqa: BLE001 - TTS 失败不丢文字
-                tts_error = f"{type(exc).__name__}: {exc}"
+    def _speak(self, text: str, *, speak: bool) -> tuple[str | None, float, str | None]:
+        """可选 TTS：失败不丢文字，错误进 tts_error。返回 (wav 名, 耗时 ms, 错误)。"""
+        if not speak:
+            return None, 0.0, None
+        try:
+            audio, tts_ms = self.synth_wav(text)
+            return audio, tts_ms, None
+        except Exception as exc:  # noqa: BLE001 - TTS 失败不丢文字
+            return None, 0.0, f"{type(exc).__name__}: {exc}"
 
+    def _assemble(
+        self,
+        conversation_id: str,
+        *,
+        agent: AgentReply,
+        llm_ms: float,
+        emotion: str,
+        emotion_ms: float,
+        audio: str | None,
+        tts_ms: float,
+        tts_error: str | None,
+        web: bool,
+        mode: str,
+    ) -> dict:
+        """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。"""
         return {
             "conversation_id": conversation_id,
             "reply": agent.text,

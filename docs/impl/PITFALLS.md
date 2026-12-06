@@ -79,6 +79,12 @@
 | 45 | TTS 把 Markdown、链接、`[1]` 念出来 | 回复是给屏幕看的 | `clean_for_tts()` 去代码块/链接/引用标记，限长 1200 字 | Web |
 | 46 | 新 `/api/chat` 改了返回字段后 `/voice` 颜色不更新 | 旧页面读 `data.timbre` | `/api/chat` 在合成后继续返回 `timbre`，并预热 timbre 分析 | Web |
 
+## 7. Provider seam prefactor（w0.8）
+
+| # | 现象 | 原因 | 对策 | 来源 |
+| --- | --- | --- | --- | --- |
+| 47 | 陪伴模式响应 `emotion=positive/negative`，但形象帧永远是 neutral | 分类器词表（positive/negative/neutral）与 `avatar.EMOTIONS`（neutral/happy/confused/angry/surprised）不一致，`avatar.emit` 把未知值归一成 neutral | ticket 01 特征化测试已钉死现状（行为保持，不修）；词表统一属加深候选 #5，接线时加映射并同步更新测试 | Web |
+
 ## 快速自检顺序
 
 出现"没反应"时按这个顺序查，多数问题能定位：

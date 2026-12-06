@@ -91,6 +91,7 @@
 | 52 | 陪伴模式下 fake LLM 的调用记录里"第二问"不见了/历史断言错位 | emotion 分类与回答**共用同一 `complete` 入口**（tools=None、max_tokens=8），调用交错 | 断言历史/回答调用时按 `tools is not None`（或 max_tokens）过滤，别按调用序号硬取（ticket 05 编排测试实测） | Web |
 | 53 | seam 化后奇数长 PCM 被 400 拒绝，违反 API.md §2.3"截尾对齐不报错" | ticket 03 把 base 的"截掉奇数尾字节"误写成"偶数长守卫"，seam 测试还钉死了错误行为 | adapter 守卫语义必须逐条对照 base/API.md：空→raise、**奇数→`raw[: len//2*2]` 截尾（先截断后 0.1–30s 守卫）**；测试断言截尾后样本数=字节//2（code-review 修复，端口 8806 实测奇数 150079B→200） | Web |
 | 54 | `/api/health` `tts_loaded=true` 但模型根本没加载（缺模型/warmup 失败也报 true） | `status()` 用 `self._tts is not None` 判"已构造"，而 `make_engine(warmup=False)` 构造不加载——构造 ≠ 常驻 | `tts_loaded` 读引擎可选 `loaded` 属性（Piper=`_voice is not None`、SAPI 构造即就绪），与 `asr_loaded` 对称、duck-typed 不进 Protocol；构造器/模块 setter 注入都生效（code-review 修复，LoadedStatusTests 5 项钉死） | Web |
+| 55 | 联网"现在几点"预算用尽（3 轮）后强制无工具末轮，模型把 DSML 工具调用标记写进 content，回复泄漏原始标记 | **既有缺陷，非 seam 回归**：base `complete_with_tools` 与 seam `run_tool_loop` 差分环行为证实一致；DeepSeek 在被强制无工具时仍可能输出 DSML 标记 | 本轮不修，转 `REQ-F-114`/`DEC-011` 工具调用扩展工作（OS 时间工具 + 经 `ToolExecutor` 注册更多工具，见 `docs/system/docs/02-requirements.md` §1.3 与 `11-decisions.md` §1） | Web |
 
 ## 快速自检顺序
 

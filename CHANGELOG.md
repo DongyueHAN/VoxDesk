@@ -69,6 +69,7 @@
 
 ### Known issues
 
+- 联网"现在几点"预算用尽（3 轮）后强制无工具末轮，DeepSeek 把 DSML 工具调用标记写进 content，回复泄漏原始标记（**既有缺陷，非 seam 回归**：base `complete_with_tools` 与 seam `run_tool_loop` 差分环证实一致；`docs/impl/PITFALLS.md` #55）。本轮不修，转规范区 follow-up：`REQ-F-114` 可扩展工具调用（OS 时间工具 + 经 `ToolExecutor` 注册更多工具）/ `DEC-011` 工具扩展路线（`docs/system` v2.4.0，CHG-0232–0234）
 - `GET /static/*` 未校验路径是否越出 `static/` 目录，`..` 段可读到仓库内任意文件（已实测）；待独立 fix PR
 - `server.py` 的 `server_version` 仍为 `VoxDeskWeb/0.5`，与 `w0.7` 版本线不一致；待 chore PR
 

@@ -80,7 +80,6 @@ _RELATIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
 ]
 
-_DATE_ARG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PUNCT_RE = re.compile(r"""[\s，。！？、；：,.!?;:…—\-_~·"'“”‘’（）()【】\[\]《》<>]+""")
 _STOP_PHRASES = sorted(
     {

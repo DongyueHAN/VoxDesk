@@ -31,7 +31,6 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
-import events  # noqa: E402
 import prompts  # noqa: E402
 import providers  # noqa: E402
 import recall  # noqa: E402

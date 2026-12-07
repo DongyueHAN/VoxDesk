@@ -119,13 +119,14 @@ class PromotionCase(unittest.TestCase):
         return signals.record_signal(self.events, self.chats, **kwargs)
 
     def promote(self, reason: str = "archive", *, conversation_id: str | None = None,
-                llm=None, mode: str | None = None) -> dict:
+                llm=None, mode: str | None = None, implicit_only: bool = False) -> dict:
         return self.promotion.promote(
             reason,
             conversation_id=conversation_id,
             store=self.events,
             llm=llm if llm is not None else ForbiddenLLM(),
             mode=mode,
+            implicit_only=implicit_only,
         )
 
     def candidate_events(self) -> list[dict]:
@@ -416,6 +417,90 @@ class PromoteIdempotencyTests(PromotionCase):
         self.assertIn("别聊政治", self.promotion.compile_current("general"))
 
 
+class ImplicitThresholdTests(PromotionCase):
+    """ADR-0002：阈值只用于隐式信号——同一 facet 的猜测候选 ≥2 才晋升。
+
+    显式否定（用户已选属性）不设阈值、立即应用；隐式/LLM 猜属性的候选（
+    `guessed=True`）第一次只留 pending，第二次（同 facet）才一起晋升。
+    """
+
+    @staticmethod
+    def format_llm() -> FakeLLM:
+        return FakeLLM(json.dumps(
+            [{"facet": "format", "suggested_text": "回答不要使用列表，改用自然段落。",
+              "confidence": 0.86}],
+            ensure_ascii=False,
+        ))
+
+    @staticmethod
+    def length_llm() -> FakeLLM:
+        return FakeLLM(json.dumps(
+            [{"facet": "length", "suggested_text": "回答保持简短，先给结论。",
+              "confidence": 0.8}],
+            ensure_ascii=False,
+        ))
+
+    def test_single_guessed_candidate_stays_pending_below_threshold(self):
+        conversation_id = self.make_conversation()
+        self.signal(conversation_id, facets=[], text="别用列表")
+        result = self.promote(conversation_id=conversation_id, llm=self.format_llm())
+        self.assertFalse(result["changed"])
+        self.assertIsNone(result["version_id"])
+        self.assertEqual(self.promotion.list_versions(), [])
+        self.assertEqual(self.promotion.compile_snapshot("general")["policies"], [])
+        self.assertEqual(len(self.candidate_events()), 1)  # 候选已分类、但不晋升
+        self.assertIn(
+            "below_implicit_threshold",
+            {item["reason"] for item in result["skipped"]},
+        )
+
+    def test_two_guessed_candidates_same_facet_reach_the_threshold(self):
+        conversation_id = self.make_conversation()
+        self.signal(conversation_id, facets=[], text="别用列表")
+        first = self.promote(conversation_id=conversation_id, llm=self.format_llm())
+        self.assertFalse(first["changed"])  # 只有一条：保留 pending
+        self.signal(conversation_id, facets=[], text="以后不要用列表")
+        result = self.promote(conversation_id=conversation_id, llm=self.format_llm())
+        self.assertTrue(result["changed"])
+        text = self.promotion.compile_current("general")
+        self.assertIn("【规约】", text)
+        self.assertIn("回答不要使用列表，改用自然段落。", text)
+        self.assertEqual(len(self.candidate_events()), 2)
+        self.assertEqual(len(self.promotion.compile_snapshot("general")["policies"]), 1)
+
+    def test_guessed_candidates_of_different_facets_do_not_combine(self):
+        conversation_id = self.make_conversation()
+        self.signal(conversation_id, facets=[], text="别用列表")
+        self.promote(conversation_id=conversation_id, llm=self.format_llm())
+        self.signal(conversation_id, facets=[], text="太长了")
+        second = self.promote(conversation_id=conversation_id, llm=self.length_llm())
+        self.assertFalse(second["changed"])
+        self.assertEqual(self.promotion.compile_snapshot("general")["policies"], [])
+        reasons = {item["reason"] for item in second["skipped"]}
+        self.assertEqual(reasons, {"below_implicit_threshold"})
+        self.assertEqual(len(self.candidate_events()), 2)
+
+    def test_implicit_only_mode_leaves_explicit_candidates_for_the_boundary(self):
+        conversation_id = self.make_conversation()
+        self.signal(conversation_id, facets=["length"], text="太长了")
+        result = self.promote(conversation_id=conversation_id, llm=ForbiddenLLM(),
+                              implicit_only=True)
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.promotion.list_versions(), [])
+        self.assertIn("awaiting_boundary", {item["reason"] for item in result["skipped"]})
+        # 显式候选仍在 pending：正常会话边界晋升时立即应用（无阈值）。
+        applied = self.promote(conversation_id=conversation_id, llm=ForbiddenLLM())
+        self.assertTrue(applied["changed"])
+        self.assertIn("太长了", self.promotion.compile_current("general"))
+
+    def test_explicit_candidate_is_not_subject_to_the_threshold(self):
+        conversation_id = self.make_conversation()
+        self.signal(conversation_id, facets=["format"], text="别用列表")
+        result = self.promote(conversation_id=conversation_id, llm=ForbiddenLLM())
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["skipped"], [])
+
+
 class CandidateTypeRoutingTests(PromotionCase):
     def test_persona_revision_applies_to_the_boundary_mode(self) -> None:
         conversation_id = self.make_conversation(mode="companion")
@@ -437,7 +522,9 @@ class CandidateTypeRoutingTests(PromotionCase):
         payload = classifier.Candidate(
             facet="tone", target="persona", kind="persona_revision",
             suggested_text="以后别用感叹号", confidence=0.9,
-            source_signal_event_id=0, guessed=True, signal_type="dislike",
+            # 显式否定（guessed=False）不设隐式阈值，立即应用；本用例只测
+            # payload.mode 覆盖边界 mode 的路由行为。
+            source_signal_event_id=0, guessed=False, signal_type="dislike",
         ).to_payload()
         payload["mode"] = "companion"  # 生产方（未来/手工）可指定目标 Persona 卡
         candidate_event = self.events.append_event(classifier.CANDIDATE_TYPE, payload=payload)
@@ -485,15 +572,22 @@ class CandidateTypeRoutingTests(PromotionCase):
         self.assertEqual(len(self.promotion.compile_snapshot("general")["policies"]), 1)
 
     def test_text_only_signal_is_classified_at_the_boundary_via_llm(self) -> None:
+        """隐式（文本猜属性）候选：第一次只分类留 pending，第二次才晋升（阈值 2）。"""
         conversation_id = self.make_conversation()
         self.signal(conversation_id, facets=[], text="别用列表")
         llm = FakeLLM(json.dumps(
             [{"facet": "format", "suggested_text": "不要使用列表", "confidence": 0.86}],
             ensure_ascii=False,
         ))
-        result = self.promote(conversation_id=conversation_id, llm=llm)
-        self.assertTrue(result["changed"])
+        first = self.promote(conversation_id=conversation_id, llm=llm)
+        self.assertFalse(first["changed"])  # 阈值未到：候选已产生、未晋升
         self.assertEqual(llm.call_count, 1)
+        self.assertNotIn("不要使用列表", self.promotion.compile_current("general"))
+
+        self.signal(conversation_id, facets=[], text="以后不要用列表")
+        second = self.promote(conversation_id=conversation_id, llm=llm)
+        self.assertTrue(second["changed"])
+        self.assertEqual(llm.call_count, 2)
         self.assertIn("不要使用列表", self.promotion.compile_current("general"))
 
     def test_promote_without_candidates_does_not_call_the_model(self) -> None:

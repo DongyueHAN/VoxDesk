@@ -14,7 +14,9 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -23,7 +25,10 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
+import store  # noqa: E402
+import voice_app  # noqa: E402
 from events import EventStore  # noqa: E402
+from providers import Reply  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
 
@@ -393,6 +398,218 @@ class MigrationTests(StoreCase):
         ):
             result = self.store.migrate_legacy_store()
         self.assertEqual(result["appended"], 5)
+
+
+class FakeLLM:
+    """LLMProvider fake：固定 Reply，不碰网络/模型。"""
+
+    def __init__(self, text: str = "回答", model: str = "fake-model") -> None:
+        self.reply = Reply(text=text, model=model, sources=[], tool_rounds=0)
+        self.calls: list[dict] = []
+
+    def complete(self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7):
+        self.calls.append({"messages": messages, "tools": tools})
+        return self.reply
+
+
+class BrokenEventStore:
+    """写入必炸的事件库：验证事件失败不阻断聊天。"""
+
+    def append_message(self, *args, **kwargs):
+        raise RuntimeError("events down")
+
+
+class VoiceAppEventsTests(unittest.TestCase):
+    """VoiceApp 落库接线：store.append_turns 成功后追加 user/assistant 事件。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.store = EventStore(self.base / "events.db")
+        self.llm = FakeLLM()
+        self.app = voice_app.VoiceApp(llm_provider=self.llm, event_store=self.store)
+        self.app.store = store.ConversationStore(self.base / "chats", self.base / "archive")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def chat(self, **kw):
+        kw.setdefault("web", False)
+        kw.setdefault("speak", False)
+        kw.setdefault("text", "你好")
+        return self.app.chat(**kw)
+
+    def test_chat_appends_user_and_assistant_message_events(self):
+        result = self.chat(text="你好")
+        conversation_id = result["conversation_id"]
+        timeline = self.store.timeline(conversation_id)
+        self.assertEqual([m["role"] for m in timeline], ["user", "assistant"])
+        self.assertEqual([m["text"] for m in timeline], ["你好", "回答"])
+
+        user_event = self.store.get_event(timeline[0]["id"])
+        self.assertEqual(user_event["type"], "message")
+        self.assertEqual(user_event["source"], "live")
+        self.assertEqual(user_event["conversation_id"], conversation_id)
+        user_payload = user_event["payload"]
+        self.assertEqual(user_payload["role"], "user")
+        self.assertEqual(user_payload["text"], "你好")
+        self.assertEqual(user_payload["source"], "text")
+        self.assertIn("created_at", user_payload)
+        self.assertNotIn("response_id", user_payload)
+
+        assistant_event = self.store.get_event(timeline[1]["id"])
+        assistant_payload = assistant_event["payload"]
+        for key in ("role", "text", "source", "created_at", "sources", "tool_rounds", "model", "llm_ms"):
+            self.assertIn(key, assistant_payload)
+        self.assertEqual(assistant_payload["role"], "assistant")
+        self.assertEqual(assistant_payload["model"], "fake-model")
+        self.assertNotIn("response_id", assistant_payload)  # 未开 track_playback
+
+        # 事件时间是消息 created_at（发生日），不是“现在”的写入时间。
+        stored = self.app.store.get(conversation_id)["messages"]
+        created = datetime.strptime(stored[0]["created_at"], "%Y-%m-%dT%H:%M:%S%z")
+        self.assertEqual(user_event["event_date"], created.date().isoformat())
+        self.assertEqual(user_event["occurred_at"], created.isoformat(timespec="seconds"))
+        self.assertEqual(self.store.stats()["live"], 2)
+
+    def test_track_playback_binds_response_id_on_assistant_event(self):
+        result = self.chat(text="绑定回复", track_playback=True)
+        timeline = self.store.timeline(result["conversation_id"])
+        self.assertNotIn("response_id", self.store.get_event(timeline[0]["id"])["payload"])
+        assistant_event = self.store.get_event(timeline[1]["id"])
+        self.assertEqual(assistant_event["response_id"], result["response_id"])
+        self.assertEqual(assistant_event["payload"]["response_id"], result["response_id"])
+
+    def test_event_failure_does_not_break_chat(self):
+        app = voice_app.VoiceApp(llm_provider=self.llm, event_store=BrokenEventStore())
+        app.store = self.app.store
+        out = StringIO()
+        with redirect_stdout(out):
+            result = app.chat(text="事件库坏了", web=False, speak=False)
+        self.assertEqual(result["reply"], "回答")
+        self.assertIn("事件追加失败", out.getvalue())
+        self.assertEqual(len(app.store.get(result["conversation_id"])["messages"]), 2)
+
+    def test_default_event_store_is_created_lazily_and_used(self):
+        created: list = []
+
+        class FactoryStore:
+            def __init__(self) -> None:
+                self.appended: list = []
+                created.append(self)
+
+            def append_message(self, conversation_id, message, source="live"):
+                self.appended.append((conversation_id, message["role"], source))
+                return len(self.appended)
+
+        with mock.patch.object(voice_app, "EventStore", FactoryStore):
+            app = voice_app.VoiceApp(llm_provider=self.llm)
+            app.store = self.app.store
+            self.assertEqual(created, [])  # 构造不建库
+            result = app.chat(text="懒创建", web=False, speak=False)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(
+            created[0].appended,
+            [(result["conversation_id"], "user", "live"),
+             (result["conversation_id"], "assistant", "live")],
+        )
+
+
+class DummyVoiceApp:
+    """组合根测试用：只记录注入参数，不构造真实编排。"""
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+
+
+class ServerCompositionTests(unittest.TestCase):
+    """组合根（server.app）负责开事件库 + day-zero 回填 + 注入 VoiceApp。"""
+
+    LEGACY_ID = "d" * 32
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.chats = self.base / "chats"
+        self.chats.mkdir()
+        self.archive = self.base / "archive"
+        self.archive.mkdir()
+        legacy = {
+            "id": self.LEGACY_ID,
+            "messages": [
+                {"role": "user", "text": "迁移前的旧消息：香菜",
+                 "created_at": "2026-11-01T09:00:00+0800"},
+            ],
+        }
+        (self.chats / f"{self.LEGACY_ID}.json").write_text(
+            json.dumps(legacy, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _patches(self, server) -> list:
+        return [
+            mock.patch.object(server, "APP", None),
+            mock.patch.object(server, "make_engine", return_value=object()),
+            mock.patch.object(server, "SherpaASR", return_value=object()),
+            mock.patch.object(server, "DeepSeekLLM", return_value=object()),
+            mock.patch.object(server, "SearchTools", return_value=object()),
+            mock.patch.object(server, "TurnManager", return_value=object()),
+            mock.patch.object(server.voice_app, "VoiceApp", DummyVoiceApp),
+            mock.patch.object(server.paths, "EVENTS_DB", self.base / "events.db"),
+            mock.patch.object(server.paths, "CHATS_DIR", self.chats),
+            mock.patch.object(server.paths, "ARCHIVE_DIR", self.archive),
+        ]
+
+    def test_app_migrates_legacy_conversations_and_injects_event_store(self):
+        import server
+
+        patches = self._patches(server)
+        try:
+            for patch in patches:
+                patch.start()
+            app = server.app()
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+        event_store = app.kwargs["event_store"]
+        self.assertIsInstance(event_store, EventStore)
+        self.assertEqual(
+            [m["text"] for m in event_store.timeline(self.LEGACY_ID)],
+            ["迁移前的旧消息：香菜"],
+        )
+        self.assertEqual(event_store.stats()["migration"], 1)
+        self.assertEqual(
+            [hit["text"] for hit in event_store.search_messages("香菜")],
+            ["迁移前的旧消息：香菜"],
+        )
+        event_store.close()
+
+    def test_app_starts_when_migration_fails(self):
+        import events
+        import server
+
+        patches = self._patches(server)
+        patches.append(
+            mock.patch.object(
+                events.EventStore, "migrate_legacy_store", side_effect=RuntimeError("db broken")
+            )
+        )
+        out = StringIO()
+        try:
+            for patch in patches:
+                patch.start()
+            with redirect_stdout(out):
+                app = server.app()
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+        self.assertIn("迁移失败", out.getvalue())
+        event_store = app.kwargs["event_store"]
+        self.assertIsInstance(event_store, EventStore)
+        event_store.close()
 
 
 if __name__ == "__main__":

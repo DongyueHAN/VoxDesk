@@ -17,6 +17,7 @@ const LS = {
 };
 
 const state = {
+  ready: false,
   mode: localStorage.getItem(LS.mode) === "companion" ? "companion" : "general",
   ttsOn: localStorage.getItem(LS.tts) !== "0",
   webOn: localStorage.getItem(LS.web) !== "0",
@@ -426,6 +427,7 @@ function applyMode(mode) {
 }
 
 function newChat() {
+  continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   state.currentId = null;
   state.archived = false;
@@ -443,8 +445,10 @@ function newChat() {
 }
 
 async function loadChat(id, archived = false) {
+  continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   const data = await api(`/api/chats/${encodeURIComponent(id)}${archived ? "?archived=1" : ""}`);
+  continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   state.currentId = data.id;
   state.archived = archived;
@@ -503,10 +507,10 @@ async function deleteChat(id, archived) {
 /* ============================================================
  * 发送对话
  * ============================================================ */
-async function submit(text, source = "text", asrMs = 0, turnId = null) {
-  if (autoTurn.active) return;
+async function submit(text, source = "text", asrMs = 0, turnId = null, context = null) {
+  if (autoTurn.active || (continuous.active && !context)) return { ok: false, error: "当前正在连续对话" };
   const value = String(text || "").trim();
-  if (!value || state.busy || state.readOnly) return;
+  if (!value || state.busy || state.readOnly) return { ok: false, error: "当前无法发送，请稍后恢复" };
   if (state.mode === "companion" && source === "text") {
     toast("陪伴模式只支持语音输入", true);
     return;
@@ -517,15 +521,17 @@ async function submit(text, source = "text", asrMs = 0, turnId = null) {
   addUser(value, source, asrMs);
   const thinking = addThinking();
   const t0 = performance.now();
+  const speakRequested = state.ttsOn;
   try {
     const data = await api("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: context ? AbortSignal.timeout(45000) : undefined,
       body: JSON.stringify({
-        conversation_id: state.currentId || "",
+        conversation_id: context ? context.conversationId : (state.currentId || ""),
         text: value,
         mode: state.mode,
-        speak: state.ttsOn,
+        speak: speakRequested,
         web: state.webOn,
         source,
         asr_ms: asrMs || 0,
@@ -533,12 +539,13 @@ async function submit(text, source = "text", asrMs = 0, turnId = null) {
       }),
     });
     thinking.remove();
+    if (context && !context.isCurrent()) return { cancelled: true };
     state.currentId = data.conversation_id;
     localStorage.setItem(LS.last, state.currentId);
     state.archived = false;
     state.readOnly = false;
     $("readonlyBadge").hidden = true;
-    setComposerEnabled(true);
+    setComposerEnabled(!continuous.active);
     if ($("chatTitle").textContent === "新对话") {
       $("chatTitle").textContent = value.slice(0, 24);
     }
@@ -556,21 +563,29 @@ async function submit(text, source = "text", asrMs = 0, turnId = null) {
     addAssistant(data.reply || "（空回复）", msgData);
     setEmote(emoteFromEmotion(data.emotion));
     if (data.tts_error) toast(`文字已保存；朗读失败：${data.tts_error}`, true);
-    if (data.audio && state.ttsOn) playAudio(data.audio);
+    let playback = null;
+    if (context && speakRequested && state.ttsOn) {
+      if (data.tts_error || !data.audio) throw new Error(data.tts_error || "本轮没有可播放的声音，请点击恢复");
+      playback = roundPlayback.play(data.audio);
+    } else if (data.audio && state.ttsOn) playAudio(data.audio);
     await refreshLists();
+    if (context && !context.isCurrent()) return { cancelled: true };
     const end = Math.round(performance.now() - t0);
     $("connState").textContent = `联网工具 · ${data.web ? "已用" : "关"} · 端到端 ${end}ms`;
+    return { ok: true, conversationId: data.conversation_id, playback };
   } catch (err) {
     thinking.remove();
+    if (context && !context.isCurrent()) return { cancelled: true };
     addError(err.message || String(err));
     setEmote("sorry");
     if (err.status === 409) toast("活跃对话已达 30 条，请先归档或删除", true);
     else if (err.status === 413) toast("单会话已达 1MB，请归档并新开", true);
     else toast(err.message || "请求失败", true);
+    return { ok: false, error: err.message || "请求失败" };
   } finally {
     state.busy = false;
-    $("sendBtn").disabled = state.readOnly || !$("textInput").value.trim();
-    $("textInput").focus();
+    syncDialogueUI();
+    if (!context || context.isCurrent()) $("textInput").focus();
   }
 }
 
@@ -579,17 +594,19 @@ async function submit(text, source = "text", asrMs = 0, turnId = null) {
  * ============================================================ */
 function playAudio(url) {
   if (!url) return;
+  if (continuous.active) continuous.pause("已手动播放，连续对话暂停");
   PLAYER.src = url;
   PLAYER.play().then(() => { $("stopTTS").hidden = false; }).catch(() => {
     toast("浏览器拦截了自动播放，点一下页面再试", true);
   });
 }
 function stopAudio() {
+  roundPlayback.stop();
   try { PLAYER.pause(); PLAYER.currentTime = 0; } catch { /* ignore */ }
   $("stopTTS").hidden = true;
 }
-PLAYER.addEventListener("ended", () => { $("stopTTS").hidden = true; });
-PLAYER.addEventListener("pause", () => { $("stopTTS").hidden = true; });
+PLAYER.addEventListener("ended", () => { if (!roundPlayback.active) $("stopTTS").hidden = true; });
+PLAYER.addEventListener("pause", () => { if (!roundPlayback.active) $("stopTTS").hidden = true; });
 
 /* ============================================================
  * 录音：麦克风 / 桌面音频
@@ -652,6 +669,8 @@ function toPcm16(input) {
 }
 
 async function startRecording(kind) {
+  if (continuous.active) return;
+  if (continuous.engaged) continuous.stop();
   if (autoTurn.active) return;
   if (state.readOnly || state.busy) return;
   if (recorder.stream) {
@@ -825,8 +844,17 @@ async function showHealth() {
 }
 
 function bind() {
-  $("autoTurnStart").addEventListener("click", () => autoTurn.start($("autoTurnPolicy").value));
-  $("autoTurnCancel").addEventListener("click", () => autoTurn.cancel());
+  $("autoTurnStart").addEventListener("click", () => {
+    if (continuous.active) return;
+    continuous.stop();
+    autoTurn.start($("autoTurnPolicy").value);
+  });
+  $("autoTurnCancel").addEventListener("click", () => {
+    if (continuous.active) continuous.stop(); else autoTurn.cancel();
+  });
+  $("continuousStart").addEventListener("click", () => continuous.start($("autoTurnPolicy").value));
+  $("continuousResume").addEventListener("click", () => continuous.resume());
+  $("continuousStop").addEventListener("click", () => continuous.stop());
   $("newChat").addEventListener("click", newChat);
   $("sendBtn").addEventListener("click", () => {
     const text = $("textInput").value.trim();
@@ -847,12 +875,14 @@ function bind() {
   });
   $("micBtn").addEventListener("click", () => toggleRecording("mic"));
   $("desktopBtn").addEventListener("click", () => toggleRecording("desktop"));
-  $("stopTTS").addEventListener("click", stopAudio);
+  $("stopTTS").addEventListener("click", () => {
+    if (continuous.active) continuous.pause("播报已停止，点击恢复对话"); else stopAudio();
+  });
   $("healthBtn").addEventListener("click", showHealth);
   $("ttsToggle").addEventListener("change", (e) => {
     state.ttsOn = e.target.checked;
     localStorage.setItem(LS.tts, state.ttsOn ? "1" : "0");
-    if (!state.ttsOn) stopAudio();
+    if (!state.ttsOn) { roundPlayback.skip(); stopAudio(); }
   });
   $("webToggle").addEventListener("change", (e) => {
     state.webOn = e.target.checked;
@@ -877,7 +907,7 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") { autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
+    if (e.key === "Escape") { continuous.stop(); autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
     if (e.key === "F3") {
       e.preventDefault();
       if (e.repeat) return;
@@ -902,10 +932,12 @@ function bind() {
     }
   });
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) continuous.stop("页面已隐藏，连续对话已停止");
     if (document.hidden) autoTurn.cancel("页面已隐藏，本轮已取消");
     if (document.hidden && recorder.stream) stopRecording(false);
+    syncDialogueUI();
   });
-  window.addEventListener("beforeunload", () => { try { autoTurn.cancel(); stopAudio(); } catch { /* ignore */ } });
+  window.addEventListener("beforeunload", () => { try { continuous.stop(); autoTurn.cancel(); stopAudio(); } catch { /* ignore */ } });
 }
 
 function autoGrow() {
@@ -928,16 +960,46 @@ async function init() {
     newChat();
   }
   setComposerEnabled(!state.readOnly);
+  state.ready = true;
+  syncDialogueUI();
   $("textInput").focus();
 }
 
+function syncDialogueUI() {
+  const active = continuous.active;
+  const paused = continuous.phase === "paused";
+  const available = state.ready && !state.busy && !state.readOnly && !autoTurn.active && !recorder.stream && $("voicePanel").hidden && !document.hidden;
+  setComposerEnabled(!state.readOnly && !active && !autoTurn.active);
+  $("autoTurnStart").disabled = !state.ready || active || autoTurn.active || state.busy || state.readOnly;
+  $("autoTurnPolicy").disabled = continuous.engaged || autoTurn.active;
+  $("continuousStart").hidden = active || paused;
+  $("continuousStart").disabled = !available;
+  $("continuousResume").hidden = !paused;
+  $("continuousResume").disabled = !available;
+  $("continuousStop").hidden = !continuous.engaged;
+  $("continuousStatus").hidden = !continuous.engaged;
+  $("continuousStatus").textContent = `连续对话 · 第 ${continuous.rounds} 轮 · ${continuous.message || ""}`;
+}
+
+const roundPlayback = new RoundPlayback({ onActivity: (active) => { $("stopTTS").hidden = !active; } });
+const continuous = new ContinuousDialogue({
+  canStart: () => state.ready && !state.busy && !state.readOnly && !autoTurn.active && !recorder.stream && $("voicePanel").hidden && !document.hidden,
+  conversationId: () => state.currentId,
+  listen: (policy) => autoTurn.start(policy),
+  cancelListening: () => autoTurn.cancel(),
+  stopPlayback: stopAudio,
+  submit: (text, turnId, context) => submit(text, "mic", 0, turnId, context),
+  onState: syncDialogueUI,
+});
 const autoTurn = new AutoTurnCapture({
-  canStart: () => !state.busy && !state.readOnly && !recorder.stream && $("voicePanel").hidden,
-  onActivity: (active) => setComposerEnabled(!state.readOnly && !active),
+  canStart: () => state.ready && !state.busy && !state.readOnly && !recorder.stream && $("voicePanel").hidden && (!continuous.active || continuous.phase === "listening"),
+  onActivity: syncDialogueUI,
+  onCancel: (message) => { if (continuous.active) continuous.pause(message); },
   stopAudio,
-  submit: (text, turnId) => submit(text, "mic", 0, turnId),
+  submit: (text, turnId) => continuous.active ? continuous.acceptTurn(text, turnId) : submit(text, "mic", 0, turnId),
 });
 
+syncDialogueUI();
 init().catch((err) => {
   console.error(err);
   toast(`初始化失败：${err.message || err}`, true);

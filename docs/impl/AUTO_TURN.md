@@ -1,5 +1,7 @@
 # 单轮自动话轮接入 · voxdesk-auto-turn-v2-main-compat
 
+> 2026-12-07：可选连续模式在浏览器中逐轮调用本文件的单轮输入，播放结束后才续听；见 [CONTINUOUS_DIALOGUE.md](CONTINUOUS_DIALOGUE.md)。下文“下一轮重新点击”描述独立单轮模式，策略和后端接口保持。
+
 日期：2026-12-06。基线：`origin/main/7a048ed`；分支 `codex/auto-turn-main-compat`；独立工作目录 `VoxDesk-auto-turn-main/`。从旧分支 `codex/auto-turn-input/2de30f0` 迁入功能并适配当前 Provider seam。本改动只接输入端，设计决策见实现 ADR-0013；原实现 ADR-0009 仍为主线知识库决策。原工作目录、分支及 8800 服务保持。
 
 ## 使用与边界

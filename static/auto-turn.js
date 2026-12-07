@@ -41,9 +41,10 @@ class AutoTurnCapture {
     this.release(s);
     if (s.id) this.json("cancel", { turn_id: s.id }, { keepalive: true }).catch(() => {});
     this.update(message);
+    this.options.onCancel?.(message);
   }
   async start(policy) {
-    if (this.active || !this.options.canStart()) return;
+    if (this.active || !this.options.canStart()) return false;
     const s = { queue: [], sequence: 1, received: 0, sending: false, polling: false };
     this.current = s;
     this.options.stopAudio();
@@ -53,14 +54,14 @@ class AutoTurnCapture {
       await s.ctx.resume();
       if (!s.ctx.audioWorklet) throw new Error("浏览器不支持 AudioWorklet");
       await s.ctx.audioWorklet.addModule("/turn-worklet.js");
-      if (this.current !== s) return;
+      if (this.current !== s) return false;
       const data = await this.json("start", { policy });
       s.id = data.turn_id;
-      if (this.current !== s) { await this.json("cancel", { turn_id: s.id }); return; }
+      if (this.current !== s) { await this.json("cancel", { turn_id: s.id }); return false; }
       s.stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      if (this.current !== s) { this.release(s); return; }
+      if (this.current !== s) { this.release(s); return false; }
       s.source = s.ctx.createMediaStreamSource(s.stream);
       s.worklet = new AudioWorkletNode(s.ctx, "turn-capture");
       s.mute = s.ctx.createGain();
@@ -86,8 +87,10 @@ class AutoTurnCapture {
         finally { s.polling = false; }
       }, 64);
       this.update("正在听…说完后会自动发送，本轮可取消");
+      return true;
     } catch (err) {
       if (this.current === s) this.cancel(`无法开始：${err.message}`);
+      return false;
     }
   }
   async pump(s) {

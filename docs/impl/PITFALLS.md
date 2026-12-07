@@ -1,5 +1,7 @@
 # 技术上的坑（PITFALLS）
 
+> 2026-12-07 连续对话：busy=false只代表聊天请求已结束，不能据此重开麦克风；自然播放结束也可能先发pause再发ended。按本轮独立audio的ended续听，audio.ended=true时忽略前置pause。旧响应/旧播放事件须经run代次隔离。见 [CONTINUOUS_DIALOGUE.md](CONTINUOUS_DIALOGUE.md)。
+
 > **自动输入补充（2026-12-06）**：不能将 4096 点回调当成 32ms 步长，分批 HTTP 到达会改变积压与消费；不能用 `StreamingASR.transcribe()` 的补静音最终结果替换动作文本。连续重采样、完整批次入队、旧 epoch 丢分及工程时钟说明见 [AUTO_TURN.md](AUTO_TURN.md)。本机沙箱禁止外网会使 DeepSeek 返回 WinError 10013；浏览器 GPU 子进程也可能被沙箱拒绝，需与业务失败区分。
 
 > 只收**已经踩过或确定会踩**的坑。每条写：现象 → 原因 → 对策 → 来源。

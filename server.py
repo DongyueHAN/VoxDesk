@@ -132,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             target = STATIC / path[len("/static/"):]
             ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
             self._file(target, ctype)
-        elif path in ("/app.css", "/app.js", "/auto-turn.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
+        elif path in ("/app.css", "/app.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
             ctype = "text/css; charset=utf-8" if path.endswith(".css") else (
                 "application/javascript; charset=utf-8" if path.endswith(".js") else "image/x-icon"
             )

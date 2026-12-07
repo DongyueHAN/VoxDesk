@@ -45,7 +45,7 @@ async function main() {
     await command('Page.enable'); await command('Runtime.enable');
     await command('Fetch.enable', {patterns:[{urlPattern:'*/api/chat',requestStage:'Request'}]});
     await command('Page.navigate', {url:base});
-    await until('typeof autoTurn !== "undefined" && document.readyState === "complete"');
+    await until('typeof autoTurn !== "undefined" && state.ready && document.readyState === "complete"');
     await evaluate('localStorage.clear(); newChat(); state.webOn=false; state.ttsOn=false; syncSettingsUI()');
     for (let round=0; round<2; round++) {
       const before = requests.length;

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | GLOSSARY | [docs/impl/GLOSSARY.md](../impl/GLOSSARY.md) | 模型 / 运行时 / 缩写 / 架构迭代术语 |
 | 规范区 ADR | [docs/system/docs/adr/](../system/docs/adr/INDEX.md) | 统一索引 `INDEX.md`；`ADR-0001…0011` |
-| 实现区 ADR | [docs/impl/DECISIONS.md](../impl/DECISIONS.md) | `ADR-0001…0013`（独立编号） |
+| 实现区 ADR | [docs/impl/DECISIONS.md](../impl/DECISIONS.md) | `ADR-0001…0014`（独立编号） |
 | 规范（需求/架构/选型） | `docs/system/docs/` | 只写规范，不抄事实 |
 | 事实（实测/接口/模块） | `docs/impl/` | 只写事实，不抄规范 |
 

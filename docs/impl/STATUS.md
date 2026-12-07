@@ -1,5 +1,7 @@
 # 已实现功能（STATUS）
 
+> **2026-12-07 连续对话**：在0c19c3f上新增连续半双工控制器；181项Python、9项控制/媒体定向测试、11项连续浏览器检查及原6项单轮/F2检查通过。浏览器用假麦克风、真实ASR/VAD/Piper和本地脚本LLM；真麦克风待测，用户暂不方便说话。设计、证据及8816试用入口见 [CONTINUOUS_DIALOGUE.md](CONTINUOUS_DIALOGUE.md)。
+
 > **2026-12-06 增量**：`codex/auto-turn-main-compat` 基于main/7a048ed接入单轮自动输入，适配Provider与`_persist`；181项Python测试、分帧、真实模型/HTTP、DeepSeek/TTS、浏览器假麦克风/F2回归通过。旧v1分支曾获用户无明显bug反馈；本兼容分支尚未新增人工麦克风验收。证据及工程差异见 [AUTO_TURN.md](AUTO_TURN.md)。B仅为可选策略，不是已证实升级。
 > **2026-11-12 起按工作包看**（六 WP 划分见 `docs/system/docs/12-team-and-workpackages.md`）：
 >

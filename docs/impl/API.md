@@ -1,6 +1,6 @@
 # 接口契约（API）
 
-> 版本：w0.8（功能分支） · 更新：2026-12-06 · 归属：实现区
+> 版本：w0.8（功能分支） · 更新：2026-12-07 · 归属：实现区
 >
 > **本文件是 HTTP 接口的唯一权威。**
 > - `ARCHITECTURE.md` 只描述数据流与线程模型，不再抄接口表；
@@ -58,7 +58,7 @@
 | 18 | POST | `/api/turn/status` | partial、首次动作、时钟及队列状态 | 200 |
 | 19 | POST | `/api/turn/cancel` | 取消采集或未领取的决定 | 200 |
 
-**非 API 的 HTTP 面**：`GET /` `/index.html` `/app` `/app.html` → `app.html`；`GET /voice` `/voice.html` → `voice.html`；`GET /app.css` `/app.js` `/auto-turn.js` `/turn-worklet.js` `/turn-resampler.js` `/favicon.ico`；`GET /static/<...>` → `static/` 内文件。
+**非 API 的 HTTP 面**：`GET /` `/index.html` `/app` `/app.html` → `app.html`；`GET /voice` `/voice.html` → `voice.html`；`GET /app.css` `/app.js` `/auto-turn.js` `/continuous-dialogue.js` `/turn-worklet.js` `/turn-resampler.js` `/favicon.ico`；`GET /static/<...>` → `static/` 内文件。
 `/static/*` 的契约是**只服务 `static/` 目录内的文件**，当前实现未做该约束（见 §8）。
 
 ## 2. 端点详解

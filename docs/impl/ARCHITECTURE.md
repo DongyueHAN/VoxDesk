@@ -1,5 +1,7 @@
 # 架构（当前 Web 版 + 合并后的切片）
 
+> 2026-12-07 连续对话增量：浏览器控制器等待本轮独立audio播放完成后才调用下一轮单轮输入；回复/播放期间无采集，代次隔离停止后的迟到事件。设计及测试见 [CONTINUOUS_DIALOGUE.md](CONTINUOUS_DIALOGUE.md)（实现ADR-0014）。后端接口、Provider及存储沿用。
+
 > 2026-12-06 增量：单轮自动输入的数据流、线程与冻结 B 工程差异见 [AUTO_TURN.md](AUTO_TURN.md)（实现 ADR-0013），HTTP 契约以 [API.md](API.md) 为准。旧 F2/F3 保持；`server.app()` 注入 TurnManager、在线 ASR Provider 和 VAD/评分器 factory。Sherpa adapter 维护每轮 stream 和同步/在线共用锁；VoiceApp 沿用七步聊天编排，经 `_persist` 保存动作追踪。
 
 > w0.6：把 `D:\VoxDesk` 的 `tts` / `audio` 源码与模型合并进本仓库，

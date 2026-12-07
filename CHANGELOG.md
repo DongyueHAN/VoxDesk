@@ -7,6 +7,8 @@
 
 ### Added
 
+- 2026-12-07：连续半双工对话控制器，逐轮新turn_id、同conversation_id，本轮播完才续听；关闭朗读后按文字完成续听。停止/换会话/隐藏页面隔离迟到事件；网络/媒体/设备失败暂停供显式恢复。实现ADR-0014，后端自动话轮策略保持。
+
 - 单轮自动输入：固定等待1376ms / 冻结B工程接入，独立AudioWorklet连续分帧、队列过载终止、取消/epoch隔离与唯一动作文本领取；保留F2/F3。
 - 独立在线ASR会话接口；Sherpa adapter管理模型与共享锁，组合根注入TurnManager，沿用现有Provider seam与`chat -> _persist`。实现ADR-0013，API.md登记四个新端点及可选turn_id。
 - 基于main/7a048ed的兼容检查及隔离真实模型/HTTP/浏览器回归；证据和人工验收限制见docs/impl/AUTO_TURN.md。

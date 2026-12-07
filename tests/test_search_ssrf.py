@@ -219,6 +219,25 @@ class AddressPolicyTests(unittest.TestCase):
             _validate_fetch_url("https://例子.测试/", resolver=broken)
         self.assertIn("解析失败", str(ctx.exception))
 
+    def test_proxy_fake_ip_answer_set_allowed(self):
+        # 本机代理（Clash/sing-box 等）fake-ip DNS 会把所有外网域名解析到
+        # 198.18.0.0/15（IANA benchmarking 段），本地无法得知真实 A/AAAA。
+        # 整组答案都在该段时视为「无法判定」放行，否则 fake-ip 环境下 web_fetch
+        # 全部不可用。这是显式记录在 search 模块注释里的已知限制。
+        _validate_fetch_url("https://example.com/", resolver=resolver_returning("198.18.0.207"))
+
+    def test_proxy_fake_ip_mixed_with_private_record_rejected(self):
+        with self.assertRaises(SearchError) as ctx:
+            _validate_fetch_url(
+                "https://example.com/", resolver=resolver_returning("198.18.0.207", "10.0.0.1")
+            )
+        self.assertIn("非公网", str(ctx.exception))
+
+    def test_proxy_fake_ip_literal_still_rejected(self):
+        # 只有「域名解析结果」可能是 fake-ip；字面量 URL 不享受放行。
+        with self.assertRaises(SearchError):
+            _validate_fetch_url("http://198.18.0.207/")
+
 
 class RedirectChainValidationTests(unittest.TestCase):
     """校验第 3 层：不跟随重定向的探测链，每一跳 Location 重新校验。"""

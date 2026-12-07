@@ -30,6 +30,8 @@ MAX_REDIRECTS = 5
 PROBE_TIMEOUT = 10.0
 _REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 _REDIRECT_METHOD_FALLBACK = frozenset({405, 501})
+# Clash/sing-box 等代理的 TUN/fake-ip 模式默认 fake-ip 池（IANA benchmarking 段）。
+_PROXY_FAKE_IP_RANGE = ipaddress.ip_network("198.18.0.0/15")
 
 
 class SearchError(RuntimeError):
@@ -49,6 +51,10 @@ class SearchError(RuntimeError):
 # 限制（必须写清）：真正抓取网页的是 DeepSeek Fetch API 服务端，本地 DNS 校验
 # 防的是「把明显的内网地址交给第三方抓取」这一类；它无法校验服务端侧的解析结果
 # 与重定向（TOCTOU/DNS rebinding 在服务端仍可能发生），也不是本机出站请求。
+#
+# 已知例外：本机代理（Clash/sing-box 等）的 TUN/fake-ip DNS 会把所有外网域名
+# 解析到 198.18.0.0/15，本地拿不到真实 A/AAAA；整组答案都落在该段时放行（字面量
+# IP、混合私网答案仍拒绝），否则 fake-ip 环境下 web_fetch 会全部不可用。
 
 
 def _is_public_ip(value: str) -> bool:
@@ -74,6 +80,17 @@ def _is_public_ip(value: str) -> bool:
     ):
         return False
     return bool(address.is_global)
+
+
+def _is_proxy_fake_ip(value: str) -> bool:
+    """是否为本地代理 fake-ip DNS 的占位地址（198.18.0.0/15）。"""
+    try:
+        address = ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address in _PROXY_FAKE_IP_RANGE
 
 
 def _resolve_host(host: str, port: int) -> list[str]:
@@ -138,6 +155,10 @@ def _validate_fetch_url(url: str, *, resolver=None) -> str:
             raise SearchError(f"域名解析失败：{host}") from exc
         if not records:
             raise SearchError(f"域名解析失败：{host}（没有 A/AAAA 记录）")
+    if not literal and all(_is_proxy_fake_ip(record) for record in records):
+        # fake-ip 代理 DNS：外网域名统一解析到 198.18.0.0/15，本地拿不到真实
+        # A/AAAA；放行（详见模块顶部「已知例外」）。真实抓取在服务端重新解析。
+        return url
     for record in records:
         if not _is_public_ip(record):
             raise SearchError(f"web_fetch 拒绝非公网地址：{host} -> {record}")

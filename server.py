@@ -12,7 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -35,6 +35,36 @@ from voxdesk_tts import make_engine  # noqa: E402
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 128 * 1024
+
+_TRUE_STRINGS = frozenset({"1", "true", "yes"})
+_FALSE_STRINGS = frozenset({"0", "false", "no"})
+
+
+def _as_bool(value: object, default: bool) -> bool:
+    """把 JSON 值/查询参数显式解析为布尔（S1，旧 API.md §8 #3）。
+
+    JSON 布尔照用；字符串 ``true/false/0/1/yes/no`` 大小写不敏感；数字
+    0/1 对应假/真；缺失（None）与未知值一律返回 ``default``——不抛 400，
+    保持既有宽进兼容。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_STRINGS:
+            return True
+        if text in _FALSE_STRINGS:
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+    return default
+
 
 APP: voice_app.VoiceApp | None = None
 _wavs: dict[str, Path] = {}
@@ -102,6 +132,26 @@ def register_wav(name: str) -> None:
             _wavs.pop(old).unlink(missing_ok=True)
 
 
+def _static_target(relative: str) -> Path | None:
+    """把 `/static/` 后的相对路径解析为 STATIC 内的真实文件路径（S1）。
+
+    先解百分号编码，再拼接并 ``resolve()`` 规范化——展开 ``..``、Windows
+    反斜杠、盘符/绝对路径与符号链接——最后必须仍在 STATIC 内；越界一律
+    返回 None，由调用方回与未知路径相同的 404（不泄漏文件存在性、不回显
+    路径）。
+    """
+    try:
+        decoded = unquote(relative)
+        if "\x00" in decoded:
+            return None
+        target = (STATIC / decoded).resolve()
+        if not target.is_relative_to(STATIC.resolve()):
+            return None
+        return target
+    except (OSError, ValueError):
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "VoxDeskWeb/0.5"
 
@@ -121,11 +171,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/health":
             self._json(app().status())
         elif path == "/api/chats":
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             self._json(app().store.list(archived=archived))
         elif path.startswith("/api/chats/"):
             chat_id = path.rsplit("/", 1)[-1]
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             try:
                 self._json(app().store.get(chat_id, archived=archived))
             except StoreError as exc:
@@ -148,7 +198,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
         elif path.startswith("/static/"):
-            target = STATIC / path[len("/static/"):]
+            target = _static_target(path[len("/static/"):])
+            if target is None or not target.is_file():
+                # 越界、缺失与目录统一 404：不泄漏存在性、不回显路径（S1）
+                self._json({"error": "not found"}, 404)
+                return
             ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
             self._file(target, ctype)
         elif path in ("/app.css", "/app.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
@@ -307,12 +361,12 @@ class Handler(BaseHTTPRequestHandler):
             conversation_id=str(body.get("conversation_id") or ""),
             text=text,
             mode=str(body.get("mode") or "general"),
-            speak=bool(body.get("speak", True)),
-            web=bool(body.get("web", True)),
+            speak=_as_bool(body.get("speak"), True),
+            web=_as_bool(body.get("web"), True),
             source=str(body.get("source") or "text"),
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
-            track_playback=bool(body.get("track_playback", False)),
+            track_playback=_as_bool(body.get("track_playback"), False),
         )
         name = result.get("audio")
         if name:

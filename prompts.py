@@ -47,6 +47,13 @@ COMPANION_PROMPT = COMMON_RULES + """
 
 
 def system_prompt(mode: str) -> str:
+    """**基线**系统提示词（纯函数）：按 mode 返回通用/陪伴两段硬编码文本。
+
+    A5 起聊天路径的 system 前缀来自 `promote.PromotionStore.compile_current(mode)`
+    （默认状态 = `【Persona】\\n` + 本函数结果）；本函数保留为**基线纯函数**：
+    A4 建库播种 Persona、编译读失败时的回退基线、以及既有测试的对照都用它。
+    新的定制逻辑（Policy/Skill/注入）不要再塞进这里，走 compile。
+    """
     return COMPANION_PROMPT if mode == "companion" else GENERAL_PROMPT
 
 

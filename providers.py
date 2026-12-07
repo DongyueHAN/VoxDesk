@@ -11,6 +11,10 @@ ticket 05（contract）：expand 期兼容 adapter（`LegacyChatLLM`/`CallableTo
 C1（模板注册）：`DeepSeekLLM` 的缺省 transport 改为按配置构造
 （`llm.build_transport()`，`VOXDESK_LLM_TEMPLATE` 默认 deepseek）；类名/
 构造参数/`transport_factory` 注入保持不变（组合根与既有测试依赖）。
+C2（usage 归一化）：`DeepSeekLLM.complete` 在返回 frozen `Reply` 前用
+`usage.normalize_usage` + `dataclasses.replace` 把 transport 的**原始** usage
+归一化为 `{prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens?}`
+（缺失键不产出）；transport 层保持原样返回原始 usage（C1 假 HTTP 测试面不动）。
 
 范式仿 `avatar.py`（AvatarSink）：Protocol + Null 默认 + get/set 注入点。
 组合根 `server.app()` 是**唯一构造点**（构造器注入，ticket 02 先例）；模块级
@@ -28,14 +32,17 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 
+from usage import normalize_usage
+
 if TYPE_CHECKING:  # 仅类型引用；port 模块不在 import 期拉起具体客户端
     from llm import ChatReply
+    from llm_templates import Template
     from voxdesk_tts import TTSEngine
 
 SR = 16000
@@ -297,6 +304,9 @@ class Reply:
     - `llm_ms`：complete 调用方视角墙钟耗时（含全部工具轮）
     - `first_token_ms`：首 token 延迟；**非流式恒 None（流式预留，未来
       additive `complete_stream`，本票不加 stream 标志）**
+    - `usage`：归一化 tokens（`{prompt_tokens, completion_tokens,
+      total_tokens, cache_hit_tokens?}`，缺失键不产出；C2）；transport 的
+      原始 usage 只在 `DeepSeekLLM.complete` 出口转换一次
     """
 
     text: str
@@ -610,6 +620,10 @@ class DeepSeekLLM:
     按配置构造（`VOXDESK_LLM_TEMPLATE`，默认 deepseek；claude 走独立
     adapter），port 模块不在 import 期拉起具体客户端。类名保留 `DeepSeekLLM`
     是既有组合根/测试契约（transport 已不限于 DeepSeek）。
+
+    C2：`complete` 出口把 transport 的**原始** usage 归一化（缓存字段路径来自
+    transport 所属模板；注入的 fake transport 无模板时回落到当前配置模板），
+    transport 本身保持原样返回原始 usage。
     """
 
     def __init__(
@@ -629,6 +643,7 @@ class DeepSeekLLM:
             "timeout": timeout,
         }
         self._transport: object | None = None
+        self._template: Template | None = None
 
     @property
     def model(self) -> str | None:
@@ -645,6 +660,21 @@ class DeepSeekLLM:
                 self._transport = build_transport(**self._chat_kwargs)
         return self._transport
 
+    def _usage_template(self) -> Template:
+        """usage 归一化用的模板：transport 所属模板 → 当前配置模板（兜底）。
+
+        生产路径的 transport（`llm.build_transport()`）总带 `template`；注入的
+        fake transport 可能没有，回落到 `llm.active_template()`（读
+        `VOXDESK_LLM_TEMPLATE`，默认 deepseek）。解析一次后缓存。
+        """
+        if self._template is None:
+            self._template = getattr(self._ensure_transport(), "template", None)
+        if self._template is None:
+            from llm import active_template  # noqa: PLC0415 - 懒 import，port 保持轻
+
+            self._template = active_template()
+        return self._template
+
     def complete(
         self,
         messages: list[dict],
@@ -657,13 +687,18 @@ class DeepSeekLLM:
         from llm import DeepSeekError  # noqa: PLC0415 - 懒 import，port 保持轻
 
         try:
-            return run_tool_loop(
-                self._ensure_transport(),
+            transport = self._ensure_transport()
+            reply = run_tool_loop(
+                transport,
                 messages,
                 tools=tools,
                 max_rounds=max_rounds,
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
+            if reply.usage is not None:
+                # 原始 usage 只在出口归一化一次；Reply 仍 frozen，replace 换字段。
+                reply = replace(reply, usage=normalize_usage(reply.usage, self._usage_template()))
+            return reply
         except DeepSeekError as exc:
             raise LLMError(str(exc)) from exc

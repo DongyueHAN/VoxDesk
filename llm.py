@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -46,6 +47,105 @@ class ChatReply:
     total_ms: float = 0.0
     model: str = DEFAULT_MODEL
     usage: dict | None = None
+
+
+# ============================================================ DSML 标记清洗
+# DeepSeek 把工具调用序列化成自己内部的 DSML 标记（不是 API 文档面）。正常由
+# 服务端解析成 structured `tool_calls`；但在「工具轮预算耗尽、强制无工具末轮」
+# 形状下，模型仍可能把标记写进 content（旧 PITFALLS #55 已知缺陷）。这些标记
+# 从来不是用户可读文本，泄漏进 `Reply.text` 会原样显示/朗读出来。
+#
+# 支持形态（规范形 + 网关重解码后的畸变；测试 tests/test_dsml_sanitize.py 写死）：
+#   - 竖线：全角 ｜(U+FF5C) / ASCII |，可成双、可带空白：
+#     `<｜DSML｜tool_calls>`、`<|DSML|tool_calls>`、`<｜｜DSML｜｜ calls>`
+#   - 大小写：`<|dsml|invoke ...>`；标记前可能多一个竖线：`|<|DSML|invoke ...>`
+#   - 标签：外层 `tool_calls` / `function_calls` / `calls`；
+#     内层 `invoke` / `parameter`（带 name/string 属性）。
+#
+# 清洗规则**窄**：只认「竖线包住 DSML」的标记标签；从外层开放标签删到对应闭合
+# 标签（含内层 invoke/parameter；跨多行），文本里多个块逐个删。没有外层标签
+# （只有 invoke/parameter）时按前缀截到 EOF 处理——「只有开头被截断」的形态。
+# 正常文本里的尖括号（HTML、`a < b`、其他 `|<...|>` 标记）不动；无标记时原样
+# 返回（字节级不变）。清洗后为空不在这里 raise：transport 只返回空 text，由
+# `providers.run_tool_loop` 的既有空文本契约抛 `LLMError`（单一错误出口）。
+
+_DSML_PIPE = "[|｜]"  # ASCII | 与全角 ｜(U+FF5C)
+# 一个 DSML 标记标签：可选前缀竖线 + `<` + 可选 `/` + 竖线包住的 DSML +
+# 已知标签名 + 任意属性到 `>`。
+_DSML_TAG_RE = re.compile(
+    rf"[|｜]*\s*<\s*(?P<close>/\s*)?{_DSML_PIPE}+\s*DSML\s*{_DSML_PIPE}+\s*"
+    r"(?P<tag>tool_calls|function_calls|calls|invoke|parameter)\b[^>]*>",
+    re.IGNORECASE,
+)
+# 截断的标记前缀（没有收尾 `>`）：一旦出现，后面都不再是用户文本。
+_DSML_PREFIX_RE = re.compile(
+    rf"[|｜]*\s*<\s*/?\s*{_DSML_PIPE}+\s*DSML", re.IGNORECASE
+)
+_DSML_ENVELOPE_TAGS = frozenset({"tool_calls", "function_calls", "calls"})
+
+
+def _dsml_block_ranges(text: str) -> list[tuple[int, int]]:
+    """定位要删除的 DSML 标记区间 `[start, end)`；正常文本一个字符都不动。
+
+    按出现顺序扫描标记标签：外层开放标签开一个块，匹配的闭合标签收块；
+    只有 invoke/parameter 的「缺外层标签」形态同样从第一个标签起算；块在
+    EOF 前未闭合（截断）则删到 EOF。
+    """
+    ranges: list[tuple[int, int]] = []
+    active_start: int | None = None
+    stack: list[str] = []
+    for match in _DSML_TAG_RE.finditer(text):
+        tag = match.group("tag").lower()
+        if match.group("close"):
+            if active_start is None:
+                # 孤立闭合标签（截断残留）：只删标签本身。
+                ranges.append((match.start(), match.end()))
+                continue
+            if tag not in stack:
+                continue  # 与已开标签不匹配的闭合：留在块内一起删
+            while stack and stack.pop() != tag:
+                pass
+            if not stack:
+                ranges.append((active_start, match.end()))
+                active_start = None
+        else:
+            if active_start is None:
+                active_start = match.start()
+            stack.append(tag)
+    if active_start is not None:  # 截断：块没收尾，删到文末
+        ranges.append((active_start, len(text)))
+    return ranges
+
+
+def sanitize_dsml(text: str) -> str:
+    """删掉文本里的 DeepSeek DSML 工具调用标记块，保留正常文本。
+
+    无标记时原样返回（不 strip、不改空白），所以普通回答逐字不变；有标记时
+    删除标记块并清理由删除产生的空行/行尾空白。清洗后可能为空字符串，调用方
+    必须按空文本契约报错，不得静默返回空回答。
+    """
+    if not text or "DSML" not in text.upper():
+        return text
+    ranges = _dsml_block_ranges(text)
+    if ranges:
+        pieces: list[str] = []
+        cursor = 0
+        for start, end in ranges:
+            if start > cursor:
+                pieces.append(text[cursor:start])
+            cursor = max(cursor, end)
+        pieces.append(text[cursor:])
+        cleaned = "".join(pieces)
+    else:
+        cleaned = text
+    leftover = _DSML_PREFIX_RE.search(cleaned)
+    if leftover:  # 截断到连标签都没闭合：标记前缀之后都不是用户文本
+        cleaned = cleaned[: leftover.start()]
+    elif not ranges:
+        return text  # 没有标记：逐字原样返回，不 strip、不改空白
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def load_env() -> None:
@@ -137,7 +237,9 @@ class DeepSeekChat:
         if not choices:
             raise DeepSeekError(f"DeepSeek 没有 choices：{str(data)[:300]}")
         message = choices[0].get("message") or {}
-        text = (message.get("content") or "").strip()
+        # DSML 标记不是用户可读文本（PITFALLS #55）；清洗后可能为空，
+        # 空文本契约由 `providers.run_tool_loop` 统一抛 LLMError。
+        text = sanitize_dsml((message.get("content") or "").strip())
         tool_calls = message.get("tool_calls") or []
         return ChatReply(
             text=text,

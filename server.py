@@ -278,6 +278,7 @@ def prepare(
             )
 
     warmup: dict | None = None
+    degraded_before_warmup = bool(getattr(engine, "degraded", False))
     try:
         warmup = app_obj.warmup()
     except Exception as exc:  # noqa: BLE001 - 预热失败不阻塞 Web 启动
@@ -289,6 +290,11 @@ def prepare(
             _degrade_tts_engine(engine, f"TTS 预热失败：{warmup['tts_error']}")
         if warmup.get("asr_error"):
             warnings.append(f"ASR 预热失败（不阻塞启动）：{warmup['asr_error']}")
+        # 降级包装可能在预热 synth 里**内部**切了 fallback（fallback 成功 →
+        # warmup 不抛、tts_error 为空），这里把状态变化补成显式告警。
+        if not degraded_before_warmup and bool(getattr(engine, "degraded", False)):
+            reason = getattr(engine, "fallback_reason", None) or "未知原因"
+            warnings.append(f"TTS 主引擎预热失败，已降级到系统音色：{reason}")
 
     try:
         timbre.warmup(paths.OUT_DIR / "_warm.wav")

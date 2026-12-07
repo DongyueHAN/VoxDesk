@@ -190,7 +190,11 @@ class ExecutableRuleTextTests(unittest.TestCase):
         self.assertTrue(rule.startswith("格式："))
         self.assertIn("（用户原话：别用列表）", rule)
         without_text = classifier.classify_signal(signal_event(facets=["format"]), llm=FakeLLM())
-        self.assertEqual(without_text[0].suggested_text, "格式：回答不要使用列表、编号或分条，改用自然段落。")
+        self.assertEqual(
+            without_text[0].suggested_text,
+            "格式：回答不要使用列表、编号或分条，也不要用「第一、第二、第三」这类"
+            "行内序号枚举，改用连贯的自然段落。",
+        )
 
     def test_llm_prompt_demands_an_executable_imperative_not_a_change_description(self):
         prefix = classifier.CLASSIFY_SYSTEM_PREFIX
@@ -308,7 +312,9 @@ class LlmClassificationTests(unittest.TestCase):
         self.assertEqual(candidate.kind, "policy_candidate")
         self.assertTrue(candidate.guessed)
         self.assertAlmostEqual(candidate.confidence, 0.86)
-        self.assertEqual(candidate.suggested_text, "不要使用列表")
+        # format 规则会被补齐成完整可执行规则（模型文本保留在前）。
+        self.assertIn("不要使用列表", candidate.suggested_text)
+        self.assertIn("行内序号", candidate.suggested_text)
         self.assertEqual(candidate.source_signal_event_id, 3)
         self.assertEqual(candidate.signal_type, "dislike")
         self.assertEqual(llm.call_count, 1)
@@ -354,7 +360,8 @@ class LlmClassificationTests(unittest.TestCase):
             )
         )
         self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0].suggested_text, "第一次")
+        # format 规则会补齐成完整可执行规则；去重口径仍是「保留模型第一个 facet」。
+        self.assertIn("第一次", candidates[0].suggested_text)
 
     def test_confidence_is_clamped_to_unit_interval(self):
         candidates, _llm, _event = self.classify(

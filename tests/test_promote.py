@@ -427,7 +427,7 @@ class ImplicitThresholdTests(PromotionCase):
     @staticmethod
     def format_llm() -> FakeLLM:
         return FakeLLM(json.dumps(
-            [{"facet": "format", "suggested_text": "回答不要使用列表，改用自然段落。",
+            [{"facet": "format", "suggested_text": "回答不要使用列表",
               "confidence": 0.86}],
             ensure_ascii=False,
         ))
@@ -464,7 +464,7 @@ class ImplicitThresholdTests(PromotionCase):
         self.assertTrue(result["changed"])
         text = self.promotion.compile_current("general")
         self.assertIn("【规约】", text)
-        self.assertIn("回答不要使用列表，改用自然段落。", text)
+        self.assertIn("不要使用列表", text)
         self.assertEqual(len(self.candidate_events()), 2)
         self.assertEqual(len(self.promotion.compile_snapshot("general")["policies"]), 1)
 

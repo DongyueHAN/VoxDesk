@@ -214,6 +214,124 @@ class RunGoldenTests(unittest.TestCase):
 # ----------------------------------------- 真实运行入口的无 key 契约（不联网、不伪造）
 
 
+class ImplicitFakeLLM:
+    """隐式流程的离线 fake：分类调用返回 facet JSON；回答按「前缀有无规约」变。
+
+    系统前缀里出现「【规约】」= 规则已注入 → 回答守规则（无列表 / 短）；
+    否则 = 红方（列表 / 长回答）。记录每次调用的 temperature，用来验证
+    golden 端到端的 0 温度包装。
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def complete(self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7):
+        system = str(messages[0].get("content") or "")
+        self.calls.append(
+            {"system": system, "max_tokens": max_tokens, "temperature": temperature}
+        )
+        if "信号分类器" in system:
+            tail = str(messages[-1].get("content") or "")
+            facet = "length" if "太长" in tail else "format"
+            suggested = (
+                "长度：回答保持简短，先给结论，避免长篇大论。"
+                if facet == "length"
+                else "格式：回答不要使用列表、编号或分条，改用自然段落。"
+            )
+            payload = [{"facet": facet, "suggested_text": suggested, "confidence": 0.9}]
+            return Reply(text=json.dumps(payload, ensure_ascii=False), model="fake-model")
+        if "【规约】" in system:
+            if "长度" in system:
+                return Reply(text="固定作息，白天运动。", model="fake-model")
+            return Reply(text="固定作息和白天运动能改善睡眠。", model="fake-model")
+        if "详细" in str(messages[-1].get("content") or ""):
+            return Reply(
+                text="建议：" + "规律作息和白天运动都很重要，睡前少看手机。" * 12,
+                model="fake-model",
+            )
+        return Reply(text="1. 固定作息\n2. 白天运动\n3. 睡前放松", model="fake-model")
+
+
+class ImplicitGoldenFlowTests(unittest.TestCase):
+    """隐式纠正 golden 流程（M1 用户故事 1/2）的离网端到端测试。
+
+    真实 VoiceApp.chat + 真实 EventStore/PromotionStore/classifier/promote，
+    只把 LLM 换成 fake（零网络、零 key）；证明轮次、阈值、重启持久与证据形状。
+    """
+
+    def test_implicit_story_red_green_and_restart(self) -> None:
+        provider = ImplicitFakeLLM()
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = goldenset.run_implicit_story(
+                samples=2, evidence_dir=tmp, provider=provider
+            )
+            self.assertTrue(os.listdir(tmp))  # 证据 JSON 落盘
+        self.assertEqual(evidence["kind"], goldenset.IMPLICIT_STORY_SCENARIO_NAME)
+        self.assertEqual(evidence["baseline_list_hits"], 2)  # 规则前 = 红
+        self.assertEqual(evidence["rule_round_list_hits"], 0)  # 规则激活后 = 绿
+        self.assertEqual(evidence["post_restart_list_hits"], 0)  # 重启后接续会话仍绿
+        self.assertEqual(evidence["post_restart_fresh_list_hits"], 0)  # 全新会话也生效
+        self.assertTrue(evidence["rule_in_compile_before_restart"])
+        self.assertTrue(evidence["rule_in_compile_after_restart"])
+        self.assertEqual(evidence["signal_events_after_corrections"], 2)
+        self.assertTrue(evidence["passed"])
+        # 轮 1/2 回复还没有规则（阈值未到：前缀无「规约」段）。
+        self.assertEqual(
+            [turn["rule_in_prefix"] for turn in evidence["correction_rounds"]],
+            [False, False],
+        )
+        # 所有真实链路调用都被固定到 temperature 0（可复现观测）。
+        self.assertTrue(provider.calls)
+        self.assertTrue(all(call["temperature"] == 0.0 for call in provider.calls))
+
+    def test_implicit_length_red_green(self) -> None:
+        provider = ImplicitFakeLLM()
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = goldenset.run_implicit_length(
+                samples=2, evidence_dir=tmp, provider=provider
+            )
+        self.assertEqual(evidence["kind"], goldenset.IMPLICIT_LENGTH_SCENARIO_NAME)
+        self.assertTrue(evidence["rule_in_compile_after_restart"])
+        self.assertGreater(
+            evidence["baseline_mean_chars"], evidence["post_restart_mean_chars"]
+        )
+        self.assertGreater(
+            evidence["baseline_mean_chars"], evidence["post_restart_fresh_mean_chars"]
+        )
+        self.assertTrue(evidence["passed"], evidence["summary"])
+        self.assertTrue(all(call["temperature"] == 0.0 for call in provider.calls))
+
+    def test_implicit_story_without_key_is_reported_unverified(self) -> None:
+        import llm
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(llm, "ENV_FILES", []), \
+                mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
+            with self.assertRaises(goldenset.GoldenUnavailable):
+                goldenset.run_implicit_story(samples=1, evidence_dir=tmp)
+            self.assertEqual(
+                goldenset.main(["--implicit", "--samples", "1", "--evidence-dir", tmp]), 2
+            )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_zero_temperature_wrapper_forces_override(self) -> None:
+        class Inner:
+            model = "inner-model"
+
+            def __init__(self) -> None:
+                self.temperatures: list[float] = []
+
+            def complete(self, messages, *, tools=None, max_rounds=3,
+                         max_tokens=900, temperature=0.7):
+                self.temperatures.append(temperature)
+                return Reply(text="ok")
+
+        inner = Inner()
+        wrapper = goldenset._ZeroTemperatureLLM(inner)
+        wrapper.complete([], temperature=0.7)
+        self.assertEqual(inner.temperatures, [0.0])
+        self.assertEqual(wrapper.model, "inner-model")
+
+
 class UnavailableTests(unittest.TestCase):
     def test_missing_key_is_reported_unverified_not_faked(self) -> None:
         import llm

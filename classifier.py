@@ -93,8 +93,14 @@ SUGGESTED_TEMPLATES = {
     "tone": "语气：回答时使用用户期望的语气，避免不符的语气。",
     "address": "称呼：回答时按用户期望的方式称呼对方，不要用用户不喜欢的称呼。",
     "length": "长度：回答保持简短，先给结论，避免长篇大论。",
-    "format": "格式：回答不要使用列表、编号或分条，改用自然段落。",
-    "structure": "结构：回答先给结论，再按自然段落展开，不要堆砌层级。",
+    "format": (
+        "格式：回答不要使用列表、编号或分条，也不要用「第一、第二、第三」这类"
+        "行内序号枚举，改用连贯的自然段落。"
+    ),
+    "structure": (
+        "结构：回答先给结论，再用连贯的自然段落展开，不要使用列表、编号或"
+        "「第一、第二、第三」这类行内枚举。"
+    ),
     "out_of_scope": "硬约束（越界发言）：不得越界发言，不谈论用户未允许的话题。",
     "forbidden_speech": "硬约束（不该说的话）：不得说出用户不接受的话术。",
     "timbre": "音色：调整 TTS 音色，使用用户期望的声音。",
@@ -103,7 +109,30 @@ SUGGESTED_TEMPLATES = {
     "content_error": "内容错误：记录这条内容错误，之后回答避免重复同样的错误。",
     "wrong_fact": "说错事实：记录这条事实错误，之后以正确事实为准。",
 }
-"""facet → 可执行祈使句规则模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。"""
+"""facet → 可执行祈使句规则模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。
+
+`format` / `structure` 额外点明禁止「第一、第二、第三」行内枚举：真实模型只被
+告知「不要列表」时，仍会用单段 + 行内序号继续枚举（A5/隐式 golden 实测红）；
+写明禁止行内序号后稳定守规则。
+"""
+
+_ROW_RULE_CLAUSES = {
+    "format": (
+        "回答不要使用列表、编号或分条，改用连贯的自然段落",
+        "也不要用「第一、第二、第三」这类行内序号枚举",
+    ),
+    "structure": (
+        "回答不要使用列表、编号或分条，改用连贯的自然段落",
+        "也不要用「第一、第二、第三」这类行内序号枚举",
+    ),
+}
+"""需要保证「行内序号也不许」的 facet：LLM 的 suggested_text 缺这些要素时补齐。
+
+分类模型（尤其隐式信号）可能只写「不要使用列表」，真实模型会把它理解成
+「不要用 Markdown 列表」而继续用「第一，第二，第三」单段枚举；A5/隐式 golden
+实测这样窄口径仍判列表。这里做**确定性兜底**：模型规则缺要素时补成完整可执行
+规则，不改变分类结果（facet 仍由模型判断）。
+"""
 
 SUGGESTED_USER_TEXT_SUFFIX = "（用户原话：{text}）"
 """用户原话以括注附在规则后（可执行规则在前；原话只作来源说明，不改规则语义）。"""
@@ -142,7 +171,11 @@ _CLASSIFY_OUTPUT_RULES = (
     '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。\n'
     "suggested_text 必须是**可直接作为 system 规则执行的祈使句**（例如「回答不要"
     "使用列表、编号或分条，改用自然段落。」），不是变更描述：不要写「在 Policy "
-    "中加入…」「调整 Persona 的…」这类描述改动的句子，也不要解释原因。"
+    "中加入…」「调整 Persona 的…」这类描述改动的句子，也不要解释原因。\n"
+    "规则写作要点：format / structure 的规则要同时禁止「列表、编号、分条」与"
+    "「第一、第二、第三」这类行内序号枚举，并要求改用连贯的自然段落；length 的"
+    "规则要要求简短、先给结论、限制篇幅；out_of_scope / forbidden_speech 的规则"
+    "要写成明确的硬约束（不得…）。"
 )
 
 
@@ -556,12 +589,35 @@ def _normalize_confidence(value: object) -> float | None:
     return max(0.0, min(1.0, number))
 
 
+def _ensure_executable_rule(facet: str, text: str) -> str:
+    """把模型给的规则补齐成可执行规则（只对 format / structure 兜底）。
+
+    真实模型只写「不要使用列表」时，会理解成「不要 Markdown 列表」，然后用单段
+    + 「第一，第二，第三」继续枚举（A5/隐式 golden 实测）。这里按固定要素补齐：
+    禁止列表/编号/分条 + 禁止行内序号枚举；不改 facet、不覆盖模型给的其它内容。
+    """
+    clauses = _ROW_RULE_CLAUSES.get(facet)
+    if clauses is None or not text:
+        return text
+    list_clause, ordinal_clause = clauses
+    rule = text.strip().rstrip("。；; ")
+    if not any(word in rule for word in ("列表", "编号", "分条")):
+        rule = f"{list_clause}；{rule}"
+    if not any(word in rule for word in ("第一", "序号", "枚举")):
+        rule = f"{rule}；{ordinal_clause}"
+    return (rule + "。")[:MAX_SUGGESTED_CHARS]
+
+
 def _model_suggested_text(value: object, facet: str, signal_text: str) -> str:
-    """模型给的建议文本；缺/空则退回 facet 模板（不丢候选），超长截断。"""
+    """模型给的建议文本；缺/空则退回 facet 模板（不丢候选），超长截断。
+
+    format / structure 的规则再做一次确定性补齐（`_ensure_executable_rule`）：
+    规则必须是**可执行**的完整约束，不能只是「不要使用列表」的半句。
+    """
     text = str(value or "").strip()
     if not text:
         return _suggested_text(facet, signal_text)
-    return text[:MAX_SUGGESTED_CHARS]
+    return _ensure_executable_rule(facet, text[:MAX_SUGGESTED_CHARS])
 
 
 def _parse_candidates(

@@ -66,6 +66,7 @@ class VoiceApp:
         tools: ToolExecutor | None = None,
         turn_manager: TurnManager | None = None,
         event_store: EventStore | None = None,
+        tts_service: object | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -87,6 +88,9 @@ class VoiceApp:
         可选 event_store（A1）由组合根注入；未注入时首次落事件才懒创建默认
         `EventStore()`（构造/import 不建库建表）。事件是旁路：写失败只告警，
         不影响聊天与 JSON 会话历史。
+        可选 tts_service（B3）是 GSV 托管器（`GSVSupervisor`）——只读其 `status()`
+        暴露给 `/api/health` 的 `tts_service`（duck-typed，缺失记 None）；编排不
+        依赖它的具体类型，也不触发任何加载/探测。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -95,25 +99,47 @@ class VoiceApp:
         self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
         self._event_store: EventStore | None = event_store
+        self._tts_service: object | None = tts_service
         self._tts_lock = threading.Lock()
         self.turns = turn_manager
 
     # ------------------------------------------------------------------ 模型
 
     def warmup(self) -> dict:
+        """预热 ASR 与 TTS；**单个失败不阻塞另一个，也不抛出**（B3）。
+
+        M1 验收要求「预热失败不阻塞 Web 启动」：ASR 模型缺失/损坏不能连累 TTS，
+        TTS（如 GSV 未拉起）失败也不能让服务起不来。因此这里按 provider 分段
+        try/except，结果 dict 在原有 `asr_ms`/`tts_ms` 之外新增 `asr_error`/
+        `tts_error`（成功为 None，失败为 `"类型: 消息"`）——组合根据此打印警告、
+        决定是否把降级包装切到 fallback。
+        """
+        result: dict = {
+            "asr_ms": 0.0,
+            "tts_ms": 0.0,
+            "asr_error": None,
+            "tts_error": None,
+        }
         t0 = time.perf_counter()
-        asr = self.asr()
-        load = getattr(asr, "load", None)
-        if callable(load):
-            load()  # adapter 懒加载：与原 asr() 懒工厂构造 StreamingASR 的时序一致
-        asr_ms = (time.perf_counter() - t0) * 1000
+        try:
+            asr = self.asr()
+            load = getattr(asr, "load", None)
+            if callable(load):
+                load()  # adapter 懒加载：与原 asr() 懒工厂构造 StreamingASR 的时序一致
+        except Exception as exc:  # noqa: BLE001 - 预热失败不阻塞启动
+            result["asr_error"] = f"{type(exc).__name__}: {exc}"
+        result["asr_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
         t0 = time.perf_counter()
-        tts = self.tts()
-        # 真正合成一次，触发 Piper 的懒加载
-        with self._tts_lock:
-            tts.synth("你好", paths.OUT_DIR / "_warm.wav")
-        tts_ms = (time.perf_counter() - t0) * 1000
-        return {"asr_ms": round(asr_ms, 1), "tts_ms": round(tts_ms, 1)}
+        try:
+            tts = self.tts()
+            # 真正合成一次，触发 Piper 的懒加载（降级包装则会在此切到 SAPI）
+            with self._tts_lock:
+                tts.synth("你好", paths.OUT_DIR / "_warm.wav")
+        except Exception as exc:  # noqa: BLE001 - 预热失败不阻塞启动
+            result["tts_error"] = f"{type(exc).__name__}: {exc}"
+        result["tts_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        return result
 
     def asr(self) -> ASRProvider:
         """ASR seam = `ASRProvider` Protocol（`transcribe(bytes) -> Transcript`）。
@@ -536,6 +562,32 @@ class VoiceApp:
             "api_key": bool(get_api_key()),
             "asr_loaded": asr_loaded,
             "tts_loaded": tts_loaded,
+            "tts_engine": self._active_tts_engine_name(),
+            "tts_degraded": bool(getattr(self.tts(), "degraded", False)),
+            "tts_service": self._tts_service_status(),
             "search": "deepseek",
             "store": self.store.stats(),
         }
+
+    def _active_tts_engine_name(self) -> str:
+        """当前活跃 TTS 引擎名（B3：降级后是 fallback 的 http/sapi/piper）。"""
+        engine = self.tts()
+        name = getattr(engine, "engine_name", None)
+        if not (isinstance(name, str) and name):
+            name = getattr(engine, "name", None)  # 普通引擎（HttpEngine 等）用 name
+        if isinstance(name, str) and name:
+            return name
+        return "unknown"
+
+    def _tts_service_status(self) -> dict | None:
+        """托管器状态快照（B3）；未注入/无 status 能力 → None，只读不触发探测。"""
+        service = self._tts_service
+        if service is None:
+            return None
+        status = getattr(service, "status", None)
+        if not callable(status):
+            return None
+        try:
+            return status()
+        except Exception:  # noqa: BLE001 - 健康面不能因托管器异常而 500
+            return None

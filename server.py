@@ -30,7 +30,7 @@ from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E40
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
-from voxdesk_tts import load_config, make_engine  # noqa: E402
+from voxdesk_tts import FallbackTTSEngine, TTSConfig, load_config, make_engine  # noqa: E402
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
@@ -71,15 +71,45 @@ _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
 
 
-def app() -> voice_app.VoiceApp:
+def _build_tts_engine(config: TTSConfig):
+    """按配置造 TTS 引擎；`http` 默认包降级到 SAPI（B3 降级入口）。
+
+    primary 恒为配置选中的引擎。`engine == "http"` 且 `fallback_enabled`
+    （默认 True）时用 `FallbackTTSEngine` 包一个 sapi 备用引擎：GSV 挂掉/未就绪
+    时声音不断。用户尚未提供参考音频（`engine_ready()` 为 False，M1 现状）时
+    包装器**初始即降级**——首个 synth 直接走 SAPI，不干等 HTTP 超时。
+    piper/sapi 引擎不做包装（它们进程内就绪，失败即失败）。
+    """
+    primary = make_engine(config.engine, config=config, warmup=False)
+    if config.engine != "http" or not config.fallback_enabled:
+        return primary
+    fallback = make_engine("sapi", config=config, warmup=False)
+    if config.engine_ready():
+        return FallbackTTSEngine(primary, fallback)
+    return FallbackTTSEngine(
+        primary,
+        fallback,
+        degraded=True,
+        fallback_reason="缺少参考音频或逐字稿（用户未配置），已回落到系统音色",
+    )
+
+
+def app(
+    config: TTSConfig | None = None,
+    *,
+    supervisor: object | None = None,
+) -> voice_app.VoiceApp:
     """**唯一组合根**（ADR-0012，ticket 05 contract）：构造全部 adapter 并
     经 seam 注入编排；voice_app 不再 import/构造任何具体模型类，未注入
     只会落到 Null（fail-fast ProviderNotConfigured）。换模型只动这里。
 
-    TTS（B2）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
-    可配 piper/sapi；见 `voxdesk_tts.config`）。make_engine(warmup=False) 构造
+    TTS（B2/B3）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
+    可配 piper/sapi；见 `voxdesk_tts.config`）。`make_engine(warmup=False)` 构造
     不加载模型，加载发生在 main() 的 warmup() 首次 synth；引擎非线程安全，
-    串行化由 voice_app 的 _tts_lock 负责。托管/健康探测/降级是 B3 的活。
+    串行化由 voice_app 的 _tts_lock 负责。`http` 默认经 `FallbackTTSEngine`
+    包一层 SAPI 降级（`fallback_enabled=false` 可关）；`supervisor`（可选，B3
+    托管器）注入 VoiceApp 只用于 `/api/health` 的 `tts_service` 只读状态。
+    `config`（可选）由 `main()` 的准备阶段传入，避免重复读配置/重复解析。
     ASR（ticket 03）：SherpaASR 构造同样不加载模型——底层 StreamingASR 在
     首次 transcribe/load() 才懒构造（保持原懒加载时序）；缺模型时
     app()/health 不报错（asr_loaded=False），加载失败只在 warmup/首次识别。
@@ -111,8 +141,9 @@ def app() -> voice_app.VoiceApp:
                 f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
-        config = load_config(paths.TTS_CONFIG)
-        engine = make_engine(config.engine, config=config, warmup=False)
+        if config is None:
+            config = load_config(paths.TTS_CONFIG)
+        engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         tools = SearchTools()
@@ -122,7 +153,7 @@ def app() -> voice_app.VoiceApp:
         turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
-            turn_manager=turns, event_store=event_store,
+            turn_manager=turns, event_store=event_store, tts_service=supervisor,
         )
     return APP
 

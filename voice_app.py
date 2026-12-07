@@ -641,10 +641,18 @@ class VoiceApp:
         web=True 时拿到组合根注入的同一 ToolExecutor 实例（契约不变）；
         web=False 时是 `FilteredToolExecutor` 过滤视图。共享 ≤3 轮工具循环
         （`providers.run_tool_loop`）语义不变：`tools=None` 才是单轮，这里永远
-        传工具视图（可能为空 schema → transport 侧退化为单轮）。
+        传工具视图（可能为空 schema → transport 侧退化为单轮）。例外：工具
+        seam **未注入**（NullTools）且 web=False 时没有本地工具可挂，退化为
+        `tools=None` 单轮（web=True 仍 Null fail-fast，不静默跳过联网工具）。
         """
         t0 = time.perf_counter()
-        tools = providers.filter_tools_for_web(self.tools(), web=web)
+        executor = self.tools()
+        if not web and isinstance(executor, providers.NullTools):
+            # 工具 seam 未注入（测试/脚本场景）且联网关闭：本地工具也不存在，
+            # 退化为单轮；web=True 仍保持 Null fail-fast（不静默跳过联网工具）。
+            tools = None
+        else:
+            tools = providers.filter_tools_for_web(executor, web=web)
         reply = self.llm().complete(messages, tools=tools, max_rounds=3)
         llm_ms = (time.perf_counter() - t0) * 1000
         return reply, llm_ms

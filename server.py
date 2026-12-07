@@ -25,8 +25,9 @@ import events  # noqa: E402
 import paths  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
-from llm import DeepSeekError  # noqa: E402
+from llm import DeepSeekError, load_env  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
+from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
@@ -93,9 +94,15 @@ def app() -> voice_app.VoiceApp:
     事件库（A1）：构造 `EventStore` 并在这里做一次遗留 JSON 会话回填
     （`migrate_legacy_store` 幂等，失败只打印警告、不阻塞启动），然后注入
     `VoiceApp`——事件是聊天的旁路，组合根负责开库与 day-zero 迁移。
+    回忆（A6）：`VOXDESK_RECALL_MODE` 决定检索怎么用——`tool`（默认）用
+    `RecallToolExecutor` 在 `SearchTools` 上组合出 `recall(query)` 工具再注入；
+    `inject` 不挂工具、由 `VoiceApp` 每轮注入；`off` 两者都不做。工具模式与
+    `VoiceApp` 共用同一个 `EventStore` 实例（读侧投影一致）；读配置前先
+    `load_env()`，让 `.env` 里的 `VOXDESK_RECALL_MODE` 生效。
     """
     global APP
     if APP is None:
+        load_env()  # 配置统一从 .env 进环境（A6 起也承载 VOXDESK_RECALL_MODE）
         event_store = events.EventStore()
         try:
             migrated = event_store.migrate_legacy_store()
@@ -115,14 +122,17 @@ def app() -> voice_app.VoiceApp:
         engine = make_engine(config.engine, config=config, warmup=False)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
+        mode = recall_mode()
         tools = SearchTools()
+        if mode == "tool":
+            tools = RecallToolExecutor(tools, event_store)  # 与 A1 事件库同一实例
         def make_vad():
             from voxdesk_audio.vad import SileroVAD
             return SileroVAD(paths.VAD_MODEL)
         turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
-            turn_manager=turns, event_store=event_store,
+            turn_manager=turns, event_store=event_store, recall_mode=mode,
         )
     return APP
 

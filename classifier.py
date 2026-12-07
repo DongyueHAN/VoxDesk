@@ -83,24 +83,30 @@ CANDIDATE_PAYLOAD_KEYS = (
 )
 """candidate 事件 payload 的稳定字段名（A4 交接面，增字段只能 additively）。"""
 
-# 建议文本模板：覆盖 design 全部属性语义（label 出现在句子里，便于 UI/晋升
-# 直接展示）；有用户原话时以「模板：原话」形式拼接，无原话时模板独立可用。
+# 建议文本模板：13 个 facet 一一对应，全部是**可直接作为 system 规则执行的祈使句**
+# （不是「在 Policy 中加入…」这类变更描述）——真实模型照变更描述会继续列清单，
+# 只照可执行规则才守规矩（A5 golden 实测）。用户原话只作括注附后（见
+# `_suggested_text`），因此规则主体稳定、可去重；label 出现在句首便于 UI/晋升
+# 直接展示，也便于一致性测试钉死词表。
 SUGGESTED_TEMPLATES = {
-    "personality": "按这次反馈调整 Persona 的性格设定",
-    "tone": "按这次反馈调整 Persona 的语气",
-    "address": "按这次反馈调整 Persona 的称呼方式",
-    "length": "在 Policy 中加入回答长度约束",
-    "format": "在 Policy 中加入回答格式约束",
-    "structure": "在 Policy 中加入回答结构约束",
-    "out_of_scope": "在 Policy 中加入硬约束，禁止越界发言",
-    "forbidden_speech": "在 Policy 中加入硬约束（不该说的话），禁止这些话术",
-    "timbre": "调整 TTS 音色配置",
-    "speed": "调整 TTS 语速配置",
-    "volume": "调整 TTS 音量配置",
-    "content_error": "记录一条内容错误的事实纠正",
-    "wrong_fact": "记录一条说错事实的纠正",
+    "personality": "性格：回答时保持用户期望的性格，不要用不符合该性格的口吻。",
+    "tone": "语气：回答时使用用户期望的语气，避免不符的语气。",
+    "address": "称呼：回答时按用户期望的方式称呼对方，不要用用户不喜欢的称呼。",
+    "length": "长度：回答保持简短，先给结论，避免长篇大论。",
+    "format": "格式：回答不要使用列表、编号或分条，改用自然段落。",
+    "structure": "结构：回答先给结论，再按自然段落展开，不要堆砌层级。",
+    "out_of_scope": "硬约束（越界发言）：不得越界发言，不谈论用户未允许的话题。",
+    "forbidden_speech": "硬约束（不该说的话）：不得说出用户不接受的话术。",
+    "timbre": "音色：调整 TTS 音色，使用用户期望的声音。",
+    "speed": "语速：调整 TTS 语速，符合用户期望的快慢。",
+    "volume": "音量：调整 TTS 音量，符合用户期望的大小。",
+    "content_error": "内容错误：记录这条内容错误，之后回答避免重复同样的错误。",
+    "wrong_fact": "说错事实：记录这条事实错误，之后以正确事实为准。",
 }
-"""facet → 中文一句话建议模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。"""
+"""facet → 可执行祈使句规则模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。"""
+
+SUGGESTED_USER_TEXT_SUFFIX = "（用户原话：{text}）"
+"""用户原话以括注附在规则后（可执行规则在前；原话只作来源说明，不改规则语义）。"""
 
 MAX_SUGGESTED_CHARS = 300
 """suggested_text 的长度上限（一句话规则；模型给太长时截断，不吞掉候选）。"""
@@ -133,7 +139,10 @@ _CLASSIFY_RULES = (
 _CLASSIFY_OUTPUT_RULES = (
     "\n输出格式：只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每一项形如 "
     '{"facet": "属性稳定 key", "suggested_text": "中文一句话的规则/修订", '
-    '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。'
+    '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。\n'
+    "suggested_text 必须是**可直接作为 system 规则执行的祈使句**（例如「回答不要"
+    "使用列表、编号或分条，改用自然段落。」），不是变更描述：不要写「在 Policy "
+    "中加入…」「调整 Persona 的…」这类描述改动的句子，也不要解释原因。"
 )
 
 
@@ -371,9 +380,15 @@ def build_classify_messages(snapshot: dict | None, signal: dict) -> list[dict]:
 
 
 def _suggested_text(facet: str, text: str) -> str:
-    """facet 规则模板 + 用户原话；原话为空时模板独立成句。"""
-    template = SUGGESTED_TEMPLATES.get(facet) or f"记录用户对属性「{facet}」的偏好"
-    return f"{template}：{text}" if text else template
+    """facet 可执行规则模板 +（可选）用户原话括注；原话为空时规则独立成句。
+
+    规则主体是祈使句（`SUGGESTED_TEMPLATES`），用户原话只作来源括注附后：
+    这样同一条规则在不同原话下主体稳定、可去重，A4 原样晋升后可直接执行。
+    """
+    template = SUGGESTED_TEMPLATES.get(facet) or f"按用户对属性「{facet}」的偏好调整回答。"
+    if not text:
+        return template
+    return template + SUGGESTED_USER_TEXT_SUFFIX.format(text=text)
 
 
 def _candidate_for(

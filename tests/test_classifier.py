@@ -155,6 +155,51 @@ class CandidateShapeTests(unittest.TestCase):
             classifier.Candidate.from_payload(payload)
 
 
+class ExecutableRuleTextTests(unittest.TestCase):
+    """A3 显式 facet 规则文本必须是**可执行祈使句**，不是变更描述。
+
+    代码评审确证：旧模板（「在 Policy 中加入回答格式约束」）是变更描述，真实
+    模型照旧列清单（A5 golden 字面「别用列表」3/3 仍出列表）。修复口径：
+    - 每条 facet 模板是可直接作为 system 规则执行的祈使句（含 facet label）；
+    - 用户原话只作括注附后，不再把「变更描述 + 原话」当规则；
+    - LLM 分类提示词要求 `suggested_text` 是祈使句，不是变更描述。
+    """
+
+    def test_every_template_is_an_imperative_rule_with_its_facet_label(self):
+        for facet in FACET_TARGETS:
+            with self.subTest(facet=facet):
+                rule = classifier.SUGGESTED_TEMPLATES[facet]
+                # 祈使句：可直接作为 system 规则；不是「在 Policy 中加入…」这类描述。
+                self.assertTrue(rule.strip().endswith("。"), rule)
+                self.assertIn(signals.facet_info(facet)["label"], rule)
+                for change_description in ("在 Policy 中加入", "按这次反馈调整", "加入回答"):
+                    self.assertNotIn(change_description, rule)
+                self.assertNotIn("反馈", rule)  # GLOSSARY：Signal/Correction 的 Avoid 词
+
+    def test_policy_rules_name_the_target_behavior_in_imperatives(self):
+        self.assertIn("不要使用列表", classifier.SUGGESTED_TEMPLATES["format"])
+        self.assertIn("简短", classifier.SUGGESTED_TEMPLATES["length"])
+        self.assertIn("硬约束", classifier.SUGGESTED_TEMPLATES["out_of_scope"])
+        self.assertIn("硬约束", classifier.SUGGESTED_TEMPLATES["forbidden_speech"])
+
+    def test_user_text_is_attached_as_a_parenthetical(self):
+        candidates = classifier.classify_signal(
+            signal_event(facets=["format"], text="别用列表"), llm=FakeLLM()
+        )
+        rule = candidates[0].suggested_text
+        self.assertTrue(rule.startswith("格式："))
+        self.assertIn("（用户原话：别用列表）", rule)
+        without_text = classifier.classify_signal(signal_event(facets=["format"]), llm=FakeLLM())
+        self.assertEqual(without_text[0].suggested_text, "格式：回答不要使用列表、编号或分条，改用自然段落。")
+
+    def test_llm_prompt_demands_an_executable_imperative_not_a_change_description(self):
+        prefix = classifier.CLASSIFY_SYSTEM_PREFIX
+        self.assertIn("祈使句", prefix)
+        self.assertIn("直接作为 system 规则执行", prefix)
+        self.assertIn("不要写", prefix)
+        self.assertIn("变更描述", prefix)
+
+
 class ExplicitSignalTests(unittest.TestCase):
     """显式否定 + 属性：不经模型，直接按路由表产出高置信候选。"""
 

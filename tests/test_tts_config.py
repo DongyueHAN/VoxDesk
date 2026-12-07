@@ -46,6 +46,9 @@ PINNED_T2S = GSV_ROOT / "GPT_SoVITS" / "pretrained_models" / "s1v3.ckpt"
 PINNED_VITS = (
     GSV_ROOT / "GPT_SoVITS" / "pretrained_models" / "gsv-v5-pretrained" / "s2Gv5turbo.pth"
 )
+PINNED_VOCODER = (
+    GSV_ROOT / "GPT_SoVITS" / "pretrained_models" / "gsv-v5-pretrained" / "vocoder.pth"
+)
 
 REF_AUDIO = "D:/voices/我的参考音频.wav"  # 只作配置字符串，测试不读盘
 PROMPT_TEXT = "参考音频里逐字说出的那句话。"
@@ -102,8 +105,10 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(Path(cfg.gsv_root), GSV_ROOT)
         self.assertEqual(Path(cfg.gsv_t2s_weights), PINNED_T2S)
         self.assertEqual(Path(cfg.gsv_vits_weights), PINNED_VITS)
+        self.assertEqual(Path(cfg.gsv_vocoder_weights), PINNED_VOCODER)
         self.assertTrue(Path(cfg.gsv_t2s_weights).is_absolute())
         self.assertTrue(Path(cfg.gsv_vits_weights).is_absolute())
+        self.assertTrue(Path(cfg.gsv_vocoder_weights).is_absolute())
         self.assertEqual(Path(cfg.gsv_vits_weights).name, "s2Gv5turbo.pth")
 
     def test_gsv_hosting_defaults(self) -> None:
@@ -389,6 +394,7 @@ class EngineReadyTests(unittest.TestCase):
         self.assertIn(AUDIO_URL, described["http_base_url"])
         self.assertEqual(described["gsv"]["version"], "v5turbo")
         self.assertEqual(Path(described["gsv"]["t2s_weights"]), PINNED_T2S)
+        self.assertEqual(Path(described["gsv"]["vocoder_weights"]), PINNED_VOCODER)
 
 
 class GsvYamlTests(unittest.TestCase):

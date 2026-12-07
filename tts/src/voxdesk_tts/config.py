@@ -197,6 +197,21 @@ class TTSConfig:
 
     # ---- 只读派生信息 ----
 
+    @property
+    def gsv_vocoder_weights(self) -> str:
+        """v5 声码器权重（钉死 spec 第三个文件）。
+
+        它不是 YAML 字段：GSV 服务端按 version 自动取该路径（GSV 笔记 §4.2）。
+        这里只读派生出来供诊断/就绪检查用，不可配置、也不写进 `gsv_yaml_text()`。
+        """
+        return str(
+            Path(self.gsv_root)
+            / "GPT_SoVITS"
+            / "pretrained_models"
+            / "gsv-v5-pretrained"
+            / "vocoder.pth"
+        )
+
     def engine_ready(self) -> bool:
         """按配置判断引擎能否直接工作（不代表运行时就绪，B3 另做探测）。
 
@@ -238,6 +253,7 @@ class TTSConfig:
                 "restart_limit": self.gsv_restart_limit,
                 "t2s_weights": self.gsv_t2s_weights,
                 "vits_weights": self.gsv_vits_weights,
+                "vocoder_weights": self.gsv_vocoder_weights,
                 "bert_base_path": self.gsv_bert_base_path,
                 "cnhuhbert_base_path": self.gsv_cnhuhbert_base_path,
             },

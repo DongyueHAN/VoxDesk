@@ -47,6 +47,7 @@ DEFAULT_ENGINE = "http"
 
 DEFAULT_HTTP_BASE_URL = "http://127.0.0.1:9880"
 DEFAULT_TIMEOUT = 120.0  # 冷启动/首句可能很慢；仍须显式上限，防占死 _tts_lock
+DEFAULT_FALLBACK_ENABLED = True  # http 不可用/未就绪时回落 SAPI（B3 降级包装）
 # fragment_interval=0.0：服务端默认 0.3s 会给每段尾部追加静音，播报句间停顿变长
 # （GSV 调研笔记 §8.1）。其余 GSV 采样参数用服务端默认值。
 DEFAULT_EXTRA_PARAMS: dict[str, Any] = {"fragment_interval": 0.0}
@@ -134,6 +135,9 @@ class TTSConfig:
     extra_params: dict[str, Any] = field(
         default_factory=lambda: dict(DEFAULT_EXTRA_PARAMS)
     )
+    # http 引擎（含未就绪）默认回落 SAPI：GSV 挂掉/缺参考音频时对话与声音都不断。
+    # 显式 false 才保留裸 HttpEngine（失败即无音，文字仍由 voice_app 保住）。
+    fallback_enabled: bool = DEFAULT_FALLBACK_ENABLED
 
     # ---- piper / sapi：保留的既有后端 ----
     piper_model: str = ""  # 空 → 仓内默认模型（paths.PIPER_MODEL）
@@ -228,6 +232,7 @@ class TTSConfig:
         return {
             "engine": self.engine,
             "ready": self.engine_ready(),
+            "fallback_enabled": self.fallback_enabled,
             "http_base_url": self.http_base_url,
             "ref_audio_path": self.ref_audio_path,
             "prompt_text": self.prompt_text,

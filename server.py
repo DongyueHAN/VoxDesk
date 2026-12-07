@@ -10,8 +10,10 @@ import json
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
@@ -33,7 +35,13 @@ from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
-from voxdesk_tts import load_config, make_engine  # noqa: E402
+from voxdesk_tts import (  # noqa: E402
+    FallbackTTSEngine,
+    GSVSupervisor,
+    TTSConfig,
+    load_config,
+    make_engine,
+)
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
@@ -74,15 +82,45 @@ _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
 
 
-def app() -> voice_app.VoiceApp:
+def _build_tts_engine(config: TTSConfig):
+    """按配置造 TTS 引擎；`http` 默认包降级到 SAPI（B3 降级入口）。
+
+    primary 恒为配置选中的引擎。`engine == "http"` 且 `fallback_enabled`
+    （默认 True）时用 `FallbackTTSEngine` 包一个 sapi 备用引擎：GSV 挂掉/未就绪
+    时声音不断。用户尚未提供参考音频（`engine_ready()` 为 False，M1 现状）时
+    包装器**初始即降级**——首个 synth 直接走 SAPI，不干等 HTTP 超时。
+    piper/sapi 引擎不做包装（它们进程内就绪，失败即失败）。
+    """
+    primary = make_engine(config.engine, config=config, warmup=False)
+    if config.engine != "http" or not config.fallback_enabled:
+        return primary
+    fallback = make_engine("sapi", config=config, warmup=False)
+    if config.engine_ready():
+        return FallbackTTSEngine(primary, fallback)
+    return FallbackTTSEngine(
+        primary,
+        fallback,
+        degraded=True,
+        fallback_reason="缺少参考音频或逐字稿（用户未配置），已回落到系统音色",
+    )
+
+
+def app(
+    config: TTSConfig | None = None,
+    *,
+    supervisor: object | None = None,
+) -> voice_app.VoiceApp:
     """**唯一组合根**（ADR-0012，ticket 05 contract）：构造全部 adapter 并
     经 seam 注入编排；voice_app 不再 import/构造任何具体模型类，未注入
     只会落到 Null（fail-fast ProviderNotConfigured）。换模型只动这里。
 
-    TTS（B2）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
-    可配 piper/sapi；见 `voxdesk_tts.config`）。make_engine(warmup=False) 构造
+    TTS（B2/B3）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
+    可配 piper/sapi；见 `voxdesk_tts.config`）。`make_engine(warmup=False)` 构造
     不加载模型，加载发生在 main() 的 warmup() 首次 synth；引擎非线程安全，
-    串行化由 voice_app 的 _tts_lock 负责。托管/健康探测/降级是 B3 的活。
+    串行化由 voice_app 的 _tts_lock 负责。`http` 默认经 `FallbackTTSEngine`
+    包一层 SAPI 降级（`fallback_enabled=false` 可关）；`supervisor`（可选，B3
+    托管器）注入 VoiceApp 只用于 `/api/health` 的 `tts_service` 只读状态。
+    `config`（可选）由 `main()` 的准备阶段传入，避免重复读配置/重复解析。
     ASR（ticket 03）：SherpaASR 构造同样不加载模型——底层 StreamingASR 在
     首次 transcribe/load() 才懒构造（保持原懒加载时序）；缺模型时
     app()/health 不报错（asr_loaded=False），加载失败只在 warmup/首次识别。
@@ -123,8 +161,9 @@ def app() -> voice_app.VoiceApp:
                 f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
-        config = load_config(paths.TTS_CONFIG)
-        engine = make_engine(config.engine, config=config, warmup=False)
+        if config is None:
+            config = load_config(paths.TTS_CONFIG)
+        engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         mode = recall_mode()
@@ -138,10 +177,142 @@ def app() -> voice_app.VoiceApp:
         turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
-            turn_manager=turns, event_store=event_store, recall_mode=mode,
-            promotion=promotion,
+            turn_manager=turns, event_store=event_store, tts_service=supervisor,
+            recall_mode=mode, promotion=promotion,
         )
     return APP
+
+
+@dataclass
+class PrepareResult:
+    """`main()` 准备阶段的产物（B3）：main 消费，测试只读。
+
+    `warmup` 是 `voice_app.warmup()` 的 dict（整体异常时可为 None）；
+    `warnings` 是「不阻塞启动但要说清楚」的降级原因，main 逐条打印。
+    """
+
+    app: voice_app.VoiceApp
+    config: TTSConfig
+    supervisor: object | None = None
+    warmup: dict | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _default_app_factory(
+    config: TTSConfig, supervisor: object | None
+) -> voice_app.VoiceApp:
+    return app(config=config, supervisor=supervisor)
+
+
+def _degrade_tts_engine(engine: object, reason: str) -> bool:
+    """把降级包装（`FallbackTTSEngine`）切到 fallback；裸引擎返回 False。"""
+    degrade = getattr(engine, "degrade", None)
+    if not callable(degrade):
+        return False
+    try:
+        degrade(reason)
+    except Exception:  # noqa: BLE001 - 降级失败只影响音色，不阻塞启动
+        return False
+    return True
+
+
+def prepare(
+    *,
+    config: TTSConfig | None = None,
+    supervisor_factory: Callable[[TTSConfig], object] | None = None,
+    app_factory: Callable[[TTSConfig, object | None], voice_app.VoiceApp] | None = None,
+) -> PrepareResult:
+    """B3 启动准备阶段：托管 GSV → 组合根 → 预热；失败只降级/告警，绝不阻塞。
+
+    顺序有意如此：先拉起 GSV 再 warmup，预热那次 synth 才能直接命中 GSV
+    （首句不慢）；GSV 拉不起来也不影响后面构造 app 与 Web 启动——降级包装
+    切到 SAPI，对话/播报照常（票面验收）。
+
+    托管条件：`engine == "http"` 且 `gsv_autostart`。`engine_ready()` 为 False
+    （用户尚未提供参考音频的现状）时**不拉起** GSV：`GSVSupervisor.start()`
+    自己判 `disabled`，不探端口、不 spawn、不干等冷启动。
+
+    `config` / `supervisor_factory` / `app_factory` 只给测试注入；生产走默认。
+    """
+    paths.ensure_dirs()
+    cfg = config if config is not None else load_config(paths.TTS_CONFIG)
+    warnings: list[str] = []
+    supervisor: object | None = None
+    supervisor_failure: str | None = None
+
+    if cfg.engine == "http" and cfg.gsv_autostart:
+        factory = supervisor_factory or GSVSupervisor
+        state = "failed"
+        try:
+            supervisor = factory(cfg)
+            state = supervisor.start()
+        except Exception as exc:  # noqa: BLE001 - 托管异常不阻塞启动
+            supervisor_failure = f"GSV 托管器异常（{type(exc).__name__}: {exc}）"
+            warnings.append(supervisor_failure)
+            if supervisor is not None:
+                try:
+                    supervisor.stop()  # 收拾可能已半启动的进程
+                except Exception:  # noqa: BLE001 - 尽力而为
+                    pass
+            supervisor = None
+        if state == "failed":
+            if supervisor_failure is None:
+                status = supervisor.status() if supervisor is not None else {}
+                supervisor_failure = (
+                    f"GSV 托管失败（{status.get('last_error') or '未知原因'}）"
+                )
+            warnings.append(f"{supervisor_failure}，TTS 将回落系统音色")
+        elif state == "disabled" and supervisor is not None:
+            status = supervisor.status()
+            warnings.append(f"GSV 未启动：{status.get('last_error') or '配置未就绪'}")
+    elif cfg.engine == "http":
+        warnings.append(
+            "gsv_autostart=false：不托管 GSV 进程（使用已在运行的外部服务）"
+        )
+
+    builder = app_factory or _default_app_factory
+    app_obj = builder(cfg, supervisor)
+    engine = app_obj.tts()
+    if supervisor_failure is not None:
+        if _degrade_tts_engine(engine, supervisor_failure):
+            warnings.append("TTS 已切换为系统音色（SAPI），对话照常")
+        else:
+            warnings.append(
+                "当前 TTS 未启用降级包装（fallback_enabled=false），"
+                "GSV 不可用时将无声"
+            )
+
+    warmup: dict | None = None
+    degraded_before_warmup = bool(getattr(engine, "degraded", False))
+    try:
+        warmup = app_obj.warmup()
+    except Exception as exc:  # noqa: BLE001 - 预热失败不阻塞 Web 启动
+        warnings.append(f"预热失败（不阻塞启动）：{type(exc).__name__}: {exc}")
+        _degrade_tts_engine(engine, f"TTS 预热失败：{type(exc).__name__}: {exc}")
+    else:
+        if warmup.get("tts_error"):
+            warnings.append(f"TTS 预热失败（不阻塞启动）：{warmup['tts_error']}")
+            _degrade_tts_engine(engine, f"TTS 预热失败：{warmup['tts_error']}")
+        if warmup.get("asr_error"):
+            warnings.append(f"ASR 预热失败（不阻塞启动）：{warmup['asr_error']}")
+        # 降级包装可能在预热 synth 里**内部**切了 fallback（fallback 成功 →
+        # warmup 不抛、tts_error 为空），这里把状态变化补成显式告警。
+        if not degraded_before_warmup and bool(getattr(engine, "degraded", False)):
+            reason = getattr(engine, "fallback_reason", None) or "未知原因"
+            warnings.append(f"TTS 主引擎预热失败，已降级到系统音色：{reason}")
+
+    try:
+        timbre.warmup(paths.OUT_DIR / "_warm.wav")
+    except Exception as exc:  # noqa: BLE001 - 音色是旁路，预热失败不影响聊天
+        warnings.append(f"音色预热失败（不阻塞启动）：{type(exc).__name__}: {exc}")
+
+    return PrepareResult(
+        app=app_obj,
+        config=cfg,
+        supervisor=supervisor,
+        warmup=warmup,
+        warnings=warnings,
+    )
 
 
 def archive_boundary_promote(application: voice_app.VoiceApp, conversation_id: str) -> dict | None:
@@ -585,19 +756,39 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8800)
     args = ap.parse_args()
 
-    paths.ensure_dirs()
-    print("预热 ASR / TTS 模型…", flush=True)
+    print("准备 TTS 运行时并预热模型…", flush=True)
     t0 = time.perf_counter()
-    warm = app().warmup()
-    print(
-        f"模型就绪：ASR {warm['asr_ms']}ms · TTS {warm['tts_ms']}ms · 总 {(time.perf_counter()-t0)*1000:.0f}ms",
-        flush=True,
-    )
-    # 预热音色分析，避免第一次 /voice 的 timbre 多出 ~80ms
-    timbre.warmup(paths.OUT_DIR / "_warm.wav")
+    prepared = prepare()  # 托管 GSV + 组合根 + 预热；失败只降级/告警，不抛
+    for warning in prepared.warnings:
+        print(f"[startup] {warning}", flush=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    warm = prepared.warmup or {}
+    if not warm or warm.get("asr_error") or warm.get("tts_error"):
+        print(
+            f"预热未完成（不阻塞启动，详见 [startup] 警告）· 总 {elapsed_ms:.0f}ms",
+            flush=True,
+        )
+    else:
+        print(
+            f"模型就绪：ASR {warm['asr_ms']}ms · TTS {warm['tts_ms']}ms · "
+            f"总 {elapsed_ms:.0f}ms",
+            flush=True,
+        )
     print(f"就绪：http://{args.host}:{args.port}", flush=True)
     ThreadingHTTPServer.daemon_threads = True
-    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    try:
+        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    finally:
+        # 退出清理：显式停托管器（atexit 是兜底），不让 GSV 子进程残留。
+        supervisor = prepared.supervisor
+        if supervisor is not None:
+            try:
+                supervisor.stop()
+            except Exception as exc:  # noqa: BLE001 - 退出清理不再抛
+                print(
+                    f"[startup] 停止 GSV 托管器失败：{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
     return 0
 
 

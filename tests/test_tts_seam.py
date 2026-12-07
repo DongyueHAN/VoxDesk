@@ -214,11 +214,13 @@ class CompositionRootTests(unittest.TestCase):
     B2 前这里钉死 `make_engine("piper", model=PIPER_MODEL, warmup=False)`；
     现在引擎选择来自 `TTSConfig`（默认 http=GSV 参考音色），组合根把整份配置
     交给 `make_engine`，仍保持 warmup=False 的"构造不加载模型"时序。
+    B3 起 http 引擎默认包 `FallbackTTSEngine` 并额外按同一工厂造 sapi 备用引擎
+    （缺参考音频时包装器初始降级）——这是计划内的组合根契约变更。
     """
 
     def test_app_constructs_engine_from_config(self) -> None:
         import server
-        from voxdesk_tts import TTSConfig
+        from voxdesk_tts import FallbackTTSEngine, TTSConfig
 
         fake = FakeTTS()
         cfg = TTSConfig(engine="http")
@@ -234,8 +236,12 @@ class CompositionRootTests(unittest.TestCase):
                 server.paths, "CHATS_DIR", base / "chats"
             ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
                 app = server.app()
-                factory.assert_called_once_with(cfg.engine, config=cfg, warmup=False)
-                self.assertIs(app.tts(), fake)
+                factory.assert_any_call(cfg.engine, config=cfg, warmup=False)
+                factory.assert_any_call("sapi", config=cfg, warmup=False)
+                engine = app.tts()
+                self.assertIsInstance(engine, FallbackTTSEngine)
+                self.assertIs(engine.primary, fake)
+                self.assertTrue(engine.degraded)  # 缺参考音频 → 初始降级（B3）
                 app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 

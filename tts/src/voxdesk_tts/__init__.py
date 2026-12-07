@@ -3,10 +3,12 @@
 S0：SAPI 出声 + 合成落盘。
 S1：分句 + 缓存 + 队列 + 打断（`TTSService`）。
 S2：加入 `PiperEngine`，验证"换引擎不改调用方"。
+B1：加入 `HttpEngine`（GPT-SoVITS v5 本地 HTTP 服务，`docs/spec/tts-gsv.md`）。
 """
 
 from .console import enable_utf8
 from .engine import DEFAULT_PIPER_MODEL, EngineVoice, PiperEngine, SapiEngine, TTSEngine
+from .http_engine import HttpEngine
 from .player import WavPlayer, wav_seconds
 from .sapi import Voice, list_voices, speak, synth_to_wav
 from .service import TTSService
@@ -15,6 +17,7 @@ from .splitter import split
 __all__ = [
     "DEFAULT_PIPER_MODEL",
     "EngineVoice",
+    "HttpEngine",
     "PiperEngine",
     "SapiEngine",
     "TTSEngine",

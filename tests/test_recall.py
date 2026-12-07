@@ -666,11 +666,12 @@ class DummyVoiceApp:
 
 
 class CompositionRootTests(unittest.TestCase):
-    """组合根：SearchTools → RecallToolExecutor（tool 模式）→ VoiceApp。"""
+    """组合根：SearchTools → RecallToolExecutor（tool 模式）→ SkillsToolExecutor → VoiceApp。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
+        self.skills_dir = self.base / "skills"
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -691,6 +692,7 @@ class CompositionRootTests(unittest.TestCase):
             mock.patch.object(server.paths, "EVENTS_DB", self.base / "events.db"),
             mock.patch.object(server.paths, "CHATS_DIR", self.base / "chats"),
             mock.patch.object(server.paths, "ARCHIVE_DIR", self.base / "archive"),
+            mock.patch.object(server.paths, "SKILLS_DIR", self.skills_dir),
             mock.patch.object(
                 llm_module, "ENV_FILES", env_files or [self.base / "no-such.env"]
             ),
@@ -713,40 +715,57 @@ class CompositionRootTests(unittest.TestCase):
         app.kwargs["event_store"].close()
 
     def test_default_mode_wraps_search_tools_with_recall_and_shares_event_store(self) -> None:
+        import skills
+
         app, inner = self.run_app()
         try:
             tools = app.kwargs["tools"]
-            self.assertIsInstance(tools, recall.RecallToolExecutor)
-            self.assertIs(tools.inner, inner)
-            self.assertIs(tools.store, app.kwargs["event_store"])
+            # A7 计划内契约变更：工具链 = SkillsToolExecutor(RecallToolExecutor(SearchTools))。
+            self.assertIsInstance(tools, skills.SkillsToolExecutor)
+            self.assertIsInstance(tools.inner, recall.RecallToolExecutor)
+            self.assertIs(tools.inner.inner, inner)
+            self.assertIs(tools.inner.store, app.kwargs["event_store"])
+            self.assertIs(tools.skills, app.kwargs["skills"])
             names = [tool["function"]["name"] for tool in tools.schemas]
-            self.assertEqual(names, ["web_search", "web_fetch", "recall"])
+            self.assertEqual(names, ["web_search", "web_fetch", "recall", "read_skill"])
             self.assertEqual(app.kwargs["recall_mode"], "tool")
         finally:
             self.close_app(app)
 
     def test_off_mode_does_not_attach_recall_tool(self) -> None:
+        import skills
+
         app, inner = self.run_app(env_mode="off")
         try:
-            self.assertIs(app.kwargs["tools"], inner)
+            # A7：技能工具始终挂（与 recall 开关无关），只是不包 recall。
+            self.assertIsInstance(app.kwargs["tools"], skills.SkillsToolExecutor)
+            self.assertIs(app.kwargs["tools"].inner, inner)
+            names = [tool["function"]["name"] for tool in app.kwargs["tools"].schemas]
+            self.assertEqual(names, ["web_search", "web_fetch", "read_skill"])
             self.assertEqual(app.kwargs["recall_mode"], "off")
         finally:
             self.close_app(app)
 
     def test_inject_mode_does_not_attach_recall_tool_but_sets_mode(self) -> None:
+        import skills
+
         app, inner = self.run_app(env_mode="inject")
         try:
-            self.assertIs(app.kwargs["tools"], inner)
+            self.assertIsInstance(app.kwargs["tools"], skills.SkillsToolExecutor)
+            self.assertIs(app.kwargs["tools"].inner, inner)
             self.assertEqual(app.kwargs["recall_mode"], "inject")
         finally:
             self.close_app(app)
 
     def test_env_file_configures_mode(self) -> None:
+        import skills
+
         env_file = self.base / ".env"
         env_file.write_text(f"{recall.RECALL_MODE_ENV}=inject\n", encoding="utf-8")
         app, inner = self.run_app(env_files=[env_file])
         try:
-            self.assertIs(app.kwargs["tools"], inner)
+            self.assertIsInstance(app.kwargs["tools"], skills.SkillsToolExecutor)
+            self.assertIs(app.kwargs["tools"].inner, inner)
             self.assertEqual(app.kwargs["recall_mode"], "inject")
         finally:
             self.close_app(app)

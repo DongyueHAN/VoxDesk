@@ -363,12 +363,16 @@ class PromotionStore:
         """纯函数：Persona/Policy 状态 → 稳定注入文本（无日期/随机）。
 
         分段顺序按 spec 优先级：技能索引（A7，可选）> 规约 > Persona；
-        空段整体省略（不输出空标题）。
+        空段整体省略（不输出空标题）。A7 的索引行自带 `- ` 项目符号，这里
+        对已带项目符号的行不再重复加（既有输入无前缀，输出逐字不变）。
         """
         sections: list[str] = []
         skills = PromotionStore._skill_lines(skill_index)
         if skills:
-            sections.append(SKILL_SECTION + "\n" + "\n".join(f"- {line}" for line in skills))
+            rendered = "\n".join(
+                line if line.startswith("- ") else f"- {line}" for line in skills
+            )
+            sections.append(SKILL_SECTION + "\n" + rendered)
         if policies:
             sections.append(POLICY_SECTION + "\n" + "\n".join(f"- {p['text']}" for p in policies))
         if persona.get("text"):

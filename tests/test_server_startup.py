@@ -77,6 +77,7 @@ class FakeApp:
         *,
         warmup_result: dict | None = None,
         warmup_error: Exception | None = None,
+        warmup_hook=None,
     ) -> None:
         self.engine = engine
         self.warmup_result = (
@@ -85,6 +86,7 @@ class FakeApp:
             else {"asr_ms": 1.0, "tts_ms": 2.0, "asr_error": None, "tts_error": None}
         )
         self.warmup_error = warmup_error
+        self.warmup_hook = warmup_hook
         self.warmup_calls = 0
 
     def tts(self):
@@ -92,6 +94,8 @@ class FakeApp:
 
     def warmup(self) -> dict:
         self.warmup_calls += 1
+        if self.warmup_hook is not None:
+            self.warmup_hook()
         if self.warmup_error is not None:
             raise self.warmup_error
         return dict(self.warmup_result)
@@ -218,6 +222,29 @@ class PrepareWarmupTests(PrepareCase):
         self.assertEqual(result.warmup["tts_ms"], 7.0)
         self.assertTrue(any("ASR 预热失败" in warning for warning in result.warnings))
         self.timbre_warmup.assert_called_once()
+
+    def test_warmup_internal_degradation_is_warned(self) -> None:
+        # FallbackTTSEngine 在预热时内部从 primary 切到 fallback：warmup 不抛、
+        # tts_error 也为空（fallback 成功了），组合根必须从 engine 状态察觉并告警。
+        wrapper, _primary, _fallback = self.make_engine()
+        app = FakeApp(
+            wrapper,
+            warmup_hook=lambda: wrapper.degrade("主引擎 http 不可用（模拟）"),
+        )
+        cfg = TTSConfig(engine="sapi")
+
+        result, _ = self.build(cfg, app)
+
+        self.assertTrue(wrapper.degraded)
+        self.assertEqual(result.warmup["tts_error"], None)  # 包装器已兜住
+        self.assertTrue(
+            any("降级" in warning for warning in result.warnings),
+            result.warnings,
+        )
+        self.assertTrue(
+            any("模拟" in warning for warning in result.warnings),
+            result.warnings,
+        )
 
 
 class PrepareSupervisorTests(PrepareCase):

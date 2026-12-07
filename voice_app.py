@@ -40,7 +40,7 @@ from recall import (  # noqa: E402
     recall_mode as resolve_recall_mode,
 )
 from skills import SkillStore  # noqa: E402
-from store import ConversationStore  # noqa: E402
+from store import ChatNotFound, ConversationStore  # noqa: E402
 from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体引擎不在此 import）
 
 MAX_TEXT_CHARS = 4000
@@ -318,7 +318,23 @@ class VoiceApp:
         asr_ms: float | None = None,
         turn_trace: dict | None = None,
         track_playback: bool = False,
+        regenerate_index: int | None = None,
     ) -> dict:
+        """一轮对话：解析会话 → 隐式阈值边界 → 组装消息 → LLM → 落库 → 播报。
+
+        `regenerate_index` 给定时走**重新生成**分支（`_regenerate_turn`）：就地
+        替换 store 里该下标的 assistant 回答、不追加 user；详见方法 docstring。
+        """
+        if regenerate_index is not None:
+            # 重新生成 = 就地替换（design §事件与候选）：用历史重新生成一条回答
+            # 顶掉旧回答，不追加 user；事件库只追加、旧回答事件保留。
+            return self._regenerate_turn(
+                conversation_id=conversation_id,
+                mode=mode,
+                web=web,
+                speak=speak,
+                regenerate_index=regenerate_index,
+            )
         text = str(text or "").strip()
         if not text:
             raise ValueError("text 为空")
@@ -388,6 +404,126 @@ class VoiceApp:
     # 纯结构 prefactor（ticket 01）：行为与分解前完全一致。
     # 四步全部经 Provider seam（ticket 02/03/04 expand，05 contract）。
 
+    def _regenerate_turn(
+        self,
+        *,
+        conversation_id: str,
+        mode: str,
+        web: bool,
+        speak: bool,
+        regenerate_index: int,
+    ) -> dict:
+        """重新生成：用历史重新生成一条回答，**就地替换**被顶掉的旧回答。
+
+        design §事件与候选：重新生成按就地替换处理，新回答顶掉旧回答，负信号
+        绑定在被顶掉的那条上；事件里保留 `replaces_response` 指向旧回答，将来
+        升级「两版并列」不必迁移历史。
+
+        语义：
+        - `regenerate_index` 是 store messages 的 0-based 下标，必须指向
+          assistant；用它**前一条 user 消息**作为本轮提问，历史只到该提问为止
+          （不含被顶掉的旧回答），因此新回答不会看到旧版本。
+        - 生成后 `store.replace_turns` 原子替换那一条 assistant（不追加 user）；
+          回答的 `created_at` 保留（该轮发生时间不变），其余字段（text/sources/
+          usage/llm_ms/emotion/model/tts）更新为新回答。
+        - 事件库**只追加**：新增一条 assistant message 事件（payload 带
+          `replaced_index`/`replaces_response`），不改已有事件；因此 Recall 可能
+          同时看到旧/新 assistant 文本（已知限制，报告已记录）。
+        - 隐式阈值晋升钩子照常在本轮开始前执行（新规则也作用于重新生成的回答）；
+          重新生成的消息**不**触发隐式纠正信号记录（不是用户新发言）。
+        - 重新生成失败（LLM 错误/TTS 错误规则同 `chat`）不写存储：替换发生在
+          生成成功之后。
+
+        返回 `/api/chat` 响应 dict（形状同普通聊天，additive 带 `regenerated` /
+        `regenerate_index`）。
+        """
+        if isinstance(regenerate_index, bool) or not isinstance(regenerate_index, int):
+            raise ValueError("regenerate_index 必须是整数")
+        if regenerate_index < 0:
+            raise ValueError("regenerate_index 不能为负数")
+        conversation_id = str(conversation_id or "").strip()
+        if not conversation_id:
+            raise ValueError("重新生成需要 conversation_id")
+        chat = self.store.get(conversation_id)
+        messages = chat.get("messages") or []
+        if not 0 <= regenerate_index < len(messages):
+            raise ChatNotFound("回答不存在")
+        target = messages[regenerate_index]
+        if not isinstance(target, dict) or target.get("role") != "assistant":
+            raise ChatNotFound("回答不存在")
+        question = ""
+        user_index = regenerate_index - 1
+        if user_index >= 0 and isinstance(messages[user_index], dict):
+            if messages[user_index].get("role") == "user":
+                question = str(messages[user_index].get("text") or "").strip()
+        if not question:
+            raise ValueError("找不到被重新生成回答对应的提问")
+
+        mode = chat.get("mode") or mode
+        mode = mode if mode in ("general", "companion") else "general"
+        self.store.capacity_guard(conversation_id)
+        self._maybe_promote_implicit(conversation_id, mode)
+        history = dict(chat)
+        history["messages"] = messages[:regenerate_index]
+        request_messages = self._build_messages(
+            history, mode=mode, text=question, web=web, include_user=False
+        )
+        reply, llm_ms = self._answer(request_messages, web=web)
+        emotion, emotion_ms = self._express(reply.text, mode=mode)
+        assistant_msg = self._assistant_message(
+            reply, llm_ms=llm_ms, emotion=emotion, speak=speak
+        )
+        assistant_msg["created_at"] = target.get("created_at") or assistant_msg["created_at"]
+        if target.get("response_id"):
+            assistant_msg["replaces_response"] = target.get("response_id")
+        self.store.replace_turns(conversation_id, regenerate_index, assistant_msg)
+        self._append_replace_event(
+            conversation_id, assistant_msg, replaced_index=regenerate_index, replaced=target
+        )
+        audio, tts_ms, tts_error = self._speak(reply.text, speak=speak)
+        result = self._assemble(
+            conversation_id,
+            reply=reply,
+            llm_ms=llm_ms,
+            emotion=emotion,
+            emotion_ms=emotion_ms,
+            audio=audio,
+            tts_ms=tts_ms,
+            tts_error=tts_error,
+            web=web,
+            mode=mode,
+        )
+        result["regenerated"] = True
+        result["regenerate_index"] = regenerate_index
+        return result
+
+    def _append_replace_event(
+        self,
+        conversation_id: str,
+        assistant_msg: dict,
+        *,
+        replaced_index: int,
+        replaced: dict,
+    ) -> None:
+        """重新生成：**只追加**一条新的 assistant message 事件（旁路，失败只告警）。
+
+        payload = 新回答消息字段 + `replaced_index`（store messages 下标）+
+        `replaces_response`（被顶掉回答的 response_id，若有）。旧回答的 message
+        事件不删不改（只追加原则）；投影/Recall 会同时看到旧/新文本（已知限制）。
+        """
+        try:
+            payload = dict(assistant_msg)
+            payload["replaced_index"] = int(replaced_index)
+            replaced_response = replaced.get("response_id") if isinstance(replaced, dict) else None
+            if replaced_response:
+                payload["replaces_response"] = replaced_response
+            self.events().append_message(conversation_id, payload, source="live")
+        except Exception as exc:  # noqa: BLE001 - 事件是旁路，失败不影响重新生成
+            print(
+                f"[voice_app] 重新生成事件追加失败（不影响结果）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+
     def _resolve_conversation(
         self, conversation_id: str, mode: str
     ) -> tuple[str, dict, str, bool]:
@@ -445,7 +581,9 @@ class VoiceApp:
             )
             return f"{PERSONA_SECTION}\n{system_prompt(mode)}"
 
-    def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
+    def _build_messages(
+        self, chat: dict, *, mode: str, text: str, web: bool, include_user: bool = True
+    ) -> list[dict]:
         """稳定前缀（编译注入的 Persona/Policy + 技能索引）→ 关网声明 → 回忆注入 → 历史 → 本轮用户。
 
         A5/A7：首条 system 是 `promotion().compile_current(mode, skill_index=
@@ -457,6 +595,8 @@ class VoiceApp:
         `recall_mode == "inject"`（A6）时，在 system 之后、历史之前插一条
         「相关回忆」system 消息，内容来自 `recall(query=本轮用户 text)`；
         无命中不插。回忆是旁路：检索失败只告警，不改变回答/存储/TTS 行为。
+        `include_user=False`（重新生成）：历史已包含本轮提问（被替换回答之前的
+        user 消息），不再追加一条 user；`text` 只用于回忆检索关键词。
         """
         messages = [{"role": "system", "content": self._system_prefix(mode)}]
         if not web:
@@ -470,7 +610,8 @@ class VoiceApp:
         if recall_injection:
             messages.append({"role": "system", "content": recall_injection})
         messages.extend(self._recent_history(chat.get("messages") or []))
-        messages.append({"role": "user", "content": text})
+        if include_user:
+            messages.append({"role": "user", "content": text})
         return messages
 
     def _recall_injection(self, text: str) -> str:
@@ -527,6 +668,40 @@ class VoiceApp:
         avatar.emit(text, emotion)
         return emotion, emotion_ms
 
+    @staticmethod
+    def _assistant_message(
+        reply: Reply,
+        *,
+        llm_ms: float,
+        emotion: str,
+        speak: bool,
+        response_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict:
+        """一次回答 → 会话消息 dict（普通落库与重新生成共用，字段口径只写一次）。
+
+        C2：`usage` **仅当 LLM 返回了归一化 usage 时**才落该字段（无 usage 不落
+        键、不补零）。`response_id` 只在 track_playback 的回答上出现；重新生成
+        的回答沿用调用方给的 `created_at`（保留被替换回答的那轮发生时间）。
+        """
+        message = {
+            "role": "assistant",
+            "text": reply.text,
+            "sources": reply.sources,
+            "tool_rounds": reply.tool_rounds,
+            "tts": bool(speak),
+            "model": reply.model,
+            "first_token_ms": reply.first_token_ms,
+            "llm_ms": round(llm_ms),
+            "emotion": emotion,
+            "created_at": created_at or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        if reply.usage is not None:
+            message["usage"] = reply.usage
+        if response_id is not None:
+            message["response_id"] = response_id
+        return message
+
     def _persist(
         self,
         conversation_id: str,
@@ -556,24 +731,16 @@ class VoiceApp:
             "asr_ms": round(asr_ms or 0),
             "created_at": stamp,
         }
-        assistant_msg = {
-            "role": "assistant",
-            "text": reply.text,
-            "sources": reply.sources,
-            "tool_rounds": reply.tool_rounds,
-            "tts": bool(speak),
-            "model": reply.model,
-            "first_token_ms": reply.first_token_ms,
-            "llm_ms": round(llm_ms),
-            "emotion": emotion,
-            "created_at": stamp,
-        }
-        if reply.usage is not None:
-            assistant_msg["usage"] = reply.usage
+        assistant_msg = self._assistant_message(
+            reply,
+            llm_ms=llm_ms,
+            emotion=emotion,
+            speak=speak,
+            response_id=response_id,
+            created_at=stamp,
+        )
         if turn_trace is not None:
             user_msg["auto_turn"] = turn_trace
-        if response_id is not None:
-            assistant_msg["response_id"] = response_id
         self.store.append_turns(conversation_id, user_msg, assistant_msg)
         self._append_message_events(conversation_id, user_msg, assistant_msg)
 

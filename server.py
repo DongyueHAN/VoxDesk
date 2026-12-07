@@ -620,8 +620,16 @@ class Handler(BaseHTTPRequestHandler):
             trace = app().turns.get(str(body["turn_id"])).claim()
             body["text"] = trace["text"]
             body["source"] = "mic"
+        # 重新生成（C，design §事件与候选）：`regenerate_index` 是 store messages
+        # 里被顶掉的 assistant 下标；给定时**就地替换**、不追加 user。提问取自
+        # 该回答前一条 user 消息，所以 text 可空（前端仍会带上）。
+        regenerate_index = body.get("regenerate_index")
+        if regenerate_index is not None and (
+            isinstance(regenerate_index, bool) or not isinstance(regenerate_index, int)
+        ):
+            raise ValueError("regenerate_index 必须是整数")
         text = str(body.get("text") or "").strip()
-        if not text:
+        if not text and regenerate_index is None:
             self._json({"error": "text 为空"}, 400)
             return
         result = app().chat(
@@ -634,6 +642,7 @@ class Handler(BaseHTTPRequestHandler):
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
             track_playback=_as_bool(body.get("track_playback"), False),
+            regenerate_index=regenerate_index,
         )
         name = result.get("audio")
         if name:

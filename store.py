@@ -197,6 +197,41 @@ class ConversationStore:
             self._write(data, archived=False)
             return data
 
+    def replace_turns(self, chat_id: str, index: int, assistant: dict) -> dict:
+        """就地替换一条 assistant 消息（重新生成），**不追加** user、不改消息条数。
+
+        design §事件与候选：重新生成按就地替换处理，新回答顶掉旧回答，负信号
+        绑定在被顶掉的那条上（事件侧只追加、保留 `replaces` 指向旧回答）。
+
+        - `index` 是 `messages` 的 0-based 下标，必须指向 assistant；越界 / 不是
+          assistant → `ChatNotFound`（HTTP 404）；非整数（含 bool）或 assistant
+          不是 dict → `ValueError`（HTTP 400）。
+        - `created_at` 默认**保留**被替换回答的时间：重新生成不改变「这一轮发生
+          在何时」；调用方显式给 `created_at` 时用调用方的值。
+        - 单次 JSON 重写（临时文件 + `os.replace`）保证原子性；只改这一条消息，
+          标题与其它消息不动，`updated_at` 刷新为当前时间。
+        """
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError("index 必须是整数")
+        if not isinstance(assistant, dict):
+            raise ValueError("assistant 必须是 dict")
+        message = dict(assistant)
+        message["role"] = "assistant"
+        with self._lock:
+            data = self._load(chat_id, archived=False)
+            messages = data.get("messages") or []
+            if not 0 <= index < len(messages):
+                raise ChatNotFound("回答不存在")
+            previous = messages[index]
+            if not isinstance(previous, dict) or previous.get("role") != "assistant":
+                raise ChatNotFound("回答不存在")
+            if not message.get("created_at"):
+                message["created_at"] = previous.get("created_at") or now_iso()
+            messages[index] = message
+            data["updated_at"] = now_iso()
+            self._write(data, archived=False)
+            return data
+
     def get_response(self, chat_id: str, response_id: str) -> dict:
         with self._lock:
             data = self._load(chat_id, archived=False)

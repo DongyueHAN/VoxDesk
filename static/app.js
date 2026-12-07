@@ -576,9 +576,9 @@ function assistantTools(wrap, text, msg) {
   return tools;
 }
 
-// 重新生成：事件绑定被顶掉的旧回答（服务端写 replaces）；界面就地替换显示。
-// 已知偏差：存储层仍会留下新的 user + assistant 消息（A2 票据明说，不改
-// store.py 的持久化语义）。
+// 重新生成：负信号绑定被顶掉的旧回答（服务端写 replaces_response）；服务端
+// **就地替换** store 里的旧 assistant（不追加 user），界面用同一下标替换显示，
+// 刷新后不会重复（code-review 修复；design §事件与候选）。
 async function regenerateAnswer(row, msg, ctx) {
   if (state.readOnly) { toast("已归档的对话只读，不能重新生成", true); return; }
   if (state.busy) { toast("请等当前回答完成", true); return; }
@@ -587,6 +587,7 @@ async function regenerateAnswer(row, msg, ctx) {
   const question = String(ctx.question || "").trim();
   if (!conversationId) { toast("会话尚未保存，无法重新生成", true); return; }
   if (!question) { toast("找不到这条回答对应的提问，无法重新生成", true); return; }
+  if (!Number.isInteger(ctx.index)) { toast("找不到这条回答在会话里的位置，无法重新生成", true); return; }
 
   state.busy = true;
   row.classList.add("regenerating");
@@ -606,14 +607,14 @@ async function regenerateAnswer(row, msg, ctx) {
         source: ctx.source || "text",
         asr_ms: 0,
         track_playback: false,
+        regenerate_index: ctx.index, // 就地替换该 assistant 消息（不追加 user）
       }),
     });
     const newRow = messageElement("assistant", data.reply || "（空回复）", assistantData(data, {
       question,
-      index: state.messageCount + 1,
+      index: ctx.index,
     }));
     row.replaceWith(newRow);
-    state.messageCount += 2; // 服务端追加了新的 user + assistant
     state.currentId = data.conversation_id || conversationId;
     setEmote(emoteFromEmotion(data.emotion));
     if (data.tts_error) toast(`文字已保存；朗读失败：${data.tts_error}`, true);

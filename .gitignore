@@ -51,6 +51,13 @@ data/
 调研/
 灵感与开会/
 /*.html
+HumDial-Challenge-调研/
+小爱同学-调研/
+venv/
+logs/
+recordings/
+*.db
+*.sqlite3
 
 # ---- Agent 工作脚手架（local issue tracker / spec / tickets，不入库）----
 .scratch/

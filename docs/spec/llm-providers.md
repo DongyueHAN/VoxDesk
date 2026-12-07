@@ -31,6 +31,7 @@
 ## 实现决策
 
 - 缝不变：`providers.LLMProvider` 协议与 `set_llm` 注入点保持原样，模板只改工厂。
+- 循环写一次的理由（承原实现 ADR-0012 否决表）：工具循环折叠进每个 adapter，换模型就得重写循环，违背换厂商诉求；循环放编排层，编排会再胖。所以 ≤3 轮循环在共享实现里写一次，adapter 只做单轮 transport（内部 seam）。
 - 现有 DeepSeek 默认行为逐字保留（含 `thinking: disabled`），作为回归基线。
 - 工具循环 v1 只保证 OpenAI 兼容族；claude 的工具调用映射不在本期。
 - 分类器经 `providers.get_llm` 取客户端，不碰 `llm.py` 内部。

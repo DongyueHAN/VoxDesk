@@ -1,11 +1,5 @@
-# Issue tracker · local markdown
+# Issue tracker · 指针
 
-本仓用**本地 markdown** 作 issue tracker（`gh` 未安装；solo 项目）。`to-spec` / `to-tickets` / `implement` / `code-review` 读写这里。
-
-- **位置**：`.scratch/<feature-slug>/`（`spec.md` + `issues/<NN>-<slug>.md`）。`.scratch/` 已 gitignore——工作脚手架，不入库。
-- **spec**：`.scratch/<feature>/spec.md`（`to-spec` 产出，模板见该 skill）。
-- **ticket**：`.scratch/<feature>/issues/<NN>-<slug>.md`，从 `01` 按依赖序编号（blockers first）。每票含：`What to build` / `Blocked by` / `Status: ready-for-agent` / `Acceptance criteria`。
-- **blocking edges**：文本 `Blocked by: <NN>`。**frontier** = blockers 全 done 的票；纯线性链则自上而下。
-- **durable 决策**落 [docs/impl/DECISIONS.md](../impl/DECISIONS.md)（实现区 ADR）/ [docs/system/docs/adr/](../system/docs/adr/INDEX.md)（规范区 ADR），**不靠 `.scratch`**（脚手架可丢，决策可追溯）。
-- **操作**：`to-spec` 写 spec → `to-tickets` 写 issues（quiz 用户批准）→ `implement` 逐票（每票 fresh window，`/clear` 间隔）→ `code-review` 对固定点 diff。
-- 宽重构走 expand–contract（见 `to-tickets`）；不强行垂直切片。
+- **票板权威**：[docs/tickets.md](../tickets.md)（入库；A/B/C 三线 + S 安全票；阻塞边、碰撞面、验收见票板）。
+- **`.scratch/<feature>/`** 仅本地脚手架（gitignored）：笔记、日志、临时产物；不承载 durable 决策。
+- **durable 决策**落 [docs/adr/](../adr/)；术语变化落根 [GLOSSARY.md](../../GLOSSARY.md)。

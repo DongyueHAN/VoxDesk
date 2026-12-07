@@ -2,6 +2,20 @@
 
 规则：只追加，历史不改写；时间一律 Asia/Shanghai（ISO 8601）。代码版本线见根 `CHANGELOG.md`（w0.x），两条线不合并。
 
+## [v3.1.0] - 2026-12-07T23:59+08:00
+
+**开源记忆系统调研采纳（MINOR）**：13 个开源记忆/上下文/蒸馏项目对照调研（证据与勘误在 `.scratch/oss-memory-survey-20261207/`，gitignored）后，scoped grill 7 问全票通过：采纳三项不改既有决策的强化 + 一处载体事实修正。向量检索（含 sqlite-vec 路线）/自动进化/Correction 即时生效停放 v2，未开新 ADR；外部验证不引证进 ADR/spec。
+
+| 类型 | 变更点 | 关联 ID |
+| --- | --- | --- |
+| docs/tickets | A1 增 day-zero 回填：迁移时把 store.py 既有 JSON 会话历史一次性全量回填为事件（source=migration，不过滤），投影整表重建，验收含取回迁移前旧消息；A3 增前缀缓存软目标：消息排布尽量复用稳定前缀（system + Persona/Policy 快照），命中非契约、以 C2 归一化字段为准 | A1、A3 |
+| docs/spec | conditioning.md 测试决策新增一行：golden set 含封存的用户真实纠正，晋升验收做带/不带注入双盲对比、结果如实登记；封存考题存 data/（gitignored），不进 git | — |
+| docs/readme | 许可理由改挂依赖链：piper-tts>=1.8.0 解析到 GPL-3.0-or-later（PyPI 官方元数据，2026-12-07 核实）+ engine.py 实际 import + 打包分发即衍生作品；替换原「上游采用 GPL-3.0」循环引证，其余许可声明不动 | — |
+
+校验：纯文档改动，代码未动；ADR-0001/0002 与 conditioning out-of-scope 条款未变。
+
+---
+
 ## [v3.0.0] - 2026-12-07T20:42+08:00
 
 **文档体系换代（MAJOR）**：旧两区体系（`docs/impl/` + `docs/system/`）整体退役，`docs/` 统一到 handoff（2026-12-07）新体系。本次规范化的内容权威为该 handoff 与用户逐条审批裁决；旧文档删除经用户批准（默认删除政策：含中等偏下有用文档；现状以代码为唯一事实依据）。

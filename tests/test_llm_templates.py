@@ -36,6 +36,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
         sys.path.insert(0, candidate)
 
 import llm  # noqa: E402
+import llm_claude  # noqa: E402
 import llm_templates  # noqa: E402
 import providers  # noqa: E402
 from llm import ChatReply, DeepSeekChat, DeepSeekError  # noqa: E402
@@ -166,6 +167,26 @@ TOOL_CALL = {
     "type": "function",
     "function": {"name": "web_search", "arguments": '{"query": "时间"}'},
 }
+
+CLAUDE_RESPONSE = {
+    "id": "msg_fake",
+    "type": "message",
+    "role": "assistant",
+    "model": "fake-claude-model",
+    "content": [
+        {"type": "text", "text": "你好"},
+        {"type": "text", "text": "！"},
+    ],
+    "usage": {"input_tokens": 4, "output_tokens": 6},
+    "stop_reason": "end_turn",
+}
+
+# 真实编排会带两条 system（人设提示 + 联网关闭提示）+ 用户消息（voice_app._build_messages）。
+CLAUDE_MESSAGES = [
+    {"role": "system", "content": "系统提示"},
+    {"role": "system", "content": "联网工具已关闭"},
+    {"role": "user", "content": "你好"},
+]
 
 # 重构前 DeepSeekChat 实测的请求体（键序 + 字节）：作为「逐字不变」回归基线。
 DEEPSEEK_PAYLOAD = (
@@ -503,6 +524,107 @@ class MissingKeyTests(unittest.TestCase):
             self.assertEqual(llm.get_api_key(), "ds-key")
             self.assertEqual(llm.get_api_key_for("openai"), "oa-key")
             self.assertEqual(llm.get_api_key_for(llm_templates.BY_NAME["claude"]), "")
+
+
+class ClaudeAdapterTests(unittest.TestCase):
+    """claude 独立 adapter：Anthropic 协议形状 + 响应解析 + 工具调用明确拒绝。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = FakeVendorServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.close()
+
+    def setUp(self) -> None:
+        self.server.requests.clear()
+        self.server.response = CLAUDE_RESPONSE
+        self.server.raw_response = None
+        self.server.status = 200
+
+    def build(self):
+        with clean_env(ANTHROPIC_API_KEY="claude-env-key"):
+            return llm.build_transport(
+                template="claude", base_url=f"{self.server.base_url}/v1"
+            )
+
+    def test_claude_request_shape_and_response_parsing(self) -> None:
+        transport = self.build()
+        self.assertIsInstance(transport, llm_claude.ClaudeChat)
+        self.assertNotIsInstance(transport, llm.OpenAIChat)  # 独立 adapter，不套 OpenAI 形状
+        reply = transport.chat(CLAUDE_MESSAGES)
+        request = self.server.last_request()
+
+        self.assertEqual(request["path"], "/v1/messages")
+        headers = request["headers"]
+        self.assertEqual(headers.get("x-api-key"), "claude-env-key")
+        self.assertEqual(headers.get("anthropic-version"), "2023-06-01")
+        self.assertEqual(headers.get("content-type"), "application/json")
+        self.assertNotIn("authorization", headers)  # 不用 OpenAI 的 Bearer 鉴权
+
+        body = json.loads(request["body"].decode("utf-8"))
+        self.assertEqual(body["model"], llm_templates.BY_NAME["claude"].default_model)
+        self.assertEqual(body["max_tokens"], 900)
+        self.assertEqual(body["temperature"], 0.7)
+        self.assertEqual(body["system"], "系统提示\n\n联网工具已关闭")  # system 是顶层字符串
+        self.assertEqual(body["messages"], [{"role": "user", "content": "你好"}])  # 已抽出 system
+        self.assertNotIn("stream", body)
+        self.assertNotIn("thinking", body)
+
+        self.assertEqual(reply.text, "你好！")  # content[*].text 拼接
+        self.assertEqual(reply.model, "fake-claude-model")
+        self.assertEqual(reply.usage, CLAUDE_RESPONSE["usage"])  # usage 原样带出（C2 再归一化）
+        self.assertEqual(reply.tool_calls, [])
+        self.assertIsNone(reply.first_token_ms)
+        self.assertGreaterEqual(reply.total_ms, 0.0)
+
+    def test_claude_without_system_messages_omits_top_level_system(self) -> None:
+        transport = self.build()
+        reply = transport.chat([{"role": "user", "content": "你好"}])
+        body = json.loads(self.server.last_request()["body"].decode("utf-8"))
+        self.assertNotIn("system", body)
+        self.assertEqual(reply.text, "你好！")
+
+    def test_claude_tools_raise_clear_error_and_send_nothing(self) -> None:
+        transport = self.build()
+        with self.assertRaises(DeepSeekError) as ctx:
+            transport.chat(CLAUDE_MESSAGES, tools=TOOL_SCHEMAS)
+        message = str(ctx.exception)
+        self.assertIn("Claude", message)
+        self.assertIn("不支持工具调用", message)
+        self.assertEqual(self.server.requests, [])  # 明确报错，不静默忽略、不发请求
+
+    def test_claude_tools_error_translated_by_provider(self) -> None:
+        class _Tools:
+            schemas = TOOL_SCHEMAS
+
+            def execute(self, name, arguments):
+                raise AssertionError("工具不应被执行")
+
+        with clean_env(VOXDESK_LLM_TEMPLATE="claude", ANTHROPIC_API_KEY="claude-env-key"):
+            adapter = providers.DeepSeekLLM(base_url=f"{self.server.base_url}/v1")
+            with self.assertRaises(providers.LLMError) as ctx:
+                adapter.complete(USER_ONLY, tools=_Tools())
+        self.assertIn("不支持工具调用", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, DeepSeekError)
+        self.assertEqual(self.server.requests, [])
+
+    def test_claude_missing_key_error_readable(self) -> None:
+        with clean_env():
+            with self.assertRaises(DeepSeekError) as ctx:
+                llm.build_transport(template="claude")
+        message = str(ctx.exception)
+        self.assertIn("没有 API key", message)
+        self.assertIn("ANTHROPIC_API_KEY", message)
+
+    def test_claude_http_error_text_readable(self) -> None:
+        self.server.status = 401
+        self.server.response = {"error": {"message": "invalid x-api-key"}}
+        transport = self.build()
+        with self.assertRaises(DeepSeekError) as ctx:
+            transport.chat(USER_ONLY)
+        self.assertIn("Claude HTTP 401", str(ctx.exception))
 
 
 if __name__ == "__main__":

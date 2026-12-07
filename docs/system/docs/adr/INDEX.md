@@ -69,4 +69,4 @@
 - 规范 `ADR-0004`（≤8 步 / 30s/步 / ≤5min）与 `03-architecture` §4.6 `FLOW-03`（≤8 步 / ≤60s）时限口径不一致。
 - `06-tech-stack` LLM 运行时仍待定（`DEC-004`），与 `ADR-0007`（Ollama）存在张力。
 - 规范ADR-0006以半双工为默认；实现ADR-0015是在原模式之外新增用户明确授权的耳机插话入口。本索引登记差异，不将其改写成全场景全双工或取代原默认模式。
-- 未决项唯一索引见 [`11-decisions.md`](../11-decisions.md) §1；口径冲突以各 ADR / 文档正文为准。
+- 未决项唯一索引见 [`11-decisions.md`](docs/system/docs/decisions.md) §1；口径冲突以各 ADR / 文档正文为准。

@@ -93,7 +93,7 @@
 | **B 线 w0.6** | 浏览器应用：双模式、联网工具、会话存储、`/voice` 声纹页 | ✅ 2026-11-10 |
 | **B 线 w0.7** | VAD 自动断句 · 流式首字 · 打断 · 鉴权加固 | ⬜ |
 
-> 本表与 [`07-roadmap.md`](docs/07-roadmap.md) §1–§1.2 **逐行一致**；不一致时以 `07` 为准，并视为本文件的缺陷。
+> 本表与 [`07-roadmap.md`](docs/system/docs/roadmap.md) §1–§1.2 **逐行一致**；不一致时以 `07` 为准，并视为本文件的缺陷。
 > 状态列的回写协议见 `07` §1.1——**先改冲刺文档（`08` / `09`），再回写这两处**。
 
 实测数字（播报 RTF 0.026、端点 0/50、ASR 首字 39ms 等）在代码仓 `docs/STATUS.md`，本仓不复述。
@@ -106,32 +106,32 @@
 
 | 文件 | 回答什么问题 |
 | --- | --- |
-| [`docs/00-spec.md`](docs/00-spec.md) | 文档规范：版本、时间戳、编号、图规范、ADR 生命周期 |
+| [`docs/00-spec.md`](docs/system/docs/spec.md) | 文档规范：版本、时间戳、编号、图规范、ADR 生命周期 |
 | [`docs/01-scope.md`](docs/01-scope.md) | 范围、场景、非目标、成功标准 |
-| [`docs/02-requirements.md`](docs/02-requirements.md) | 需求池 **93 条**（`REQ-*`）+ 与 Intent 的口径 |
+| [`docs/02-requirements.md`](docs/system/docs/requirements.md) | 需求池 **93 条**（`REQ-*`）+ 与 Intent 的口径 |
 | [`docs/03-architecture.md`](docs/03-architecture.md) | **权威架构**：C4、6 条流程（`FLOW-01`~`06`）、半双工状态机、领域类图 |
 
 ### 组 B · 选型链（外面有什么 → 怎么跑 → 选谁）
 
 | 文件 | 回答什么问题 |
 | --- | --- |
-| [`docs/04-oss-and-products.md`](docs/04-oss-and-products.md) | **1/3 · 事实**：13 环节清单 + 七个角度的取舍 |
-| [`docs/05-model-layer.md`](docs/05-model-layer.md) | **2/3 · 机制**：模型怎么跑（量化、运行时、显存、工具可靠性） |
-| [`docs/06-tech-stack.md`](docs/06-tech-stack.md) | **3/3 · 决策**：现版本选谁、参数、一句理由 |
+| [`docs/04-oss-and-products.md`](docs/system/docs/oss-and-products.md) | **1/3 · 事实**：13 环节清单 + 七个角度的取舍 |
+| [`docs/05-model-layer.md`](docs/system/docs/model-layer.md) | **2/3 · 机制**：模型怎么跑（量化、运行时、显存、工具可靠性） |
+| [`docs/06-tech-stack.md`](docs/system/docs/tech-stack.md) | **3/3 · 决策**：现版本选谁、参数、一句理由 |
 
 ### 组 C · 治理（怎么干活——**不随版本过期**）
 
 | 文件 | 回答什么问题 |
 | --- | --- |
 | [`docs/10-code-reading.md`](docs/10-code-reading.md) | **读/写代码方法**：Intent → Specification → Implement |
-| [`docs/11-decisions.md`](docs/11-decisions.md) | **决策登记册**：哪些还悬着（`DEC-0xx`）、哪些已定（`DEC-1xx`） |
+| [`docs/11-decisions.md`](docs/system/docs/decisions.md) | **决策登记册**：哪些还悬着（`DEC-0xx`）、哪些已定（`DEC-1xx`） |
 | [`docs/12-team-and-workpackages.md`](docs/12-team-and-workpackages.md) | **分工与协作**：6 个工作包、接口契约、mock 与门禁 |
 
 ### 组 D · 实践（干到哪了——**会过期**）
 
 | 文件 | 回答什么问题 | 时效 |
 | --- | --- | --- |
-| [`docs/07-roadmap.md`](docs/07-roadmap.md) | **长线**：里程碑 M0–M10 | 状态列随进度回写 |
+| [`docs/07-roadmap.md`](docs/system/docs/roadmap.md) | **长线**：里程碑 M0–M10 | 状态列随进度回写 |
 | [`docs/08-M2process.md`](docs/08-M2process.md) | **短期目标与进度看板**：六个 WP 各自到哪了 + 集成门禁 | 每周更新，会过期 |
 | [`docs/09-web-implementation.md`](docs/09-web-implementation.md) | **一次验收快照**：VoxDesk-Web w0.6 的能力与偏差 | 快照，现状以代码仓为准 |
 

@@ -1,0 +1,69 @@
+# VoxDesk
+
+一个本地语音陪伴桌面应用：说话进去，模型作答，说话出来。让它的回答风格、规矩和本事能随使用而改变，而不是写死在代码里。
+
+## Language
+
+**Mode**:
+产品层的交互形态（通用 / 陪伴），决定前端行为，并选定使用哪张 **Persona**。
+_Avoid_: 人设、profile、角色
+
+**Persona**:
+一段描述"它是谁"的文本——角色、语气、称呼、边界，每轮对话恒常注入。
+_Avoid_: 人格、prompt、system prompt、模式
+
+**Policy**:
+一条"必须怎样、禁止怎样"的约束，独立于 **Persona** 存在，可单独增删。
+_Avoid_: 规则、指令、偏好
+
+**Skill**:
+一类任务的程序性做法，带触发条件与步骤；常驻的只有它的名字与一句话说明，正文按需取用。
+_Avoid_: 工具、插件、模板、技能包
+
+**Signal**:
+用户对某一条回答的一次反应（喜欢、不喜欢、重新生成、复制、朗读），是 **Correction** 与 **Candidate** 的唯一来源。
+_Avoid_: 反馈、评价数据、打分、点赞
+
+**Tail Note**:
+回答正文下方、不参与朗读的那条操作条，承载 **Signal**。
+_Avoid_: 工具栏、按钮条、footer、附注
+
+**Facet**:
+一条 **Signal** 所指的子系统与属性，例如音色归 TTS、性格归 **Persona**；不同 **Facet** 路由到不同子系统。
+_Avoid_: 标签、分类、维度、方面
+
+**Correction**:
+由 **Signal** 触发的一次带 **Facet** 的不满表达，是新增或修改 **Policy** 或 **Persona** 的来源。
+_Avoid_: 反馈、修正、差评
+
+**Candidate**:
+由模型自动提出、尚未被用户确认的 **Policy** 或 **Persona** 改动；晋升之前不参与任何输出。
+_Avoid_: 草稿、建议、待办
+
+**Promote**:
+把一条 **Candidate** 变成生效的 **Policy** 或 **Persona** 修订；只发生在会话边界（归档、上下文被迫压缩、判断器认定），不发生在对话中途。
+_Avoid_: 固化、学习、入库、采纳
+
+**Compile**:
+把已生效的 **Persona**、**Policy** 与 **Skill** 索引拼成一段注入文本的动作，发生在写入时而不是每轮对话时；它与 **Promote** 是两件事，启动时重建缓存属于 **Compile** 而非 **Promote**。
+_Avoid_: 检索、召回、RAG、拼提示词
+
+**Recall**:
+取回具体发生过的事实，须按当下提问检索；与 **Compile** 是两条彼此独立的读路径。
+_Avoid_: 记忆、回忆录、知识库
+
+**Memory**:
+歧义词，本仓不使用。需要指向具体东西时改说 **Persona**、**Policy**、**Skill** 或 **Recall**。
+_Avoid_: 记忆库、长期记忆、人设记忆
+
+**Template**:
+一家 LLM 厂商的协议族、端点与鉴权方式的预设；当前只有 OpenAI 兼容与 Anthropic 两个协议族。
+_Avoid_: preset、厂商配置、渠道
+
+**Key**:
+绑定到某个 **Template** 的凭据；两者合起来构成一个可用的 LLM 连接，对话路径只认连接不认厂商名。
+_Avoid_: secret、token、API 字符串
+
+**Golden Set**:
+一组固定输入及其期望行为，用来验证 **Persona** 与 **Policy** 是否真的改变了输出。
+_Avoid_: 测试集、评测集、回归集

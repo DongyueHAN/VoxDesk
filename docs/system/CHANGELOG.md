@@ -1,6 +1,6 @@
 # 变更记录
 
-> 规则见 [`docs/00-spec.md`](docs/00-spec.md) 第 5 节。每条记录必须包含版本、时间、变更点与关联 ID。
+> 规则见 [`docs/00-spec.md`](docs/system/docs/spec.md) 第 5 节。每条记录必须包含版本、时间、变更点与关联 ID。
 > 时间一律 **Asia/Shanghai（+08:00）**，精确到分钟；历史条目只追加，不改写。
 
 ## 索引

@@ -2,6 +2,8 @@
 
 > 给开发、答辩、交接共用。先区分“本地开源模型”和“云端非开源模型”。
 
+展示名“动态话轮检测”：接口策略标识为`frozenB`，对应原实验策略B的工程接入。名称描述动态判断话轮结束，不代表效果已优于固定等待；规则、兜底和验证边界见[AUTO_TURN.md](AUTO_TURN.md)。
+
 ## 1. 当前使用的模型 / 运行时
 
 | 类别 | 模型 / 权重 | 运行时 | 许可 | 状态 | 说明 |
@@ -76,5 +78,7 @@
 | ToolPort | tool port | 工具执行器的抽象接口（`execute(name, arguments)` + `schemas`）；search/未来 KB 工具是不同 adapter |
 | 内部 seam | internal seam | 深模块实现内部、私有于其实现的 seam（如 LLM 共享循环背后的单轮 transport）；不经外部接口暴露 |
 | 组合根 | composition root | 唯一构造并注入 adapter 的位置（本仓 `server.app()`）；accept dependencies, don't create them |
+| 在线 ASR Provider | OnlineASRProvider | 独立于同步 `ASRProvider` 的 `open_stream()` 接口；实现 ADR-0013，Sherpa adapter 保持模型与共享锁的所有权 |
+| 在线识别会话 | OnlineASRSession | 一轮16k mono PCM16流；`accept_frame` 接受512点并返回当时partial，`close` 不补静音、不EOF flush |
 
 > 战队名（BLG、DK、T1、KC）不是通用缩写；答辩演示中出现的 LPL/LCK/BO5/S16 属于电竞语境，不应写进工程术语。

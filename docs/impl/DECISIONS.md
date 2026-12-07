@@ -19,6 +19,9 @@
 | ADR-0010 | 长期记忆：两层分离 + 时间衰减遗忘 | Accepted（内核） | 偏好常驻、情景按时间检索；抽取待 P3 |
 | ADR-0011 | 架构迭代走 A（原地加深），首个候选 Provider seam；不重开 | Accepted | 保住演示与内核；模型切换经 Provider seam 增量满足 |
 | ADR-0012 | Provider seam hybrid 形状（单动词入口 + 循环写一次 via 内部 seam + 复用 TTSEngine） | Accepted（已落地） | 换模型只动 transport adapter；8 硬约束保留；tickets 01–05 完成 expand–contract |
+| ADR-0013 | 单轮自动输入与独立在线 ASR 会话接口 | Accepted | 保留同步 Provider；锁留 adapter；首次提交文本冻结 |
+| ADR-0014 | 连续半双工会话控制器 | Accepted | 同一conversation逐轮采集；按本轮播放完成续听；停止隔离迟到事件 |
+| ADR-0015 | 可选耳机插话模式 | Accepted | 播报前收音、VAD确认停播、同流完整提交；精确回复中断历史 |
 
 ---
 
@@ -339,6 +342,38 @@ contract（ticket 05）后：`voice_app` 无具体模型 import、懒工厂/`llm
 code-review 修复（2026-12-06，provider-seam-review-fix）：恢复奇数长截尾契约（决策 1 措辞同步，API.md 本就准确、未改）；`tts_loaded` 改读引擎可选 `loaded` 常驻态（与 `asr_loaded` 对称，构造 ≠ 加载，缺模型/warmup 前为 false）；`TTSEngine` Protocol docstring 补串行化/WAV 边界不变式声明（决策 4 的"接口声明"落到 docstring）；`voice_app.llm_provider()` 更名 `llm()`（与 asr()/tts()/tools() 一致）；`run_tool_loop` 三出口 Reply 构造收敛为 `_reply_from`。169 项单测绿 + 端口 8806 冒烟（见 STATUS §5）。TurnResult data-clump 与对象 typing/getattr 形式化**暂缓**（未来候选）。
 
 ---
+
+## ADR-0013：一次采集、首次自动提交（2026-12-06）
+
+**背景**：在保留 F2 整段识别的基础上，接入固定等待 1376ms 展示对照和动态话轮检测可选策略。B 尚未证实是整体升级。
+
+**决策**：新增 `/api/turn/start`、`/api/turn/audio`、`/api/turn/status`、`/api/turn/cancel`。浏览器 AudioWorklet 连续重采样为 16k PCM16、按 512 点分帧；HTTP 连续上传，服务端独立处理队列与 partial。单用户每次只采一轮；首次 SUBMIT 后停止采集，下一轮须重新点击。`/api/chat` 接受可选 `turn_id`，服务端仅领取一次已冻结的动作时刻文本，沿用聊天、存储、整段 TTS。
+
+动态话轮检测移植自 `experiments/frozen-replay-p03-20261206-v01/{policy.py,run.py}`，保留发声资格、epoch、三候选、8s 窗口、1 active + 1 latest pending、ready 后消费、积压丢分与 256ms/8 帧过载终止。工程版本 `voxdesk-auto-turn-v2-main-compat`：HTTP 到达可能成批，整批入队后才处理；不追补错过的候选，不在无新音频时消费分数。浏览器新增连续面积重采样，传输/时钟差异与验证另记 `AUTO_TURN.md`，不能将在线行为直接当成原回放结果。
+
+兼容当前主线 Provider seam（实现 ADR-0012）：原 `ASRProvider.transcribe(bytes)` 原样保留，新增独立 `OnlineASRProvider.open_stream() -> OnlineASRSession`，会话仅有 `accept_frame(512点PCM16)->partial`、`close()`；解码、recognizer 和同步/在线共享锁均留在 Sherpa adapter，关闭不 flush、不补静音。`server.app()` 构造并注入 `TurnManager`，`voice_app` 不依赖具体模型，也不持 ASR 锁。trace 经现有 `chat -> _persist` 原子存储，不重新展开聊天编排。未配置在线能力明确失败，不回退整段识别。兼容工程版本 `voxdesk-auto-turn-v2-main-compat`；冻结动作规则保持。
+
+Smart Turn 用独立 Python 子进程保持已有冻结依赖环境，配置 `VOXDESK_TURN_PYTHON`、`VOXDESK_TURN_MODEL`；缺失时 B 明确失败，不静默降级。模型哈希校验、预热完成后才开启采集。ASR 不调用 `transcribe()`、不补尾静音、不以离线转写覆盖提交文本。决策元数据随 user 消息保存，运行日志不打印全文；取消、恢复说话和下一轮隔离旧任务。音频不落盘。
+
+**边界**：不做播报时监听、打断、提前起草或 TTS 调度；30s/传输停滞/过载只终止，不伪造提交；F2/F3 保持原链路。真实麦克风与扬声器验收必须单列，未测就记未测。
+
+**状态**：Accepted（用户授权最小接入）。
+
+## ADR-0014：连续半双工会话（2026-12-07）
+
+**决策**：新增轻量浏览器控制器，循环“监听→首次提交→等待回答→本轮播完→下一轮监听”。继续调用既有单轮接口，每轮新建turn_id及ASR/VAD/策略状态；首轮成功后固定同一conversation_id。保留单轮自动模式、固定1376/动态话轮检测和F2。后端策略/聊天/存储不重构。
+
+连续回复使用独立audio实例和完成Promise，只有该实例的ended能完成本轮；播放拒绝、错误、非预期暂停或超时均暂停。关闭朗读时成功文字回复即可续听，播报中关闭朗读可显式跳过剩余播放。停止/Escape/换会话/隐藏页面先使会话代次失效，再关闭采集和播放；迟到请求/事件不能续听或覆盖新会话。错误不自动重试，提供恢复按钮。已发送的聊天可能在服务端完成，停止不撤销保存；客户端等待请求结束后才允许恢复，避免并发重发。
+
+**范围**：回答与播报期间无采集；不做插话、提前起草、TTS调度。设计与验证见CONTINUOUS_DIALOGUE.md。**状态**：Accepted（用户已授权）。
+
+## ADR-0015：耳机插话（2026-12-07）
+
+**决策**：保留原半双工/F2/单轮模式，增加显式耳机入口，固定1376默认、动态话轮检测可选。回复生成期间不收音，回复返回后先准备好在线ASR/VAD轮再播放。VAD连续3帧≥0.5确认开口（96ms），产生独立speech_started事件；停播不等ASR文本，更不代替原结束提交策略。同一输入轮跨越播报、停播与完整话语，不切流/重送首段音频。自然播完保留这条输入轮。耳机监听最多180s，确认后的话语预算30s，时钟、队列8帧、256ms过载与断流清理仍有效。
+
+播放器增加正常interrupted完成原因；run、operation、turn和response身份共同隔离旧事件。确认开口后立即pause，再异步标记准确旧response_id及播放进度，提交新请求前确认标记成功；给模型的历史仅补充“该回复播报被打断，实际听到的位置未知”的事实，不按音频百分比裁剪文本，不加输出能力限制。首轮无playback_ref，播报前新轮绑定本条回复；未真正打断时不写标记。跟踪字段仅用于可选模式，旧聊天响应形状保持。
+
+原模式30s约束和冻结策略State保持；耳机模式额外要求确认开口后才允许结束策略提交。准备下一轮时可有界等待上一轮释放，不并行创建或无限重试。阶段结果、接口、自动化及人工待测见HEADPHONE_BARGE_IN.md。**状态**：Accepted（用户已授权）。
 
 ## ADR 模板
 

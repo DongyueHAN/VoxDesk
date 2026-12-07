@@ -1,12 +1,12 @@
 # 接口契约（API）
 
-> 版本：w0.7 · 更新：2026-11-19 · 归属：实现区
+> 版本：w0.8（耳机插话功能分支） · 更新：2026-12-07 · 归属：实现区
 >
 > **本文件是 HTTP 接口的唯一权威。**
 > - `ARCHITECTURE.md` 只描述数据流与线程模型，不再抄接口表；
 > - 规范区 `docs/system/docs/03-architecture.md` §3.2 的 `IF-01`~`IF-10` 是**组件级抽象**，
 >   到 HTTP 的映射见本文 §6；
-> - 校验规则：本文登记的 `/api/*` 端点必须与 `server.py` 的路由 **1:1**（当前 **15 个**）。
+> - 校验规则：本文登记的 `/api/*` 端点必须与 `server.py` 的路由 **1:1**（当前 **20 个**）。
 >   改路由不更新本文，视为文档未完成（`AGENTS.md` §6）。
 
 ## 0. 通用约定
@@ -34,7 +34,7 @@
 > ⚠️ `speak` / `web` 走 `bool(body.get(...))`，**必须是 JSON 布尔**。
 > 传字符串 `"false"` 会被判为 `true`（非空字符串为真）——这是现有实现的行为，见 §8。
 
-## 1. 端点总表（15）
+## 1. 端点总表（20）
 
 | # | 方法 | 路径 | 用途 | 成功码 |
 | --- | --- | --- | --- | --- |
@@ -53,8 +53,13 @@
 | 13 | GET | `/api/timbre/<name>` | 已注册 wav 的音色参数 | 200 |
 | 14 | GET | `/api/avatar` | `IF-10` 契约（渲染器未定） | 200 |
 | 15 | POST | `/api/ocr` | `IF-09` 契约（**未实现**） | **501** |
+| 16 | POST | `/api/turn/start` | 启动单轮自动输入、预热模型 | 200 |
+| 17 | POST | `/api/turn/audio` | 持续上传 512 点 PCM16 帧 | 200 |
+| 18 | POST | `/api/turn/status` | partial、首次动作、时钟及队列状态 | 200 |
+| 19 | POST | `/api/turn/cancel` | 取消采集或未领取的决定 | 200 |
+| 20 | POST | `/api/playback/interrupted` | 标记确切回复的播报被已确认话轮打断 | 200 |
 
-**非 API 的 HTTP 面**：`GET /` `/index.html` `/app` `/app.html` → `app.html`；`GET /voice` `/voice.html` → `voice.html`；`GET /app.css` `/app.js` `/favicon.ico`；`GET /static/<...>` → `static/` 内文件。
+**非 API 的 HTTP 面**：`GET /` `/index.html` `/app` `/app.html` → `app.html`；`GET /voice` `/voice.html` → `voice.html`；`GET /app.css` `/app.js` `/auto-turn.js` `/continuous-dialogue.js` `/turn-worklet.js` `/turn-resampler.js` `/favicon.ico`；`GET /static/<...>` → `static/` 内文件。
 `/static/*` 的契约是**只服务 `static/` 目录内的文件**，当前实现未做该约束（见 §8）。
 
 ## 2. 端点详解
@@ -150,13 +155,15 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `text` | string | — | **必填**，≤4000 字；空 → `400` |
+| `text` | string | — | 未传 `turn_id` 时必填，≤4000 字；空 → `400`；传有效 `turn_id` 时被服务端动作文本覆盖 |
 | `conversation_id` | string | `""` | 省略则新建会话，并在响应里返回新 id |
 | `mode` | string | `general` | `general` / `companion`；**已有会话时以存储的 mode 为准** |
 | `speak` | bool | `true` | 是否合成语音 |
 | `web` | bool | `true` | 是否挂载 `web_search` / `web_fetch` 工具 |
 | `source` | string | `text` | `mic` / `desktop` / `text`，非法值归 `text`，仅影响存档字段 |
 | `asr_ms` | number | `0` | 上游 ASR 耗时，仅透传进存档 |
+| `turn_id` | string | — | 可选；领取该自动话轮已冻结的首次提交文本，同时覆盖 `source=mic`；不能领取两次 |
+| `track_playback` | bool | `false` | 可选；为本条助手消息保存并返回唯一 `response_id`，耳机插话使用；须传 JSON 布尔 |
 
 响应（`voice_app.chat` 的结果 + 路由后处理）：
 
@@ -189,6 +196,7 @@
 | `emotion` / `emotion_ms` | 仅 `companion` 模式做语气分类（多一次极短 LLM 调用）；`general` 恒为 `neutral` / `0.0` |
 | `timbre` / `timbre_ms` | **仅当 `audio` 非空时出现**；音色分析失败时 `timbre: null` + `timbre_error` |
 | `sources` | 已按 URL 去重；`title` ≤160 字、`snippet` ≤240 字 |
+| `response_id` | 仅 `track_playback=true` 时出现，与本条存储助手消息一致；不改变旧客户端响应字段 |
 
 错误：
 
@@ -202,6 +210,8 @@
 
 > 上下文窗口：最近 20 条消息、合计 ≤12000 字；更早的轮次不进入 prompt。
 > 新建会话后若 LLM 抛错，服务端会**删除这个空会话**，不留残骸。
+
+传 `turn_id` 时，用户消息额外保存 `auto_turn`：`version/policy/text/audio_cutoff_ms/decision_elapsed_ms/text_version/speech_epoch/silence_ms/reason/scores/transport/reference/input_runtime/scorer_runtime/events` 等；耳机字段见§2.7。未知轮返回 404，尚未提交/已取消/已领取返回 409，未注入自动话轮能力返回 503（`type=TurnError`）。领取后若 LLM/存储失败，本轮仍不可重试；用户可重新发起一轮或手动发送文字。该保证为至多一次领取。
 
 ### 2.5 音色
 
@@ -249,6 +259,37 @@
 
 调用方应把 501 当作"能力未上线"，不要当作错误重试。
 
+### 2.7 自动输入（单轮、连续半双工与耳机模式共用）
+
+展示名“动态话轮检测”对应策略标识`frozenB`（研究策略B）；仅更名，接口枚举、动作规则和历史记录不变。
+
+四个 `/api/turn/*` 端点均 POST。JSON 仍限 128KB，音频端点单独限 **8192B**。不上传完整录音，不触发离线尾静音/EOF 转写。动作规则、模型及工程时钟限制见 [AUTO_TURN.md](AUTO_TURN.md)。
+
+| 端点 | 请求 | 行为 |
+| --- | --- | --- |
+| `/api/turn/start` | JSON `{ "policy": "fixed1376", "capture_mode": "single", "playback_ref": null }`；策略也可 frozenB；字段默认如示例 | 模型预热完成后才返回新轮；已有活动轮或仍在释放模型 → 409；未知策略/模式或关联格式 → 400；关联回复不存在 → 404；缺在线 ASR/VAD/B 评分能力 → 503；预热错误按 400/500 显式返回 |
+| `/api/turn/audio` | 16k、mono、PCM16 little endian，1–8 个完整 512 点帧；头 `X-Turn-Id`、`X-Sequence`（本批首帧号，从1起）、`X-Sent-Ms`（客户端音频时钟 elapsed） | 完整批次先入队，再异步消费；帧号跳跃/重复或格式/时钟无效 → 400；未知 id → 404。终态轮不再喂 ASR，返回终态快照 |
+| `/api/turn/status` | JSON `{ "turn_id": "..." }` | 返回快照，不消费未就绪评分或在无新音频时作新决定；未知 id → 404 |
+| `/api/turn/cancel` | JSON `{ "turn_id": "..." }` | 已知轮幂等取消；尚未领取的 first 即使已决定仍可取消；已领取的聊天不会撤销；未知 id → 404 |
+
+快照：`turn_id/version/policy/phase/partial/first/error/audio_ms/received_frames/unprocessed_frames/claimed/events/capture_mode/playback_ref/speech_started/events_dropped`。`phase` 为 `listening/submitted/cancelled/failed`；`first` 未决定时 null，决定后包含动作文本、音频 cutoff、decision elapsed、epoch、text version、silence、reason、scores 和 transport 时钟。`events` 记录候选窗口、ready/消费时刻、丢弃/过载。快照可在后台完成前返回，`audio_ms` 才是已处理进度。
+
+`capture_mode` 可选 `single`（原30s约束）或 `headphone`。后者最多先监听180s，连续3个32ms VAD帧≥0.5确认一次开口，确认后话语预算为首个确认帧起点之后30s，停顿/恢复说话不重置预算。结束策略仍是fixed1376/B，额外要求本轮已确认开口。没有文本也可开口停播，不能因此提交空文本。`playback_ref` 只允许耳机模式，且必须为确切的 `{conversation_id,response_id}`；首轮无回复时null。准备下一轮可有界等待上一轮释放最多2s，不重试。
+
+`speech_started` 未开口为null，确认后稳定为 `{event_id,turn_id,audio_onset_ms,confirmed_audio_ms,confirmed_elapsed_ms,playback_ref}`。前两种ms为本轮采样时钟，elapsed为服务端对齐单调时钟；客户端接收与pause时钟另记录，不能直接相减推算物理端到端延迟。独立于partial/first，每轮最多一个事件。耳机事件日志最多512条，`events_dropped`明确截断数，开口字段始终独立保留。领取trace也包含上述字段。
+
+`first` 在决定时冻结，不在后续转写中更新；恢复说话使旧 epoch 评分失效。首次提交/取消/失败后关闭在线 ASR 会话，不 flush；音频 ring 释放。单用户最多一轮活动；最多保留8轮元数据，每次 start 清理创建时间超过60s的旧轮。无首包时等待权限最多60s，采集中断流3s或达到模式预算终止，过载终止均不伪造提交。耳机错误包括 `capture_idle_limit` / `capture_utterance_limit`。
+
+`failed` 快照仍为 HTTP200，`error` 为机器原因（如 `overload_frame_age`、`overload_queue_full`、`capture_timeout`）；客户端关闭麦克风并提示重新开始。容量8、积压8帧和256ms采集年龄约束由服务端执行；浏览器另限制待上传8帧。时钟对齐不包含可知的首包单向延迟，不能作为精确端到端计时。详见 AUTO_TURN 的工程差异。
+
+### 2.8 `POST /api/playback/interrupted`
+
+JSON必填 `conversation_id/response_id/turn_id/reason`；`reason=user_speech` 或 `speech_before_playback`。可选 `position_s`（默认0）、`duration_s`（默认null）、`run_id`（最多80字），以及有限非负数或null的 `client_received_ms/pause_issued_ms/audio_onset_ms/confirmed_audio_ms`。进度须有限非负，已知总时长时不能超过总时长+1s。
+
+服务端校验指定输入轮为headphone、已确认开口且playback_ref恰好匹配目标回复；再原子写入对应助手消息的 `playback`。响应 `{ok:true,response_id,playback}`，其中playback含 `status:"interrupted"/response_id/interrupting_turn_id/position_s/duration_s/reason/run_id/recorded_at` 和上述时钟。相同回复/输入轮幂等；原文完整保留，下轮模型历史附加实际听到位置未知的事实说明。
+
+错误400字段/进度非法，404轮/会话/回复不存在，409未确认开口或绑定不匹配或已被其他轮标记，413单会话超限，503自动话轮未配置。前端停播先于标记请求，新请求等待标记成功；失败暂停，不自动重试。自然播完不调用此端点。
+
 ## 3. 状态码矩阵
 
 | 码 | 语义 | 典型触发 |
@@ -257,11 +298,12 @@
 | 201 | 已创建 | `POST /api/chats` |
 | 400 | 请求不合法 | 空 body、音频太短/超 30s、`text` 为空或超长、JSON 非法/非对象、body 超限、`asr_ms` 非数字 |
 | 404 | 不存在 | 路由未匹配、`<id>` 非 32 hex、会话不存在、wav 未注册 |
-| 409 | 容量冲突 | 活跃会话满 30（新建/恢复/对话新建） |
+| 409 | 容量/状态冲突 | 活跃会话满30；已有活动话轮；话轮未提交、已取消或已领取 |
 | 413 | 体积超限 | 音频 >2MB、单会话将超 1MB |
 | 500 | 服务端错误 | 存储读写失败、会话文件格式异常、未捕获异常 |
 | 501 | 未实现 | `POST /api/ocr` |
 | 502 | 上游失败 | `DeepSeekError`（网络/鉴权/模型） |
+| 503 | 能力未配置 | 自动话轮未注入，或当前 ASR/VAD/评分器缺少在线能力 |
 
 ## 4. 数据模型
 
@@ -270,10 +312,10 @@ Chat      { id: hex32, title, mode: "general"|"companion",
             created_at, updated_at, messages: Message[], archived_at? }
 
 Message   用户      { role:"user", text, source:"mic"|"desktop"|"text",
-                     asr_ms: int, created_at }
+                     asr_ms: int, created_at, auto_turn?: object }
           助手      { role:"assistant", text, sources: Source[], tool_rounds: int,
                      tts: bool, model, first_token_ms: null, llm_ms: int,
-                     emotion, created_at }
+                     emotion, created_at, response_id?: hex32, playback?: object }
 
 Source    { title: ≤160, url, snippet: ≤240, date }
 

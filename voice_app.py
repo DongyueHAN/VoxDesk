@@ -12,6 +12,10 @@ import re
 import threading
 import time
 import uuid
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from auto_turn import TurnManager
 
 import avatar  # IF-10 形象驱动（旁路）
 import paths
@@ -59,6 +63,7 @@ class VoiceApp:
         asr_provider: ASRProvider | None = None,
         llm_provider: LLMProvider | None = None,
         tools: ToolExecutor | None = None,
+        turn_manager: TurnManager | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -75,6 +80,8 @@ class VoiceApp:
         已移入 `SherpaASR` adapter（locality），编排不再持 ASR 锁。
         **未注入 → Null**（经 `providers` 模块 getter，AvatarSink 范式），
         调用即 fail-fast `ProviderNotConfigured`；编排不自建任何具体模型。
+        可选 turn_manager 由组合根注入（实现 ADR-0013）；未注入不影响
+        原同步聊天/ASR。在线识别模型和锁仍归 adapter，不在编排层创建。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -83,6 +90,7 @@ class VoiceApp:
         self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
         self._tts_lock = threading.Lock()
+        self.turns = turn_manager
 
     # ------------------------------------------------------------------ 模型
 
@@ -183,6 +191,8 @@ class VoiceApp:
         web: bool = True,
         source: str = "text",
         asr_ms: float | None = None,
+        turn_trace: dict | None = None,
+        track_playback: bool = False,
     ) -> dict:
         text = str(text or "").strip()
         if not text:
@@ -207,11 +217,14 @@ class VoiceApp:
             raise
 
         emotion, emotion_ms = self._express(reply.text, mode=mode)
+        response_id = uuid.uuid4().hex if track_playback else None
         self._persist(
             conversation_id,
             text=text,
             source=source,
             asr_ms=asr_ms,
+            turn_trace=turn_trace,
+            response_id=response_id,
             reply=reply,
             llm_ms=llm_ms,
             emotion=emotion,
@@ -229,6 +242,7 @@ class VoiceApp:
             tts_error=tts_error,
             web=web,
             mode=mode,
+            response_id=response_id,
         )
 
     # ------------------------------------------------- chat 的 7 个私有步骤
@@ -307,6 +321,8 @@ class VoiceApp:
         llm_ms: float,
         emotion: str,
         speak: bool,
+        turn_trace: dict | None = None,
+        response_id: str | None = None,
     ) -> None:
         """把本轮 user/assistant 两条消息原子追加进会话存储。"""
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -329,6 +345,10 @@ class VoiceApp:
             "emotion": emotion,
             "created_at": stamp,
         }
+        if turn_trace is not None:
+            user_msg["auto_turn"] = turn_trace
+        if response_id is not None:
+            assistant_msg["response_id"] = response_id
         self.store.append_turns(conversation_id, user_msg, assistant_msg)
 
     def _speak(self, text: str, *, speak: bool) -> tuple[str | None, float, str | None]:
@@ -354,9 +374,10 @@ class VoiceApp:
         tts_error: str | None,
         web: bool,
         mode: str,
+        response_id: str | None = None,
     ) -> dict:
         """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。"""
-        return {
+        result = {
             "conversation_id": conversation_id,
             "reply": reply.text,
             "sources": reply.sources,
@@ -372,6 +393,9 @@ class VoiceApp:
             "web": bool(web),
             "mode": mode,
         }
+        if response_id is not None:
+            result["response_id"] = response_id
+        return result
 
     def _classify_emotion(self, text: str) -> str:
         """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。
@@ -403,6 +427,8 @@ class VoiceApp:
         budget = HISTORY_CHARS
         for msg in reversed(usable):
             content = str(msg.get("text") or "")
+            if msg.get("role") == "assistant" and (msg.get("playback") or {}).get("status") == "interrupted":
+                content += "\n[此回复的语音播报被用户插话中断，实际听到的位置未知。]"
             if len(content) > budget:
                 break
             selected.append({"role": msg["role"], "content": content})

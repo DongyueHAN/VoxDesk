@@ -75,14 +75,12 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import classifier
 import paths
 import prompts
-
-TZ = timezone(timedelta(hours=8))
+from textutil import now_iso, squeeze
 
 MODES = ("general", "companion")
 """Persona 卡的两个 mode（GLOSSARY：Mode 映射到一张 Persona 卡）。"""
@@ -207,11 +205,6 @@ class NoVersionError(PromotionError):
 # --------------------------------------------------------------- 小工具（时间）
 
 
-def _now_iso() -> str:
-    """+08:00 的秒级 ISO8601（版本/状态表时间；不进编译文本）。"""
-    return datetime.now(TZ).replace(microsecond=0).isoformat(timespec="seconds")
-
-
 def _mode(value: object) -> str:
     """校验 mode 属于 MODES；非法值抛 ValueError（400）。"""
     text = str(value or "").strip()
@@ -224,12 +217,6 @@ def _policy_id(text: str) -> str:
     """Policy 的稳定 id：文本哈希。相同文本重启/回退后仍是同一条。"""
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
     return f"pol-{digest}"
-
-
-def _short(text: object, limit: int = VERSION_SUMMARY_CHARS) -> str:
-    """压缩空白并截断，用于版本列表 summary。"""
-    squeezed = " ".join(str(text or "").split())
-    return squeezed if len(squeezed) <= limit else squeezed[: limit - 1] + "…"
 
 
 class PromotionStore:
@@ -275,7 +262,7 @@ class PromotionStore:
         种子 = `prompts.GENERAL_PROMPT` / `COMPANION_PROMPT`：A5 接入编译后，
         没有晋升时注入文本的 Persona 段逐字等于原来的 system prompt。
         """
-        stamp = _now_iso()
+        stamp = now_iso()
         conn.execute(
             "INSERT OR IGNORE INTO persona_current (mode, text, updated_at, source) "
             "VALUES ('general', ?, ?, 'default')",
@@ -477,7 +464,7 @@ class PromotionStore:
             parts.append(f"跳过 {len(skipped)} 项")
         if not parts:
             parts.append(note or reason)
-        return _short("，".join(parts))
+        return squeeze("，".join(parts), VERSION_SUMMARY_CHARS, ellipsis=True)
 
     @classmethod
     def _version_dict(cls, row: sqlite3.Row) -> dict:
@@ -565,7 +552,7 @@ class PromotionStore:
     ) -> int:
         """追加一个版本并移动 `current_version_id`（调用方负责事务）。"""
         parent = self._current_version_id(conn)
-        stamp = _now_iso()
+        stamp = now_iso()
         cursor = conn.execute(
             "INSERT INTO versions (created_at, reason, conversation_id, snapshot, diff, "
             "parent_version_id, applied_candidate_ids, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -599,7 +586,7 @@ class PromotionStore:
         """尚未晋升的 candidate 事件 → `[(event_id, payload, Candidate | None)]`。
 
         Candidate 解析失败时保留 None（调用方记为 skipped，不阻塞其余候选）。
-        按事件 id 升序（分类器写入顺序 = 用户反馈顺序）。
+        按事件 id 升序（分类器写入顺序 = 用户纠正顺序）。
         """
         promoted = {
             int(row["candidate_event_id"])
@@ -728,7 +715,7 @@ class PromotionStore:
                     guessed_counts[_candidate.facet] = guessed_counts.get(_candidate.facet, 0) + 1
 
             # ③ 应用候选（Policy 新增 / Persona 追加；其他类型记录 skipped）
-            stamp = _now_iso()
+            stamp = now_iso()
             added: list[dict] = []
             persona_changes: list[dict] = []
             skipped: list[dict] = []
@@ -897,7 +884,7 @@ class PromotionStore:
             if current["enabled"] == enabled:
                 return {"changed": False, "version_id": None, "policy": current}
             with conn:
-                stamp = _now_iso()
+                stamp = now_iso()
                 conn.execute(
                     "UPDATE policy_current SET enabled = ?, updated_at = ? WHERE id = ?",
                     (1 if enabled else 0, stamp, wanted_id),
@@ -1012,7 +999,7 @@ class PromotionStore:
             if not isinstance(target_policies, list):
                 target_policies = []
             before = self._state_snapshot(conn)
-            stamp = _now_iso()
+            stamp = now_iso()
             with conn:
                 for mode in MODES:
                     source_persona = target_persona.get(mode) if isinstance(target_persona, dict) else None

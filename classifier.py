@@ -55,6 +55,7 @@ import math
 from dataclasses import dataclass
 
 import signals
+from textutil import squeeze
 
 CANDIDATE_TYPE = "candidate"
 """候选事件的 `type`（只追加）。A4 晋升读这批事件，信号事件本身不被改写。"""
@@ -545,11 +546,6 @@ def _warn(message: str) -> None:
     print(f"[classifier] {message}", flush=True)
 
 
-def _short(text: object, limit: int = 120) -> str:
-    """日志里的一行短文本（压缩空白 + 截断）。"""
-    return " ".join(str(text or "").split())[:limit]
-
-
 def _extract_json_array(text: str) -> list | None:
     """从模型回复里提取 JSON 数组；容忍前后缀/代码块，失败返回 None。"""
     raw = str(text or "").strip()
@@ -630,7 +626,7 @@ def _parse_candidates(
     """模型回复 → 候选；未知 facet / 坏置信度丢弃，重复 facet 保首个。"""
     items = _extract_json_array(text)
     if items is None:
-        _warn(f"分类响应不是 JSON 数组，返回空候选：{_short(text)!r}")
+        _warn(f"分类响应不是 JSON 数组，返回空候选：{squeeze(text, 120)!r}")
         return []
     candidates: list[Candidate] = []
     seen: set[str] = set()

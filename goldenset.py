@@ -29,6 +29,7 @@ import re
 from pathlib import Path
 
 import prompts
+from textutil import now_iso
 
 NO_LIST = "no_list"
 """期望行为：回答不含列表标记（golden 场景的唯一合法 `expected`）。"""
@@ -246,17 +247,6 @@ golden 双盲对比与用户故事 1 端到端都用 0：验收要证明的是**
 """
 
 
-def _now_iso() -> str:
-    """证据时间戳（+08:00，秒级；只进证据，不进编译文本）。"""
-    from datetime import datetime, timedelta, timezone
-
-    return (
-        datetime.now(timezone(timedelta(hours=8)))
-        .replace(microsecond=0)
-        .isoformat(timespec="seconds")
-    )
-
-
 def _filename_stamp() -> str:
     """证据文件名里的紧凑时间戳（+08:00）。"""
     from datetime import datetime, timedelta, timezone
@@ -302,7 +292,7 @@ def _record_signal_and_promote(
     """
     import signals
 
-    stamp = _now_iso()
+    stamp = now_iso()
     conversation = chats.create(mode="general")
     conversation_id = conversation["id"]
     chats.append_turns(
@@ -446,7 +436,7 @@ def run_real_golden(*, samples: int | None = None, evidence_dir=None) -> dict:
             if accepted is None and trial["green"]["summary"]["expected_met"]:
                 accepted = trial
     evidence = {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "kind": "golden-red-green",
         "provider": "deepseek",
         "model": getattr(provider, "model", None) or "unknown",
@@ -538,7 +528,7 @@ def run_user_story_1(*, evidence_dir=None) -> dict:
             event_store2.close()
             promotion2.close()
     evidence = {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "kind": "user-story-1",
         "provider": "deepseek",
         "model": getattr(provider, "model", None) or "unknown",
@@ -791,7 +781,7 @@ def _run_implicit_scenario(*, samples: int, evidence_dir, provider, scenario: st
     post_restart_hits = _hits(post_restart) if not is_length else 0
     post_restart_fresh_hits = _hits(post_restart_fresh) if not is_length else 0
     evidence: dict = {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "kind": scenario,
         "provider": "deepseek" if provider is None else type(provider).__name__,
         "model": getattr(real_provider, "model", None) or "unknown",
@@ -995,5 +985,3 @@ def _run_implicit_main(args) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-

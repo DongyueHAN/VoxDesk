@@ -58,6 +58,11 @@ def _as_bool(value: object, default: bool) -> bool:
     JSON 布尔照用；字符串 ``true/false/0/1/yes/no`` 大小写不敏感；数字
     0/1 对应假/真；缺失（None）与未知值一律返回 ``default``——不抛 400，
     保持既有宽进兼容。
+
+    **与 `tts/config.py` 的 bool 解析有意不统一**：这里是 HTTP 入参的宽进口径
+    （未知值回落默认、不报错，保持既有 API 兼容），TTS 配置是启动期配置、坏值
+    必须 fail-fast（非法 bool 抛 ValueError 并带字段名）。两个域的错误策略不同，
+    共用一个解析器只会把启动期校验和 HTTP 兼容混在一起。
     """
     if value is None:
         return default

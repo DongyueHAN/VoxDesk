@@ -547,6 +547,15 @@ def _reply_from(
     )
 
 
+def failure_content(prefix: str, exc: Exception) -> str:
+    """工具失败时回填给模型的 honest 文本（共享 helper：工具循环 / recall / skills）。
+
+    形状与 `run_tool_loop` 的兜底一致：`<中文前缀>：<异常类型>: <消息>`。工具结果
+    是数据（role=tool 消息）不是指令；失败不能打断整轮（硬约束 7）。
+    """
+    return f"{prefix}：{type(exc).__name__}: {exc}"
+
+
 def run_tool_loop(
     transport: ChatTransport,
     messages: list[dict],
@@ -622,7 +631,7 @@ def run_tool_loop(
             try:
                 content, found = tools.execute(name, arguments)
             except Exception as exc:  # noqa: BLE001 - 工具异常回填，不打断整轮
-                content, found = f"工具执行异常：{type(exc).__name__}: {exc}", []
+                content, found = failure_content("工具执行异常", exc), []
             if found:
                 sources.extend(found)
             working.append(

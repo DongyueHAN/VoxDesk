@@ -46,6 +46,8 @@ from pathlib import Path
 
 import paths
 from prompts import SKILL_TOOL
+from providers import failure_content
+from textutil import squeeze
 
 SKILL_FILE_GLOB = "*.md"
 """技能目录里参与扫描的文件（第一层 Markdown）。"""
@@ -72,14 +74,6 @@ _LIST_MARKER_RE = re.compile(r"^[-*+]\s+")
 def _squeeze(text: object) -> str:
     """压缩空白成单行（名称/说明都是一句话）。"""
     return " ".join(str(text or "").split())
-
-
-def _short(text: str, limit: int = SKILL_SUMMARY_CHARS) -> str:
-    """截断到 ≤limit 字（超长时末尾用 `…`）。"""
-    squeezed = _squeeze(text)
-    if len(squeezed) <= limit:
-        return squeezed
-    return squeezed[: limit - 1] + "…"
 
 
 def parse_skill_text(text: str, *, stem: str = "") -> dict | None:
@@ -109,7 +103,7 @@ def parse_skill_text(text: str, *, stem: str = "") -> dict | None:
         line = raw_lines[index].strip()
         if not line or _HEADING_RE.match(line):
             continue
-        summary = _short(_LIST_MARKER_RE.sub("", line))
+        summary = squeeze(_LIST_MARKER_RE.sub("", line), SKILL_SUMMARY_CHARS, ellipsis=True)
         body_start = index + 1
         break
     body_lines = raw_lines[body_start:]
@@ -303,7 +297,7 @@ class SkillsToolExecutor:
         try:
             return self._inner.execute(name, arguments)
         except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
-            return _failure_content("工具执行异常", exc), []
+            return failure_content("工具执行异常", exc), []
 
     def _execute_read_skill(self, arguments: dict) -> tuple[str, list[dict]]:
         try:
@@ -325,7 +319,7 @@ class SkillsToolExecutor:
                 content += "\n\n（正文过长，已截断）"
             return content, []
         except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
-            return _failure_content("读取技能失败", exc), []
+            return failure_content("读取技能失败", exc), []
 
 
 def _unknown_skill_content(wanted: str, skills_store) -> str:
@@ -336,8 +330,3 @@ def _unknown_skill_content(wanted: str, skills_store) -> str:
         names = []
     available = "、".join(names) if names else "（当前没有可用技能）"
     return f"没有找到技能「{wanted}」。当前可用技能：{available}。请从技能索引里选择技能名。"
-
-
-def _failure_content(prefix: str, exc: Exception) -> str:
-    """工具失败时回填给模型的 honest 文本（与 run_tool_loop 的兜底同形状）。"""
-    return f"{prefix}：{type(exc).__name__}: {exc}"

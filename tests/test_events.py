@@ -247,6 +247,22 @@ class AppendTests(StoreCase):
     def test_unknown_event_id_returns_none(self):
         self.assertIsNone(self.store.get_event(999))
 
+    def test_concurrent_appends_are_serialized(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def append(index: int) -> int:
+            return self.add_message(
+                f"并发 {index}", created_at=stamp(2026, 12, 1, 10, 0, index % 60)
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            ids = list(pool.map(append, range(24)))
+        self.assertEqual(len(set(ids)), 24)
+        timeline = self.store.timeline("c1")
+        self.assertEqual(len(timeline), 24)
+        self.assertEqual([m["seq"] for m in timeline], list(range(1, 25)))
+        self.assertEqual(self.store.stats()["messages"], 24)
+
 
 class RebuildTests(StoreCase):
     def test_rebuild_reproduces_timeline_and_search(self):

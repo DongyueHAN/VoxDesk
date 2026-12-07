@@ -19,6 +19,7 @@ import paths
 paths.install_sys_path()
 import numpy as np
 from auto_turn import TurnError, TurnManager
+from events import EventStore
 from providers import ASRError, NullOnlineASR, ProviderNotConfigured, Reply, SherpaASR
 import server
 from store import ConversationStore
@@ -166,7 +167,7 @@ class MainCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             with patch.object(paths, "OUT_DIR", base / "out"):
-                app = VoiceApp(llm_provider=LLM())
+                app = VoiceApp(llm_provider=LLM(), event_store=EventStore(base / "events.db"))
                 app.store = ConversationStore(base / "chats", base / "archive")
                 trace = dict(text="动作文字", audio_cutoff_ms=4032, speech_epoch=1)
                 result = app.chat(text="动作文字", source="mic", web=False, speak=False, turn_trace=trace)
@@ -177,6 +178,7 @@ class MainCompatibilityTests(unittest.TestCase):
                 user = app.store.get(result["conversation_id"])["messages"][-2]
                 self.assertNotIn("auto_turn", user)
                 self.assertFalse(hasattr(app, "_asr_lock"))
+                app.events().close()  # A1：事件旁路（临时库）
 
     def test_missing_online_capability_returns_http_503(self):
         # No recognizer/lock on this provider: only synchronous transcribe exists.

@@ -475,7 +475,11 @@ class GsvYamlTests(unittest.TestCase):
 
 
 class CompositionRootTests(unittest.TestCase):
-    """`server.app()` 组合根按配置构造引擎（不加载模型、不发网络请求）。"""
+    """`server.app()` 组合根按配置构造引擎（不加载模型、不发网络请求）。
+
+    组合根同时注入 A1 的事件库（SQLite）：测试把事件库/会话目录指到临时目录，
+    避免污染仓内 data/，用完 `app.events().close()` 释放连接。
+    """
 
     def test_app_builds_http_engine_from_injected_config(self) -> None:
         import server
@@ -487,10 +491,19 @@ class CompositionRootTests(unittest.TestCase):
             prompt_text=PROMPT_TEXT,
             timeout=8.0,
         )
-        with mock.patch.object(server, "load_config", return_value=cfg) as loader, \
-                mock.patch.object(server, "APP", None):
-            app = server.app()
-        loader.assert_called_once_with(server.paths.TTS_CONFIG)  # 默认读 data/tts_config.json
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "load_config", return_value=cfg
+            ) as loader, mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+                # 默认读 data/tts_config.json（paths.TTS_CONFIG）
+                loader.assert_called_once_with(server.paths.TTS_CONFIG)
+            app.events().close()
         engine = app.tts()
         self.assertIsInstance(engine, HttpEngine)
         self.assertEqual(engine.base_url, AUDIO_URL)
@@ -503,12 +516,20 @@ class CompositionRootTests(unittest.TestCase):
         import server
 
         with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
             config_path = write_config(
-                Path(tmp), {"engine": "sapi", "sapi_voice": "Huihui", "sapi_rate": -1}
+                base, {"engine": "sapi", "sapi_voice": "Huihui", "sapi_rate": -1}
             )
-            with mock.patch.object(server, "APP", None), \
-                    mock.patch.object(server.paths, "TTS_CONFIG", config_path):
-                engine = server.app().tts()
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server.paths, "TTS_CONFIG", config_path
+            ), mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+            app.events().close()
+        engine = app.tts()
         self.assertIsInstance(engine, SapiEngine)
         self.assertEqual(engine.voice, "Huihui")
         self.assertEqual(engine.rate, -1)
@@ -517,10 +538,18 @@ class CompositionRootTests(unittest.TestCase):
         import server
 
         with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "no-such-tts_config.json"
-            with mock.patch.object(server, "APP", None), \
-                    mock.patch.object(server.paths, "TTS_CONFIG", missing):
-                engine = server.app().tts()
+            base = Path(tmp)
+            missing = base / "no-such-tts_config.json"
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server.paths, "TTS_CONFIG", missing
+            ), mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+            app.events().close()
+        engine = app.tts()
         self.assertIsInstance(engine, HttpEngine)
         self.assertEqual(engine.base_url, "http://127.0.0.1:9880")
         self.assertFalse(engine.loaded)

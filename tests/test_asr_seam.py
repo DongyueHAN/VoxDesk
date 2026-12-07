@@ -391,23 +391,35 @@ class CompositionRootTests(unittest.TestCase):
         import server
 
         fake = FakeASR()
-        with mock.patch.object(server, "APP", None), mock.patch.object(
-            server, "make_engine", return_value=FakeTTS()
-        ), mock.patch.object(server, "SherpaASR", return_value=fake) as cls:
-            app = server.app()
-            cls.assert_called_once_with(server.paths.ASR_MODEL_DIR)
-            self.assertIs(app.asr(), fake)
-            self.assertEqual(fake.loads, 0)  # 构造不加载
-            self.assertFalse(app.status()["asr_loaded"])
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "make_engine", return_value=FakeTTS()
+            ), mock.patch.object(server, "SherpaASR", return_value=fake) as cls, mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+                cls.assert_called_once_with(server.paths.ASR_MODEL_DIR)
+                self.assertIs(app.asr(), fake)
+                self.assertEqual(fake.loads, 0)  # 构造不加载
+                self.assertFalse(app.status()["asr_loaded"])
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
     def test_missing_model_app_and_health_ok_failure_only_at_transcribe(self) -> None:
         import server
 
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "no-such-model-dir"
+            base = Path(tmp)
             with mock.patch.object(server, "APP", None), mock.patch.object(
                 server, "make_engine", return_value=FakeTTS()
-            ), mock.patch.object(server.paths, "ASR_MODEL_DIR", missing):
+            ), mock.patch.object(server.paths, "ASR_MODEL_DIR", missing), mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
                 app = server.app()  # 缺模型：构造不 raise
                 status = app.status()
                 self.assertTrue(status["ok"])
@@ -415,6 +427,7 @@ class CompositionRootTests(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     app.transcribe(PCM_1S)  # 加载失败只在首次识别
                 self.assertFalse(app.status()["asr_loaded"])
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 
 if __name__ == "__main__":

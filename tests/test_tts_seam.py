@@ -222,12 +222,21 @@ class CompositionRootTests(unittest.TestCase):
 
         fake = FakeTTS()
         cfg = TTSConfig(engine="http")
-        with mock.patch.object(server, "APP", None), mock.patch.object(
-            server, "load_config", return_value=cfg
-        ), mock.patch.object(server, "make_engine", return_value=fake) as factory:
-            app = server.app()
-            factory.assert_called_once_with(cfg.engine, config=cfg, warmup=False)
-            self.assertIs(app.tts(), fake)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "load_config", return_value=cfg
+            ), mock.patch.object(
+                server, "make_engine", return_value=fake
+            ) as factory, mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+                factory.assert_called_once_with(cfg.engine, config=cfg, warmup=False)
+                self.assertIs(app.tts(), fake)
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 
 class LoadedStatusTests(unittest.TestCase):

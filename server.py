@@ -21,6 +21,7 @@ OUT.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(ROOT))
 
+import events  # noqa: E402
 import paths  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
@@ -89,9 +90,27 @@ def app() -> voice_app.VoiceApp:
     对话。≤3 轮工具循环在共享实现 providers.run_tool_loop（写一次），
     adapter 只做单轮 transport。
     SearchTools（ToolExecutor adapter）构造不发网络请求。
+    事件库（A1）：构造 `EventStore` 并在这里做一次遗留 JSON 会话回填
+    （`migrate_legacy_store` 幂等，失败只打印警告、不阻塞启动），然后注入
+    `VoiceApp`——事件是聊天的旁路，组合根负责开库与 day-zero 迁移。
     """
     global APP
     if APP is None:
+        event_store = events.EventStore()
+        try:
+            migrated = event_store.migrate_legacy_store()
+            if migrated["appended"] or migrated["existing"] or migrated["errors"]:
+                print(
+                    f"[events] 遗留会话回填：{migrated['files']} 文件 / "
+                    f"{migrated['messages']} 消息，新增事件 {migrated['appended']}，"
+                    f"已存在 {migrated['existing']}，跳过 {len(migrated['errors'])} 项",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不阻塞启动
+            print(
+                f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
         config = load_config(paths.TTS_CONFIG)
         engine = make_engine(config.engine, config=config, warmup=False)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
@@ -103,7 +122,7 @@ def app() -> voice_app.VoiceApp:
         turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
-            turn_manager=turns,
+            turn_manager=turns, event_store=event_store,
         )
     return APP
 

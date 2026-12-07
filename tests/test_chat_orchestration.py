@@ -25,6 +25,7 @@ store 用临时目录（injectable paths，仿 test_kb / test_memory prior art�
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -576,6 +577,109 @@ class ImplicitCorrectionTests(OrchestrationCase):
             result = self.chat(text="别用列表", web=False)
         self.assertEqual(result["reply"], "默认回答")
         self.assertIn("隐式纠正信号记录失败", out.getvalue())
+
+
+class ImplicitThresholdTurnTests(OrchestrationCase):
+    """M1 用户故事 1 的轮次行为：轮 1/2 记信号，轮 3 起 system 前缀含新规则。
+
+    fake LLM 驱动（分类调用与回答调用共用一个 ScriptedLLM，分类调用是
+    max_tokens=400 的窄调用）；真实模型链路由 golden 证据覆盖。阈值与晋升语义
+    在 tests/test_promote.py::ImplicitThresholdTests 单测，这里只钉「轮次 + 前缀
+    注入 + 重启持久」的编排行为。
+    """
+
+    FORMAT_JSON = json.dumps(
+        [{"facet": "format",
+          "suggested_text": "格式：回答不要使用列表、编号或分条，改用自然段落。",
+          "confidence": 0.9}],
+        ensure_ascii=False,
+    )
+
+    def answer_call(self) -> dict:
+        """最近一次回答调用（分类窄调用 max_tokens=400，回答调用是默认 900）。"""
+        answers = [call for call in self.llm.calls if call["max_tokens"] == 900]
+        return answers[-1]
+
+    def system_prefix(self, call: dict) -> str:
+        return call["messages"][0]["content"]
+
+    def test_rule_applied_from_third_round_and_survives_restart(self):
+        # 轮 1：「别用列表」但还没有上一条回答 → 记信号 1（answer=null）。
+        first = self.chat(text="别用列表，给我三个建议", web=False)
+        cid = first["conversation_id"]
+        self.assertNotIn("【规约】", self.system_prefix(self.llm.calls[0]))
+        self.assertEqual(len(self.event_store.list_events("signal")), 1)
+
+        # 轮 2：分类信号 1（1 条 < 阈值 2）→ 本轮回复**仍无规则**；记信号 2。
+        self.llm.script = [
+            Reply(text=self.FORMAT_JSON, model="fake-model"),
+            Reply(text="1. 第一点\n2. 第二点", model="fake-model"),
+        ]
+        self.chat(conversation_id=cid, text="别用列表，再给我三个建议", web=False)
+        self.assertNotIn("【规约】", self.system_prefix(self.answer_call()))
+        self.assertEqual(len(self.event_store.list_events("signal")), 2)
+
+        # 轮 3：开头晋升（信号 1+2 同 facet 达阈值）→ 本轮 system 前缀含新规则。
+        self.llm.script = [
+            Reply(text=self.FORMAT_JSON, model="fake-model"),
+            Reply(text="建议固定作息，白天多运动，睡前少看手机。", model="fake-model"),
+        ]
+        third = self.chat(conversation_id=cid, text="再给我三个建议", web=False)
+        prefix = self.system_prefix(self.answer_call())
+        self.assertIn("【规约】", prefix)
+        self.assertIn("格式：回答不要使用列表、编号或分条，改用自然段落。", prefix)
+        self.assertNotIn("【规约】", third["reply"])  # 规则只进 system，不进回答正文
+        self.assertEqual(len(self.promotion.list_versions()), 2)  # initial + 阈值晋升
+
+        # 模拟重启：同一条 SQLite 重新打开 + 新 VoiceApp（同一会话存储）。
+        db = Path(self._tmp.name) / "events.db"
+        self.promotion.close()
+        self.event_store.close()
+        event_store2 = events.EventStore(db)
+        promotion2 = promote.PromotionStore(db)
+        try:
+            llm2 = ScriptedLLM(script=[Reply(text="简短回答。", model="fake-model")])
+            app2 = voice_app.VoiceApp(
+                llm_provider=llm2,
+                event_store=event_store2,
+                promotion=promotion2,
+            )
+            app2.store = self.app.store
+            app2.chat(conversation_id=cid, text="再给我一个建议", web=False, speak=False)
+        finally:
+            promotion2.close()
+            event_store2.close()
+        self.assertEqual(len(llm2.calls), 1)  # 无 pending：不调分类模型
+        self.assertIn("【规约】", llm2.calls[0]["messages"][0]["content"])
+        self.assertIn(
+            "格式：回答不要使用列表、编号或分条，改用自然段落。",
+            llm2.calls[0]["messages"][0]["content"],
+        )
+
+    def test_no_pending_implicit_signals_does_not_call_the_model_extra(self):
+        self.chat(text="你好", web=False)
+        self.assertEqual(len(self.llm.calls), 1)  # 只有回答调用，无分类调用
+        self.assertEqual(self.event_store.list_events("signal"), [])
+
+    def test_implicit_promotion_failure_does_not_break_chat(self):
+        class BrokenPromotion:
+            def promote(self, *args, **kwargs):
+                raise RuntimeError("晋升库坏了")
+
+        app = voice_app.VoiceApp(
+            llm_provider=ScriptedLLM(script=[Reply(text="照常回答")]),
+            event_store=self.event_store,
+            promotion=BrokenPromotion(),
+        )
+        app.store = self.app.store
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        out = StringIO()
+        with redirect_stdout(out):
+            result = app.chat(text="别用列表", web=False, speak=False)
+        self.assertEqual(result["reply"], "照常回答")
+        self.assertIn("隐式阈值晋升失败", out.getvalue())
 
 
 class ContractTests(OrchestrationCase):

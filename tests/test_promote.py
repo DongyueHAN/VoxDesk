@@ -831,17 +831,26 @@ class ContextBoundaryTests(unittest.TestCase):
         result = self.app.chat(conversation_id=conversation_id, text="你好",
                                web=False, speak=False)
         self.assertEqual(result["reply"], "回答")
-        self.assertEqual([call["reason"] for call in self.promotion.calls], ["context_window"])
-        call = self.promotion.calls[0]
+        # 每轮开头先做隐式阈值判断（ADR-0002「判断器认定」；无候选=纯本地检查），
+        # 历史达到 80% 后再触发 context_window 边界。
+        self.assertEqual(
+            [call["reason"] for call in self.promotion.calls],
+            ["implicit_threshold", "context_window"],
+        )
+        call = self.promotion.calls[-1]
         self.assertEqual(call["conversation_id"], conversation_id)
         self.assertEqual(call["mode"], "general")
         self.assertIs(call["store"], self.event_store)  # 与 A1 事件库同一实例
         self.assertIs(call["llm"], self.llm)
+        self.assertFalse(call.get("implicit_only"))  # 真正的上下文边界不限制候选
 
     def test_short_history_does_not_trigger_the_boundary(self) -> None:
         result = self.app.chat(text="你好", web=False, speak=False)
         self.assertEqual(result["reply"], "回答")
-        self.assertEqual(self.promotion.calls, [])
+        # 只有每轮开头的隐式阈值判断；没有 context_window 边界。
+        self.assertEqual(
+            [call["reason"] for call in self.promotion.calls], ["implicit_threshold"]
+        )
 
     def test_promotion_failure_does_not_break_the_reply(self) -> None:
         class BrokenPromotion:

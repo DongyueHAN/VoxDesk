@@ -329,6 +329,10 @@ class VoiceApp:
         )
         try:
             self.store.capacity_guard(conversation_id)
+            # ADR-0002「判断器认定」边界：聊天轮开始前尝试隐式阈值晋升。无 pending
+            # 隐式信号时是纯本地检查、不调模型；有 pending 时分类最多一次。
+            # 达到阈值的那一轮起 system 前缀含新规则（回复内容只因此改变）。
+            self._maybe_promote_implicit(conversation_id, mode)
             messages = self._build_messages(chat, mode=mode, text=text, web=web)
             reply, llm_ms = self._answer(messages, web=web)
         except Exception:
@@ -606,6 +610,40 @@ class VoiceApp:
                 response_id = message.get("response_id")
                 return index, response_id if isinstance(response_id, str) else None
         return -1, None
+
+    def _maybe_promote_implicit(self, conversation_id: str, mode: str) -> None:
+        """隐式阈值边界（ADR-0002「判断器认定」）：`_build_messages` 之前尝试晋升。
+
+        分类器把「用户直接在聊天里说别用列表」这类信号的 facet 当**猜的属性**
+        （`guessed=True`）；`promote(implicit_only=True)` 在**同一 facet 累计
+        2 条**后才应用，因此轮 1/2 记信号、轮 3 起 system 前缀才含新规则
+        （M1 用户故事 1）。`implicit_only` 保证普通显式候选仍只在归档/上下文
+        边界晋升（本钩子不提前动它们）。
+
+        无 pending 隐式信号时是**纯本地检查**、不调 LLM；有 pending 时分类
+        最多一次（分类后候选已存在，下轮不再调用）。晋升是旁路：失败只告警、
+        不影响回复。隐式阈值与版本库同文件（ADR-0001），重启后状态仍在。
+        """
+        try:
+            result = self.promotion().promote(
+                "implicit_threshold",
+                conversation_id=conversation_id,
+                store=self.events(),
+                llm=self.llm(),
+                mode=mode,
+                implicit_only=True,
+            )
+            if isinstance(result, dict) and result.get("changed"):
+                print(
+                    f"[voice_app] 隐式阈值晋升：版本 {result.get('version_id')}"
+                    f"（{result.get('reason')}）",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - 晋升是旁路，失败不影响回复
+            print(
+                f"[voice_app] 隐式阈值晋升失败（不影响回复）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
 
     def _record_implicit_signal(
         self, conversation_id: str, *, history: list[dict], text: str

@@ -25,6 +25,7 @@ paths.install_sys_path()
 
 from events import EventStore  # noqa: E402
 from llm import get_api_key  # noqa: E402
+from promote import PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
     ASRProvider,
@@ -43,6 +44,15 @@ from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体
 MAX_TEXT_CHARS = 4000
 HISTORY_MESSAGES = 20
 HISTORY_CHARS = 12000
+
+CONTEXT_WINDOW_CHARS = 15000
+"""模型上下文窗口的字符预算（粗略字符近似，A4 会话边界用）。"""
+
+CONTEXT_PROMOTE_CHARS = 12000
+"""历史占到模型窗口 80% 的晋升边界（ADR-0002；15000 × 80% = 12000）。"""
+
+CONTEXT_PROMOTE_STEP_CHARS = 1000
+"""同一会话越过边界后，再增长这么多字符才再次触发晋升（防每轮重复边界）。"""
 
 
 def clean_for_tts(text: str) -> str:
@@ -72,6 +82,7 @@ class VoiceApp:
         turn_manager: TurnManager | None = None,
         event_store: EventStore | None = None,
         recall_mode: str | None = None,
+        promotion: PromotionStore | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -100,6 +111,11 @@ class VoiceApp:
         `VOXDESK_RECALL_MODE`（未知值回落 tool）。工具可用性边界保持原样：
         现有 `_answer` 只在 `web=True` 时传 tools，**recall 工具随 web 开关**
         （M1 默认 web=true）；inject 是本地检索，不受 web 开关影响。
+        可选 promotion（A4）由组合根注入 `PromotionStore`（与事件库同一
+        SQLite 文件）；未注入时首次边界才懒创建，且路径优先取注入的事件库
+        路径（测试可注入临时路径，不写仓库 data/）。构造本身不建库不写盘。
+        上下文 80% 边界在 `chat` 落库后检查（`_maybe_promote_context`），
+        晋升失败只告警、不影响回复；晋升只发生在边界，不在对话中途改状态。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -109,6 +125,9 @@ class VoiceApp:
         self._tts: TTSEngine | None = tts_engine
         self._event_store: EventStore | None = event_store
         self._recall_mode = resolve_recall_mode(recall_mode)
+        self._promotion: PromotionStore | None = promotion
+        self._context_promote_marks: dict[str, int] = {}
+        self._context_promote_lock = threading.Lock()
         self._tts_lock = threading.Lock()
         self.turns = turn_manager
 
@@ -195,6 +214,25 @@ class VoiceApp:
             self._event_store = EventStore()
         return self._event_store
 
+    def promotion(self) -> PromotionStore:
+        """晋升与版本（A4）：组合根注入的 `PromotionStore`；未注入时懒创建。
+
+        路径优先取 A1 事件库的 `db_path`（ADR-0001：同一个 SQLite 文件），
+        事件库未注入时构造默认 `EventStore` 取路径（不写库）。构造不打开
+        连接；只有会话边界晋升/用户操作才建表。
+        """
+        if self._promotion is None:
+            db_path = None
+            try:
+                db_path = getattr(self.events(), "db_path", None)
+            except Exception as exc:  # noqa: BLE001 - 路径推断失败退回默认路径
+                print(
+                    f"[voice_app] 晋升库路径推断失败（用默认路径）：{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+            self._promotion = PromotionStore(db_path)
+        return self._promotion
+
     # ------------------------------------------------------------------ ASR
 
     def transcribe(self, raw: bytes) -> dict:
@@ -265,6 +303,10 @@ class VoiceApp:
             llm_ms=llm_ms,
             emotion=emotion,
             speak=speak,
+        )
+        self._maybe_promote_context(
+            conversation_id, mode, stored=chat.get("messages") or [],
+            text=text, reply_text=reply.text,
         )
         audio, tts_ms, tts_error = self._speak(reply.text, speak=speak)
         return self._assemble(
@@ -445,6 +487,60 @@ class VoiceApp:
                     f"[voice_app] 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",
                     flush=True,
                 )
+
+    @staticmethod
+    def _history_chars(messages: list[dict]) -> int:
+        """会话历史总字符数（草稿估算：user/assistant 正文长度）。"""
+        total = 0
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            total += len(str(message.get("text") or ""))
+        return total
+
+    def _maybe_promote_context(
+        self,
+        conversation_id: str,
+        mode: str,
+        *,
+        stored: list[dict],
+        text: str,
+        reply_text: str,
+    ) -> None:
+        """上下文 80% 边界（ADR-0002）：晋升失败只告警，不影响本轮回复。
+
+        历史总字符（落库后的全部消息）达到 `CONTEXT_PROMOTE_CHARS` 时调用
+        `promote(reason="context_window")`。同一会话在同一水位只触发一次，
+        之后历史再涨 `CONTEXT_PROMOTE_STEP_CHARS` 才再次触发——避免越过边界
+        后每轮都重复分类（无新候选时 promote 本身是纯本地检查，不调 LLM）。
+        """
+        try:
+            history_chars = self._history_chars(stored) + len(text) + len(str(reply_text or ""))
+            if history_chars < CONTEXT_PROMOTE_CHARS:
+                return
+            with self._context_promote_lock:
+                last = self._context_promote_marks.get(conversation_id)
+                if last is not None and history_chars - last < CONTEXT_PROMOTE_STEP_CHARS:
+                    return
+                self._context_promote_marks[conversation_id] = history_chars
+            result = self.promotion().promote(
+                "context_window",
+                conversation_id=conversation_id,
+                store=self.events(),
+                llm=self.llm(),
+                mode=mode,
+            )
+            if isinstance(result, dict) and result.get("changed"):
+                print(
+                    f"[voice_app] 上下文边界晋升：版本 {result.get('version_id')}"
+                    f"（{result.get('reason')}）",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - 晋升是旁路，失败不影响回复
+            print(
+                f"[voice_app] 上下文边界晋升失败（不影响回复）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
 
     def _speak(self, text: str, *, speak: bool) -> tuple[str | None, float, str | None]:
         """可选 TTS：失败不丢文字，错误进 tts_error。返回 (wav 名, 耗时 ms, 错误)。"""

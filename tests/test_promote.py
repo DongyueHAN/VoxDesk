@@ -693,5 +693,138 @@ class ThreadSafetyTests(PromotionCase):
         self.assertEqual(len(self.promotion.list_versions()), 2)
         self.assertEqual(len(self.promotion.compile_snapshot("general")["policies"]), 1)
 
+
+# ------------------------------------------------------------------ 边界钩子
+
+
+class RecordingPromotion:
+    """VoiceApp 注入用：只记录边界调用，验证钩子条件（不碰数据库）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def promote(self, reason: str, **kwargs) -> dict:
+        self.calls.append({"reason": reason, **kwargs})
+        return {"changed": False}
+
+
+class ContextBoundaryTests(unittest.TestCase):
+    """ADR-0002：历史占到模型窗口 80% 的会话边界（voice_app.chat 钩子）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.event_store = EventStore(self.base / "events.db")
+        self.addCleanup(self.event_store.close)
+        self.chats = store.ConversationStore(self.base / "chats", self.base / "archive")
+        self.llm = FakeLLM(text="回答")
+        self.promotion = RecordingPromotion()
+        self.app = voice_app.VoiceApp(
+            llm_provider=self.llm,
+            event_store=self.event_store,
+            promotion=self.promotion,
+        )
+        self.app.store = self.chats
+
+    def test_long_history_triggers_the_context_window_boundary(self) -> None:
+        conversation = self.chats.create(mode="general")
+        conversation_id = conversation["id"]
+        long_text = "长" * voice_app.CONTEXT_PROMOTE_CHARS
+        self.chats.append_turns(
+            conversation_id,
+            {"role": "user", "text": long_text, "created_at": STAMP},
+            {"role": "assistant", "text": "长回答", "created_at": STAMP},
+        )
+        result = self.app.chat(conversation_id=conversation_id, text="你好",
+                               web=False, speak=False)
+        self.assertEqual(result["reply"], "回答")
+        self.assertEqual([call["reason"] for call in self.promotion.calls], ["context_window"])
+        call = self.promotion.calls[0]
+        self.assertEqual(call["conversation_id"], conversation_id)
+        self.assertEqual(call["mode"], "general")
+        self.assertIs(call["store"], self.event_store)  # 与 A1 事件库同一实例
+        self.assertIs(call["llm"], self.llm)
+
+    def test_short_history_does_not_trigger_the_boundary(self) -> None:
+        result = self.app.chat(text="你好", web=False, speak=False)
+        self.assertEqual(result["reply"], "回答")
+        self.assertEqual(self.promotion.calls, [])
+
+    def test_promotion_failure_does_not_break_the_reply(self) -> None:
+        class BrokenPromotion:
+            def promote(self, *args, **kwargs):
+                raise RuntimeError("晋升库坏了")
+
+        app = voice_app.VoiceApp(
+            llm_provider=FakeLLM(text="照常回答"),
+            event_store=self.event_store,
+            promotion=BrokenPromotion(),
+        )
+        app.store = self.chats
+        conversation = self.chats.create(mode="general")
+        self.chats.append_turns(
+            conversation["id"],
+            {"role": "user", "text": "长" * voice_app.CONTEXT_PROMOTE_CHARS, "created_at": STAMP},
+            {"role": "assistant", "text": "长回答", "created_at": STAMP},
+        )
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        out = StringIO()
+        with redirect_stdout(out):
+            result = app.chat(conversation_id=conversation["id"], text="你好",
+                              web=False, speak=False)
+        self.assertEqual(result["reply"], "照常回答")
+        self.assertIn("晋升失败", out.getvalue())
+
+    def test_long_history_without_signals_produces_no_version(self) -> None:
+        promotion = promote.PromotionStore(self.base / "events.db")
+        self.addCleanup(promotion.close)
+        app = voice_app.VoiceApp(
+            llm_provider=FakeLLM(text="回答"),
+            event_store=self.event_store,
+            promotion=promotion,
+        )
+        app.store = self.chats
+        conversation = self.chats.create(mode="general")
+        self.chats.append_turns(
+            conversation["id"],
+            {"role": "user", "text": "长" * voice_app.CONTEXT_PROMOTE_CHARS, "created_at": STAMP},
+            {"role": "assistant", "text": "长回答", "created_at": STAMP},
+        )
+        # 无未晋升候选：边界晋升是纯本地检查（不调模型）、不追加版本、不抛。
+        result = app.chat(conversation_id=conversation["id"], text="你好",
+                          web=False, speak=False)
+        self.assertEqual(result["reply"], "回答")
+        self.assertEqual(promotion.list_versions(), [])
+
+    def test_real_promotion_produces_a_version_at_the_context_boundary(self) -> None:
+        promotion = promote.PromotionStore(self.base / "events.db")
+        self.addCleanup(promotion.close)
+        app = voice_app.VoiceApp(
+            llm_provider=FakeLLM(text="回答"),
+            event_store=self.event_store,
+            promotion=promotion,
+        )
+        app.store = self.chats
+        conversation = self.chats.create(mode="general")
+        conversation_id = conversation["id"]
+        self.chats.append_turns(
+            conversation_id,
+            {"role": "user", "text": "长" * voice_app.CONTEXT_PROMOTE_CHARS, "created_at": STAMP},
+            {"role": "assistant", "text": "长回答", "created_at": STAMP},
+        )
+        signals.record_signal(self.event_store, self.chats, signal_type="dislike",
+                              conversation_id=conversation_id, response_index=1,
+                              facets=["format"], text="别用列表")
+        result = app.chat(conversation_id=conversation_id, text="你好", web=False, speak=False)
+        self.assertEqual(result["reply"], "回答")
+        versions = promotion.list_versions()
+        self.assertEqual(len(versions), 2)  # 初始基线 + 一次晋升
+        self.assertEqual(versions[0]["reason"], "context_window")
+        self.assertEqual(versions[-1]["reason"], promote.REASON_INITIAL)
+        self.assertIn("别用列表", promotion.compile_current("general"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -404,8 +404,3 @@ class RecallToolExecutor:
             return format_hits(result), []
         except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
             return failure_content("回忆检索失败", exc), []
-
-
-def _failure_content(prefix: str, exc: Exception) -> str:
-    """工具失败时回填给模型的 honest 文本（与 run_tool_loop 的兜底同形状）。"""
-    return f"{prefix}：{type(exc).__name__}: {exc}"

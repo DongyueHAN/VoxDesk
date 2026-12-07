@@ -857,7 +857,12 @@ async function showHealth() {
   try {
     const h = await api("/api/health");
     const store = h.store || {};
-    toast(`ASR ${h.asr_loaded ? "✓" : "…"} · TTS ${h.tts_loaded ? "✓" : "…"} · 模型 ${h.model || h.default_model} · 会话 ${store.active || 0}/${(store.limits || {}).active || 30}`);
+    // B3：TTS 活跃引擎与降级标记（缺这些字段的旧后端按未知/未降级显示）。
+    const engine = h.tts_engine === "http" ? "GSV"
+      : h.tts_engine === "sapi" ? "系统音色"
+      : h.tts_engine === "piper" ? "Piper" : "未知";
+    const ttsState = h.tts_degraded ? "降级" : (h.tts_loaded ? "✓" : "…");
+    toast(`ASR ${h.asr_loaded ? "✓" : "…"} · TTS ${ttsState} · ${engine} · 模型 ${h.model || h.default_model} · 会话 ${store.active || 0}/${(store.limits || {}).active || 30}`);
   } catch (err) { toast(`服务不可用：${err.message}`, true); }
 }
 

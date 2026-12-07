@@ -50,6 +50,7 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 - **Seam 2：分类器**。给定信号事件，断言产出的候选（LLM 用假实现）。
 - **Seam 3：晋升**。给定候选与边界事件，断言 `current` 与版本记录的变化。
 - **Golden set**：固定输入 + 期望行为，跑真实模型。无 key 时明确登记为"未验证"，不伪造。
+- Golden set 含封存的用户真实纠正；晋升验收做带/不带注入双盲对比，结果如实登记。封存考题存 `data/`（gitignored），不进 git。
 - 现有测试全程保持绿。
 
 ## Out of scope

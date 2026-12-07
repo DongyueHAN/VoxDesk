@@ -65,8 +65,10 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 
 ## 许可
 
-- 本仓库包含从 **VoxDesk** 合并的 `audio/`、`tts/` 代码；上游采用 **GPL-3.0**，
-  因此这部分及整体分发需遵守 GPL-3.0；仓库根目录保留上游 `LICENSE`。
+- 本仓库采用 **GPL-3.0**，依据是依赖链（2026-12-07 核实）：`piper-tts>=1.8.0` 解析到
+  GPL-3.0-or-later 血统（[PyPI 官方元数据](https://pypi.org/pypi/piper-tts/json)，homepage 指向
+  OHF-voice/piper1-gpl）；`tts/src/voxdesk_tts/engine.py` 实际 import piper；打包分发附带该 GPL 库
+  即构成分发衍生作品，整体须遵守 GPL-3.0。仓库根目录 `LICENSE` 为 GPLv3 全文。
 - **Piper** 采用 GPL-3.0（传染全仓）；使用/再分发 `tts/` 时需保留其版权与许可声明。
 - `sherpa-onnx`、Paraformer、Silero VAD 等依赖和模型权重遵循各自上游许可证；
   模型文件不随本仓库分发。**音色 / 权重许可逐模型核对，仓库级 LICENSE 不算数。**

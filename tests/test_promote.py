@@ -22,7 +22,6 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import timedelta, timezone
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -42,7 +41,6 @@ import voice_app  # noqa: E402
 from events import EventStore  # noqa: E402
 from providers import Reply  # noqa: E402
 
-TZ = timezone(timedelta(hours=8))
 STAMP = "2026-12-01T10:00:00+0800"
 
 
@@ -825,6 +823,240 @@ class ContextBoundaryTests(unittest.TestCase):
         self.assertEqual(versions[0]["reason"], "context_window")
         self.assertEqual(versions[-1]["reason"], promote.REASON_INITIAL)
         self.assertIn("别用列表", promotion.compile_current("general"))
+
+
+# ------------------------------------------------------------ HTTP 用户路由
+
+
+class HttpCase(unittest.TestCase):
+    """起端口 0 的本地 handler（仿 test_signals 的 HttpCase），收尾关线程。"""
+
+    def start_httpd(self) -> None:
+        import server
+
+        handler = type("QuietHandler", (server.Handler,), {"log_message": lambda *a: None})
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_httpd)
+
+    def _stop_httpd(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(2)
+
+    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        connection = HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
+        try:
+            raw = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers = {"Content-Type": "application/json"} if raw is not None else {}
+            connection.request(method, path, raw, headers)
+            response = connection.getresponse()
+            data = response.read()
+            try:
+                parsed = json.loads(data.decode("utf-8")) if data else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = {}
+            return response.status, parsed
+        finally:
+            connection.close()
+
+
+class PromotionHttpCase(HttpCase):
+    """HTTP 集成：临时组合根（VoiceApp + 临时 events/promotion/chats）。"""
+
+    def setUp(self) -> None:
+        import server
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.event_store = EventStore(base / "events.db")
+        self.addCleanup(self.event_store.close)
+        self.promotion = promote.PromotionStore(base / "events.db")
+        self.addCleanup(self.promotion.close)
+        self.chats = store.ConversationStore(base / "chats", base / "archive")
+        self.app = voice_app.VoiceApp(
+            llm_provider=FakeLLM(text="回答"),
+            event_store=self.event_store,
+            promotion=self.promotion,
+        )
+        self.app.store = self.chats
+        old_app = server.APP
+        server.APP = self.app
+        self.addCleanup(setattr, server, "APP", old_app)
+        self.start_httpd()
+
+    def chat(self, text: str = "给我一个列表", **kwargs) -> dict:
+        body = {"text": text, "speak": False, "web": False}
+        body.update(kwargs)
+        status, data = self.request("POST", "/api/chat", body)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def signal(self, conversation_id: str, **body) -> dict:
+        body.setdefault("signal_type", "dislike")
+        body.setdefault("conversation_id", conversation_id)
+        body.setdefault("response_index", 1)
+        status, data = self.request("POST", "/api/signals", body)
+        self.assertEqual(status, 200, data)
+        return data
+
+
+class ArchiveBoundaryHttpTests(PromotionHttpCase):
+    """归档边界：archive 成功后晋升；晋升失败不影响归档（ADR-0002）。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.conversation = self.chat()
+        self.conversation_id = self.conversation["conversation_id"]
+        self.signal(self.conversation_id, facets=["format"], text="别用列表")
+
+    def test_archive_promotes_and_versions_appear(self) -> None:
+        status, data = self.request(
+            "POST", f"/api/chats/{self.conversation_id}/archive"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["id"], self.conversation_id)
+        versions = self.promotion.list_versions()
+        self.assertEqual([version["reason"] for version in versions],
+                         ["archive", "initial"])
+        self.assertEqual(versions[0]["conversation_id"], self.conversation_id)
+        self.assertIn("别用列表", self.promotion.compile_current("general"))
+
+        status, current = self.request("GET", "/api/current")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(current["policies"]), 1)
+        self.assertIn("别用列表", current["policies"][0]["text"])
+        self.assertEqual(current["current_version_id"], versions[0]["id"])
+
+    def test_promotion_failure_does_not_fail_archive(self) -> None:
+        import server
+
+        class BrokenPromotion:
+            def promote(self, *args, **kwargs):
+                raise RuntimeError("晋升库坏了")
+
+        self.app._promotion = BrokenPromotion()  # noqa: SLF001 - 模拟晋升失败
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        out = StringIO()
+        with redirect_stdout(out):
+            status, data = self.request(
+                "POST", f"/api/chats/{self.conversation_id}/archive"
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["id"], self.conversation_id)
+        self.assertIn("晋升失败", out.getvalue())
+        archived = self.chats.get(self.conversation_id, archived=True)
+        self.assertEqual(len(archived["messages"]), 2)
+        self.assertEqual(self.promotion.list_versions(), [])  # 没有写入版本
+
+    def test_archive_of_unknown_chat_stays_404(self) -> None:
+        status, data = self.request("POST", f"/api/chats/{'f' * 32}/archive")
+        self.assertEqual(status, 404)
+        self.assertEqual(data.get("type"), "ChatNotFound")
+
+
+class VersionApiHttpTests(PromotionHttpCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.conversation = self.chat()
+        self.conversation_id = self.conversation["conversation_id"]
+        self.signal(self.conversation_id, facets=["format"], text="别用列表")
+        result = self.promotion.promote(
+            "archive", conversation_id=self.conversation_id,
+            store=self.event_store, llm=ForbiddenLLM(),
+        )
+        self.promoted = result
+        self.policy_id = self.promotion.compile_snapshot("general")["policies"][0]["id"]
+
+    def test_versions_list_and_detail(self) -> None:
+        status, data = self.request("GET", "/api/versions")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["current_version_id"], self.promoted["version_id"])
+        self.assertEqual([version["reason"] for version in data["versions"]],
+                         ["archive", "initial"])
+        for version in data["versions"]:
+            self.assertLessEqual(len(version["summary"]), promote.VERSION_SUMMARY_CHARS)
+
+        status, detail = self.request("GET", f"/api/versions/{self.promoted['version_id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["id"], self.promoted["version_id"])
+        self.assertEqual(detail["reason"], "archive")
+        self.assertIn("snapshot", detail)
+        self.assertIn("diff", detail)
+
+    def test_unknown_or_malformed_version_is_404(self) -> None:
+        for path in ("/api/versions/999", "/api/versions/abc"):
+            with self.subTest(path=path):
+                status, data = self.request("GET", path)
+                self.assertEqual(status, 404)
+                self.assertIn("error", data)
+
+    def test_current_state(self) -> None:
+        status, data = self.request("GET", "/api/current")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(data), {"current_version_id", "persona", "policies", "compiled"})
+        self.assertEqual(data["persona"]["general"]["text"], prompts.GENERAL_PROMPT)
+        self.assertEqual(len(data["policies"]), 1)
+        self.assertTrue(data["policies"][0]["enabled"])
+        self.assertIn("别用列表", data["compiled"]["general"])
+
+    def test_rollback_to_previous_version_via_http(self) -> None:
+        status, data = self.request("POST", "/api/versions/rollback", {"version_id": None})
+        self.assertEqual(status, 200)
+        self.assertTrue(data["changed"])
+        self.assertEqual(data["restored_from"], 1)  # initial 基线
+        self.assertNotIn("别用列表", data["snapshot"]["text"])
+        status, current = self.request("GET", "/api/current")
+        self.assertEqual(status, 200)
+        self.assertEqual(current["policies"], [])
+        self.assertNotIn("【规约】", current["compiled"]["general"])
+
+    def test_rollback_validation_errors(self) -> None:
+        for body in ({"version_id": "1"}, {"version_id": True}, {"version_id": 1.5}):
+            with self.subTest(body=body):
+                status, _data = self.request("POST", "/api/versions/rollback", body)
+                self.assertEqual(status, 400)
+        status, data = self.request("POST", "/api/versions/rollback", {"version_id": 999})
+        self.assertEqual(status, 404)
+        self.assertEqual(data.get("type"), "UnknownVersionError")
+
+    def test_policy_toggle_via_http_changes_compile_immediately(self) -> None:
+        status, data = self.request(
+            "POST", f"/api/policies/{self.policy_id}/toggle", {"enabled": False}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(data["policy"]["enabled"])
+        self.assertEqual(data["version_id"], self.promotion.current_state()["current_version_id"])
+        status, current = self.request("GET", "/api/current")
+        self.assertNotIn("别用列表", current["compiled"]["general"])
+        self.assertEqual(len(self.promotion.list_versions()), 3)
+
+        status, data = self.request(
+            "POST", f"/api/policies/{self.policy_id}/toggle", {"enabled": True}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["policy"]["enabled"])
+        status, current = self.request("GET", "/api/current")
+        self.assertIn("别用列表", current["compiled"]["general"])
+
+    def test_policy_toggle_validation_and_unknown_policy(self) -> None:
+        for body in ({"enabled": "false"}, {"enabled": 0}, {}):
+            with self.subTest(body=body):
+                status, _data = self.request(
+                    "POST", f"/api/policies/{self.policy_id}/toggle", body
+                )
+                self.assertEqual(status, 400)
+        status, data = self.request(
+            "POST", "/api/policies/pol-missing/toggle", {"enabled": False}
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(data.get("type"), "UnknownPolicyError")
+
 
 if __name__ == "__main__":
     unittest.main()

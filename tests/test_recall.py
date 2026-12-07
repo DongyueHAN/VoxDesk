@@ -445,7 +445,11 @@ class InjectionTests(unittest.TestCase):
         first = self.chat("第一轮对话")
         self.chat("我上次说过喜欢吃什么", conversation_id=first["conversation_id"])
         messages = self.llm.calls[1]["messages"]
-        self.assertEqual(messages[0], {"role": "system", "content": prompts.system_prompt("general")})
+        # A5 计划内契约变更：首条 system 是编译前缀，默认状态 = 【Persona】+ 行为基线。
+        self.assertEqual(
+            messages[0],
+            {"role": "system", "content": "【Persona】\n" + prompts.system_prompt("general")},
+        )
         self.assertEqual(messages[1]["role"], "system")
         self.assertIn("相关回忆", messages[1]["content"])
         self.assertIn("火锅", messages[1]["content"])

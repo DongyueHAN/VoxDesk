@@ -11,6 +11,11 @@ contract 新增面：未注入 → Null fail-fast（ProviderNotConfigured）；
 模块级 setter（AvatarSink 范式）；voice_app 无具体模型 import；
 web=True 经真共享循环（DeepSeekLLM + ScriptedTransport + FakeTools）。
 
+A5（编译注入）**计划内契约变更**：首条 system 不再直接等于
+`prompts.system_prompt(mode)`，而是 `promotion.compile_current(mode)` 的稳定
+前缀（默认状态 = `【Persona】\n` + 原基线）。SetUp 注入临时 `PromotionStore`
+（同一临时 SQLite），系统断言随之改为编译文本。
+
 store 用临时目录（injectable paths，仿 test_kb / test_memory prior art），
 不接真模型、不发网络请求。
 
@@ -34,7 +39,8 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
 
 import avatar  # noqa: E402
 import events  # noqa: E402
-import prompts  # noqa: E402
+import paths  # noqa: E402
+import promote  # noqa: E402
 import providers  # noqa: E402
 import store  # noqa: E402
 import voice_app  # noqa: E402
@@ -200,6 +206,8 @@ class OrchestrationCase(unittest.TestCase):
         self.asr = FakeASR()
         self._patches = [
             mock.patch.object(voice_app.paths, "OUT_DIR", self.out),
+            # A5：system 首条是编译前缀；默认 path 落到临时库，避免懒建仓库 data/events.db。
+            mock.patch.object(paths, "EVENTS_DB", base / "events.db"),
             mock.patch.dict(os.environ, {}, clear=False),
         ]
         for p in self._patches:
@@ -207,12 +215,16 @@ class OrchestrationCase(unittest.TestCase):
         os.environ.pop("VOXDESK_AVATAR_DEBUG", None)
         # A1：事件库是聊天旁路，注入临时库 → 既有用例也不碰仓库 data/。
         self.event_store = events.EventStore(base / "events.db")
+        # A5：晋升库与事件库同一 SQLite 文件（ADR-0001）；默认状态编译文本 =
+        # `【Persona】\n + prompts 基线`，行为基线不漂。
+        self.promotion = promote.PromotionStore(base / "events.db")
         self.app = voice_app.VoiceApp(
             tts_engine=self.tts,
             asr_provider=self.asr,
             llm_provider=self.llm,
             tools=self.tools,
             event_store=self.event_store,
+            promotion=self.promotion,
         )
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
         self.frames: list = []
@@ -220,6 +232,7 @@ class OrchestrationCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         avatar.set_sink(avatar.NullAvatar())
+        self.promotion.close()
         self.event_store.close()
         for p in reversed(self._patches):
             p.stop()
@@ -260,7 +273,9 @@ class ResponseShapeTests(OrchestrationCase):
     def test_no_web_sends_closed_web_system_notice(self) -> None:
         self.chat(web=False)
         msgs = self.llm.calls[0]["messages"]
-        self.assertEqual(msgs[0], {"role": "system", "content": prompts.system_prompt("general")})
+        self.assertEqual(
+            msgs[0], {"role": "system", "content": self.promotion.compile_current("general")}
+        )
         self.assertEqual(msgs[1]["role"], "system")
         self.assertIn("联网工具已关闭", msgs[1]["content"])
         self.assertEqual(msgs[2], {"role": "user", "content": "你好"})
@@ -282,7 +297,9 @@ class ResponseShapeTests(OrchestrationCase):
         self.assertIs(call["tools"], self.tools)  # 注入的 ToolExecutor 原样过 seam
         self.assertEqual(call["max_rounds"], 3)
         msgs = call["messages"]
-        self.assertEqual(msgs[0], {"role": "system", "content": prompts.system_prompt("general")})
+        self.assertEqual(
+            msgs[0], {"role": "system", "content": self.promotion.compile_current("general")}
+        )
         self.assertEqual(msgs[-1], {"role": "user", "content": "你好"})
         self.assertEqual(len(msgs), 2)  # web=True 不加“联网关闭”提示
 
@@ -330,7 +347,8 @@ class ConversationTests(OrchestrationCase):
         first = self.chat(conversation_id=cid, mode="general", web=True, text="第一问")
         self.assertEqual(first["mode"], "companion")
         self.assertEqual(
-            self.llm.calls[0]["messages"][0]["content"], prompts.system_prompt("companion")
+            self.llm.calls[0]["messages"][0]["content"],
+            self.promotion.compile_current("companion"),
         )
         self.chat(conversation_id=cid, web=True, text="第二问")
         # 陪伴模式的 emotion 分类复用同一 complete 入口（tools=None），
@@ -340,7 +358,7 @@ class ConversationTests(OrchestrationCase):
         self.assertEqual(
             [(m["role"], m.get("content")) for m in msgs],
             [
-                ("system", prompts.system_prompt("companion")),
+                ("system", self.promotion.compile_current("companion")),
                 ("user", "第一问"),
                 ("assistant", "默认回答"),
                 ("user", "第二问"),
@@ -510,7 +528,9 @@ class ContractTests(OrchestrationCase):
         self.assertIsInstance(app.llm(), providers.NullLLM)
 
     def test_uninjected_providers_fail_fast_and_roll_back(self) -> None:
-        app = voice_app.VoiceApp()  # 不注入 → providers 模块 Null 默认
+        # A5：system 前缀来自注入的晋升库；这里只测 provider 注入面，
+        # 晋升/事件库仍用临时实例（不写仓库 data/、不泄漏 SQLite 连接）。
+        app = voice_app.VoiceApp(event_store=self.event_store, promotion=self.promotion)
         app.store = self.app.store
         with self.assertRaises(ProviderNotConfigured):
             app.chat(text="你好", web=False, speak=False)
@@ -525,7 +545,9 @@ class ContractTests(OrchestrationCase):
         original = providers.get_llm()
         try:
             providers.set_llm(scripted)
-            app = voice_app.VoiceApp(event_store=self.event_store)  # 构造器不注入 → 走模块 getter
+            app = voice_app.VoiceApp(  # 构造器不注入 LLM → 走模块 getter
+                event_store=self.event_store, promotion=self.promotion
+            )
             app.store = self.app.store
             result = app.chat(text="你好", web=False, speak=False)
             self.assertEqual(result["reply"], "模块注入回答")

@@ -570,6 +570,9 @@ class CompositionRootTests(unittest.TestCase):
                 with self.assertRaises(LLMError):
                     app.chat(text="你好", web=False, speak=False)  # 失败只在首次对话
                 self.assertEqual(list(app.store.active_dir.glob("*.json")), [])  # rollback
+                # A5：对话路径会读编译前缀 → 晋升库已在同一临时 SQLite 上打开连接，
+                # 测试收尾要关掉（Windows 上未关闭会锁住临时目录）。
+                app.promotion().close()
                 app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 

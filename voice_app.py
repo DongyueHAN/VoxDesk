@@ -25,7 +25,7 @@ paths.install_sys_path()
 
 from events import EventStore  # noqa: E402
 from llm import get_api_key  # noqa: E402
-from promote import PromotionStore  # noqa: E402
+from promote import PERSONA_SECTION, PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
     ASRProvider,
@@ -116,6 +116,9 @@ class VoiceApp:
         路径（测试可注入临时路径，不写仓库 data/）。构造本身不建库不写盘。
         上下文 80% 边界在 `chat` 落库后检查（`_maybe_promote_context`），
         晋升失败只告警、不影响回复；晋升只发生在边界，不在对话中途改状态。
+        A5 起 `_build_messages` 每轮把 `promotion().compile_current(会话 mode)`
+        作为 system **稳定前缀**（主链路；读失败回退基线并告警，见
+        `_system_prefix`），`mode` 映射到对应 Persona 卡。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -340,14 +343,46 @@ class VoiceApp:
         created_new = not chat.get("messages")
         return conversation_id, chat, mode, created_new
 
-    def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
-        """system 提示（+关网声明，+可选回忆注入）→ 截断历史 → 本轮用户消息。
+    def _system_prefix(self, mode: str) -> str:
+        """编译注入的 system 前缀（A5）：当前 Persona/Policy → 稳定文本。
 
+        正常路径**逐字**等于 `promotion().compile_current(mode)`（A4 编译：
+        技能索引 > 规约 > Persona；不含日期/随机/每轮变量，可命中厂商前缀
+        缓存——命中是软目标不是契约）。组合根注入的 `PromotionStore` 用作
+        长生命周期实例；未注入（测试/脚本）时用一次性连接读编译文本再关闭，
+        **不**在事件库上留长连接（Windows 会锁住临时目录，也避免读前缀就
+        常驻一个库句柄）。编译失败（库损坏 / 注入的 fake 没有该能力）时回退
+        行为基线 `【Persona】\\n + prompts.system_prompt(mode)` 并告警：聊天
+        是主链路，不因为读不到定制状态就整轮失败。
+        """
+        try:
+            if self._promotion is not None:
+                return self._promotion.compile_current(mode)
+            promotion = PromotionStore(self.events().db_path)
+            try:
+                return promotion.compile_current(mode)
+            finally:
+                promotion.close()
+        except Exception as exc:  # noqa: BLE001 - 注入是主链路，读不到就回退基线
+            print(
+                f"[voice_app] 编译注入失败（回退基线 Persona）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return f"{PERSONA_SECTION}\n{system_prompt(mode)}"
+
+    def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
+        """稳定前缀（编译注入的 Persona/Policy）→ 关网声明 → 回忆注入 → 历史 → 本轮用户。
+
+        A5：首条 system 是 `promotion().compile_current(mode)` 的**逐字稳定**
+        文本（默认状态 = `【Persona】\\n` + 原 `prompts.system_prompt(mode)`，
+        行为基线不漂）；每轮变化的东西（web 声明、回忆、历史、本轮 user）都
+        排在稳定前缀之后，以尽量命中厂商前缀缓存。`mode` 由会话决定，映射到
+        对应的 Persona 卡。
         `recall_mode == "inject"`（A6）时，在 system 之后、历史之前插一条
         「相关回忆」system 消息，内容来自 `recall(query=本轮用户 text)`；
         无命中不插。回忆是旁路：检索失败只告警，不改变回答/存储/TTS 行为。
         """
-        messages = [{"role": "system", "content": system_prompt(mode)}]
+        messages = [{"role": "system", "content": self._system_prefix(mode)}]
         if not web:
             messages.append(
                 {

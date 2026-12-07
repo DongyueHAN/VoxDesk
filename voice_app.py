@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 import avatar  # IF-10 形象驱动（旁路）
 import paths
 import providers
+import signals
 
 paths.install_sys_path()
 
@@ -352,6 +353,12 @@ class VoiceApp:
             emotion=emotion,
             speak=speak,
         )
+        # M1 用户故事 1：聊天消息里的隐式纠正（「别用列表」「太长了」）落一条
+        # learning 信号；**不改变本轮回复**（用户消息已落库后记录，定位到上一
+        # 条 assistant 回答）。阈值晋升在下一轮 _build_messages 之前发生。
+        self._record_implicit_signal(
+            conversation_id, history=chat.get("messages") or [], text=text
+        )
         self._maybe_promote_context(
             conversation_id, mode, stored=chat.get("messages") or [],
             text=text, reply_text=reply.text,
@@ -585,6 +592,54 @@ class VoiceApp:
                     f"[voice_app] 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",
                     flush=True,
                 )
+
+    @staticmethod
+    def _last_answer_locator(history: list[dict]) -> tuple[int, str | None]:
+        """历史里最后一条 assistant 回答的定位 `(messages 下标, response_id)`。
+
+        没有历史回答时返回 `(-1, None)`：隐式纠正仍可记录（用户在对下一次回答
+        预先提要求），只是 payload 的 `answer` 为 null。
+        """
+        for index in range(len(history) - 1, -1, -1):
+            message = history[index]
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                response_id = message.get("response_id")
+                return index, response_id if isinstance(response_id, str) else None
+        return -1, None
+
+    def _record_implicit_signal(
+        self, conversation_id: str, *, history: list[dict], text: str
+    ) -> None:
+        """聊天消息 → 隐式纠正信号（M1 用户故事 1；旁路，失败只告警）。
+
+        启发式命中后经 `signals.record_implicit_signal` 追加一条
+        `signal_type="implicit_correction"` 的 learning 事件，**不改变本轮
+        回复内容**（调用点在 `_persist` 之后）。回答定位取本轮开始前的最后
+        一条 assistant 消息；首轮没有回答时为 null。事件是旁路：任何失败都
+        不能影响聊天，所以这里兜住全部异常，只打印警告。
+        """
+        try:
+            correction = signals.detect_implicit_correction(text)
+            if correction is None:
+                return
+            index, response_id = self._last_answer_locator(history)
+            locator: dict = {}
+            if index >= 0:
+                locator["response_index"] = index
+            if response_id is not None:
+                locator["response_id"] = response_id
+            signals.record_implicit_signal(
+                self.events(),
+                self.store,
+                conversation_id=conversation_id,
+                text=correction,
+                **locator,
+            )
+        except Exception as exc:  # noqa: BLE001 - 信号是旁路，失败不影响聊天
+            print(
+                f"[voice_app] 隐式纠正信号记录失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
 
     @staticmethod
     def _history_chars(messages: list[dict]) -> int:

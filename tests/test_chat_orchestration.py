@@ -512,6 +512,72 @@ class SpeakTests(OrchestrationCase):
         self.assertEqual(self.tts.calls, [])
 
 
+class ImplicitCorrectionTests(OrchestrationCase):
+    """M1 用户故事 1：聊天消息里的隐式纠正 → learning 信号（不改本轮回复）。"""
+
+    def test_correction_message_records_learning_signal_after_persist(self):
+        first = self.chat(text="给我三个提高睡眠质量的建议", web=False)
+        conversation_id = first["conversation_id"]
+        second = self.chat(
+            conversation_id=conversation_id,
+            text="别用列表。再给我三个提高睡眠质量的建议。",
+            web=False,
+        )
+        # 隐式信号不改变本轮回复内容：仍是 fake LLM 的默认回答。
+        self.assertEqual(second["reply"], "默认回答")
+
+        signals = self.event_store.list_events("signal")
+        self.assertEqual(len(signals), 1)
+        event = signals[0]
+        self.assertEqual(event["conversation_id"], conversation_id)
+        payload = event["payload"]
+        self.assertEqual(payload["signal_type"], "implicit_correction")
+        self.assertEqual(payload["text"], "别用列表")
+        self.assertTrue(payload["learning"])
+        self.assertTrue(payload["needs_classification"])
+        self.assertTrue(payload["implicit"])
+        self.assertEqual(payload["facets"], [])
+        # 回答定位指向**前一条** assistant 回答（本轮回复落库后记录）。
+        self.assertEqual(payload["answer"]["response_index"], 1)
+        messages = self.app.store.get(conversation_id)["messages"]
+        self.assertEqual(messages[1]["role"], "assistant")
+        self.assertEqual(payload["answer"]["created_at"], messages[1]["created_at"])
+
+    def test_first_round_correction_records_signal_without_locator(self):
+        result = self.chat(text="别用列表，给我三个建议", web=False)
+        self.assertEqual(result["reply"], "默认回答")
+        signals = self.event_store.list_events("signal")
+        self.assertEqual(len(signals), 1)
+        self.assertIsNone(signals[0]["payload"]["answer"])
+
+    def test_non_correction_message_records_no_signal(self):
+        self.chat(text="你好", web=False)
+        self.chat(text="给我三个建议", web=False)
+        self.assertEqual(self.event_store.list_events("signal"), [])
+
+    def test_signal_failure_does_not_break_chat(self):
+        # 事件库坏掉时隐式信号是旁路：聊天照常，只打印告警。
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        class BrokenEvents:
+            def append_event(self, *args, **kwargs):
+                raise RuntimeError("事件库坏了")
+
+            def list_events(self, *args, **kwargs):
+                return []
+
+            def append_message(self, *args, **kwargs):
+                raise RuntimeError("事件库坏了")
+
+        out = StringIO()
+        self.app._event_store = BrokenEvents()  # noqa: SLF001 - 模拟旁路失败
+        with redirect_stdout(out):
+            result = self.chat(text="别用列表", web=False)
+        self.assertEqual(result["reply"], "默认回答")
+        self.assertIn("隐式纠正信号记录失败", out.getvalue())
+
+
 class ContractTests(OrchestrationCase):
     """ticket 05 contract：只依赖抽象；未注入 → Null fail-fast。"""
 

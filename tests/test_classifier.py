@@ -242,6 +242,206 @@ class ExplicitSignalTests(unittest.TestCase):
         self.assertIn("格式", candidates[0].suggested_text)
 
 
+class LlmClassificationTests(unittest.TestCase):
+    """无属性有文本：LLM 只猜「表达了哪个属性」（fake LLM，不真调模型）。"""
+
+    def classify(self, *, llm_text: str = "[]", text: str = "别用列表", snapshot=None,
+                 event_id: int = 3, llm_error: Exception | None = None):
+        llm = FakeLLM(llm_text, error=llm_error)
+        event = signal_event(event_id, facets=[], text=text)
+        return classifier.classify_signal(event, snapshot=snapshot, llm=llm), llm, event
+
+    def test_text_only_signal_guesses_format_and_routes_to_policy(self):
+        # 票面验收原话：一条「别用列表」的事件产出目标为 Policy 的候选。
+        candidates, llm, event = self.classify(
+            llm_text='[{"facet":"format","suggested_text":"不要使用列表","confidence":0.86}]'
+        )
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate.facet, "format")
+        self.assertEqual(candidate.target, "policy")
+        self.assertEqual(candidate.kind, "policy_candidate")
+        self.assertTrue(candidate.guessed)
+        self.assertAlmostEqual(candidate.confidence, 0.86)
+        self.assertEqual(candidate.suggested_text, "不要使用列表")
+        self.assertEqual(candidate.source_signal_event_id, 3)
+        self.assertEqual(candidate.signal_type, "dislike")
+        self.assertEqual(llm.call_count, 1)
+        # 窄调用用的消息就是公开构造函数产出的稳定前缀 + 尾部。
+        self.assertEqual(llm.calls[0], classifier.build_classify_messages(None, event))
+
+    def test_multiple_guessed_facets_become_multiple_candidates(self):
+        candidates, llm, _event = self.classify(
+            llm_text=json.dumps(
+                [
+                    {"facet": "length", "suggested_text": "回答再短一点", "confidence": 0.8},
+                    {"facet": "format", "suggested_text": "不要使用列表", "confidence": 0.7},
+                ],
+                ensure_ascii=False,
+            ),
+            text="太长了，别用列表",
+        )
+        self.assertEqual([c.facet for c in candidates], ["length", "format"])
+        self.assertEqual([c.target for c in candidates], ["policy", "policy"])
+        self.assertTrue(all(c.guessed for c in candidates))
+        self.assertEqual(llm.call_count, 1)
+
+    def test_unknown_facet_is_dropped_and_known_ones_kept(self):
+        candidates, _llm, _event = self.classify(
+            llm_text=json.dumps(
+                [
+                    {"facet": "loudness", "suggested_text": "x", "confidence": 0.9},
+                    {"facet": "length", "suggested_text": "短一点", "confidence": 0.6},
+                ],
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual([c.facet for c in candidates], ["length"])
+
+    def test_duplicate_facets_are_deduped_keeping_the_first(self):
+        candidates, _llm, _event = self.classify(
+            llm_text=json.dumps(
+                [
+                    {"facet": "format", "suggested_text": "第一次", "confidence": 0.5},
+                    {"facet": "format", "suggested_text": "第二次", "confidence": 0.9},
+                ],
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].suggested_text, "第一次")
+
+    def test_confidence_is_clamped_to_unit_interval(self):
+        candidates, _llm, _event = self.classify(
+            llm_text=json.dumps(
+                [
+                    {"facet": "length", "suggested_text": "短一点", "confidence": 1.7},
+                    {"facet": "format", "suggested_text": "别用列表", "confidence": -0.5},
+                ],
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual([c.confidence for c in candidates], [1.0, 0.0])
+
+    def test_invalid_confidence_drops_that_item(self):
+        candidates, _llm, _event = self.classify(
+            llm_text=json.dumps(
+                [
+                    {"facet": "length", "suggested_text": "短一点", "confidence": "很高"},
+                    {"facet": "format", "suggested_text": "别用列表", "confidence": 0.7},
+                ],
+                ensure_ascii=False,
+            )
+        )
+        self.assertEqual([c.facet for c in candidates], ["format"])
+
+    def test_missing_suggested_text_falls_back_to_the_facet_template(self):
+        candidates, _llm, _event = self.classify(
+            llm_text='[{"facet": "format", "confidence": 0.6}]'
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertIn("格式", candidates[0].suggested_text)
+        self.assertIn("别用列表", candidates[0].suggested_text)
+
+    def test_json_array_wrapped_in_prose_or_code_fence_is_still_parsed(self):
+        wrapped = (
+            "分类结果如下：\n```json\n"
+            '[{"facet": "format", "suggested_text": "不要使用列表", "confidence": 0.9}]\n'
+            "```\n以上。"
+        )
+        candidates, _llm, _event = self.classify(llm_text=wrapped)
+        self.assertEqual([c.facet for c in candidates], ["format"])
+
+    def test_bad_empty_and_non_array_responses_return_no_candidates(self):
+        for llm_text in ("这不是 JSON", "", '{"facet": "format"}', "[{坏项", "[]"):
+            with self.subTest(llm_text=llm_text):
+                candidates, _llm, _event = self.classify(llm_text=llm_text)
+                self.assertEqual(candidates, [])
+
+    def test_llm_exception_does_not_raise_through(self):
+        candidates, llm, _event = self.classify(llm_error=RuntimeError("模型挂了"))
+        self.assertEqual(candidates, [])
+        self.assertEqual(llm.call_count, 1)
+
+    def test_default_llm_comes_from_the_providers_seam(self):
+        import providers
+
+        fake = FakeLLM(
+            '[{"facet": "format", "suggested_text": "不要使用列表", "confidence": 0.8}]'
+        )
+        previous = providers.get_llm()
+        providers.set_llm(fake)
+        self.addCleanup(providers.set_llm, previous)
+        candidates = classifier.classify_signal(
+            signal_event(facets=[], text="别用列表"), llm=None
+        )
+        self.assertEqual([c.facet for c in candidates], ["format"])
+        self.assertEqual(fake.call_count, 1)
+
+    def test_snapshot_reaches_the_llm_prefix(self):
+        snapshot = {"persona": "你是小助手，说话温和。", "policy": ["回答保持简短"]}
+        _candidates, llm, _event = self.classify(
+            llm_text='[{"facet": "format", "suggested_text": "不要使用列表", "confidence": 0.8}]',
+            snapshot=snapshot,
+        )
+        system = llm.calls[0][0]["content"]
+        self.assertIn("你是小助手，说话温和。", system)
+        self.assertIn("回答保持简短", system)
+
+
+class ClassifyMessagesTests(unittest.TestCase):
+    """消息排布：稳定前缀在前、信号与分类指令在尾部（前缀缓存软目标）。"""
+
+    SNAPSHOT = {"persona": "你是小助手，说话温和。", "policy": ["回答保持简短", "不要用列表"]}
+
+    def test_snapshot_is_in_the_system_prefix_and_signal_is_at_the_tail(self):
+        event = signal_event(facets=[], text="别用列表")
+        messages = classifier.build_classify_messages(self.SNAPSHOT, event)
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        system = messages[0]["content"]
+        tail = messages[-1]["content"]
+        self.assertIn("你是小助手，说话温和。", system)
+        self.assertIn("不要用列表", system)
+        self.assertIn("回答保持简短", system)
+        self.assertIn("别用列表", tail)
+        self.assertNotIn("别用列表", system)
+        # 分类指令在尾部：只问属性、只输出 JSON；
+        self.assertIn("facet", tail)
+        self.assertIn("属性", tail)
+        # system 只做分类不做评审。
+        self.assertIn("不评审", system)
+        self.assertIn("length", system)  # 属性词表（稳定 key）在稳定前缀里
+        self.assertIn("timbre", system)
+
+    def test_prefix_is_verbatim_stable_across_calls_and_signals(self):
+        first = classifier.build_classify_messages(
+            self.SNAPSHOT, signal_event(1, facets=[], text="别用列表")
+        )[0]["content"]
+        second = classifier.build_classify_messages(
+            self.SNAPSHOT, signal_event(2, facets=[], text="声音小一点")
+        )[0]["content"]
+        repeat = classifier.build_classify_messages(
+            self.SNAPSHOT, signal_event(1, facets=[], text="别用列表")
+        )[0]["content"]
+        self.assertEqual(first, second)
+        self.assertEqual(first, repeat)
+        self.assertNotIn("别用列表", first)
+        self.assertNotIn("声音小一点", first)
+
+    def test_different_snapshot_changes_prefix_but_not_tail(self):
+        event = signal_event(facets=[], text="别用列表")
+        a = classifier.build_classify_messages({"persona": "甲"}, event)
+        b = classifier.build_classify_messages({"persona": "乙"}, event)
+        self.assertNotEqual(a[0]["content"], b[0]["content"])
+        self.assertEqual(a[-1]["content"], b[-1]["content"])
+
+    def test_empty_snapshot_is_usable(self):
+        messages = classifier.build_classify_messages(None, signal_event(facets=[], text="别用列表"))
+        self.assertEqual([message["role"] for message in messages], ["system", "user"])
+        self.assertTrue(messages[0]["content"].strip())
+        self.assertIn("别用列表", messages[-1]["content"])
+
+
 class NoCandidateTests(unittest.TestCase):
     """纯负信号与遥测不产生候选；也不该调模型。"""
 

@@ -25,7 +25,7 @@
 
 - 显式否定：固定 `EXPLICIT_CONFIDENCE`（0.9）——用户已经明确说出属性；
 - 模型猜的：用模型自报值，钳到 [0, 1]；非数字 / 非有限值视为坏项丢弃；
-- 穷尽/遥测：不产生候选。
+- 纯负 / 遥测信号：不产生候选。
 
 候选以**事件**交付（只追加，`CANDIDATE_TYPE`）：A4 在会话边界读 candidate
 事件做晋升，本模块**不写 Persona/Policy、不触发晋升**。`Candidate.to_payload()`
@@ -41,6 +41,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass
 
 import signals
@@ -84,6 +86,52 @@ SUGGESTED_TEMPLATES = {
     "wrong_fact": "记录一条说错事实的纠正",
 }
 """facet → 中文一句话建议模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。"""
+
+MAX_SUGGESTED_CHARS = 300
+"""suggested_text 的长度上限（一句话规则；模型给太长时截断，不吞掉候选）。"""
+
+LLM_MAX_TOKENS = 400
+"""分类窄调用的输出预算（只输出一个小 JSON 数组）。"""
+
+LLM_TEMPERATURE = 0.0
+"""分类是抽取不是创作：低温让同一输入尽量稳定。"""
+
+SNAPSHOT_EMPTY_TEXT = "（当前 Persona / Policy 快照：暂无）"
+"""快照为空时的固定占位（前缀仍非空且稳定，快照为空也可用）。"""
+
+SIGNAL_LABELS = {
+    "like": "喜欢",
+    "dislike": "不喜欢",
+    "regenerate": "重新生成",
+    "copy": "复制",
+    "replay": "朗读",
+}
+"""信号类型 → 中文 label（只进提示词尾部，不参与路由）。"""
+
+_CLASSIFY_RULES = (
+    "你是 VoxDesk 的信号分类器。只回答一个问题：用户这句话表达了哪个属性"
+    "（Facet）的偏好。\n"
+    "只做分类，不评审：不评价这条改动好不好，不判断该不该采纳，不补充你"
+    "自己的偏好或建议。\n"
+    "属性词表（固定，只能使用下列稳定 key，不要发明新 key）：\n"
+)
+_CLASSIFY_OUTPUT_RULES = (
+    "\n输出格式：只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每一项形如 "
+    '{"facet": "属性稳定 key", "suggested_text": "中文一句话的规则/修订", '
+    '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。'
+)
+
+
+def _facet_vocabulary() -> str:
+    """system 前缀里的属性词表（稳定静态文本，跨调用逐字一致）。"""
+    return "\n".join(
+        f"- {item['key']}（{item['label']}）→ 目标子系统：{item['target']}"
+        for item in signals.FACETS
+    )
+
+
+CLASSIFY_SYSTEM_PREFIX = _CLASSIFY_RULES + _facet_vocabulary() + _CLASSIFY_OUTPUT_RULES
+"""静态 system 规则（不含单次信号；稳定前缀的主体）。"""
 
 
 @dataclass(frozen=True)
@@ -201,6 +249,109 @@ def _needs_classification(
     return bool(learning and not facets and text)
 
 
+# --------------------------------------------------------------- 提示词构造（稳定前缀）
+
+def _snapshot_text(value: object) -> str:
+    """快照里的一个文本值 → 文本（dict 优先取 `text` 字段，否则稳定 JSON）。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        text = value.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value).strip()
+
+
+def _snapshot_policy(value: object) -> list[str]:
+    """快照里的 Policy → 条目文本列表（字符串 / 字符串列表 / dict 都接受）。"""
+    if value is None:
+        return []
+    items = list(value) if isinstance(value, (list, tuple)) else [value]
+    lines: list[str] = []
+    for item in items:
+        text = _snapshot_text(item)
+        if text:
+            lines.append(text)
+    return lines
+
+
+def render_snapshot(snapshot: dict | None = None) -> str:
+    """Persona/Policy 快照 → 稳定前缀里的文本；空快照给固定占位（仍可用）。
+
+    A4 传 `snapshot` 形状：None 或
+    `{"persona": 文本 | {"text": 文本, ...}, "policy": 文本 | list[文本 | dict]}`
+    （policy 的 dict 项优先取 `text` 字段）。额外键忽略；同一 snapshot 逐字
+    稳定——信号事件不进前缀，进尾部。
+    """
+    if not isinstance(snapshot, dict) or not snapshot:
+        return SNAPSHOT_EMPTY_TEXT
+    lines: list[str] = []
+    persona = _snapshot_text(snapshot.get("persona"))
+    if persona:
+        lines.append(f"Persona：{persona}")
+    policy = _snapshot_policy(snapshot.get("policy"))
+    if policy:
+        lines.append("Policy：")
+        lines.extend(f"- {item}" for item in policy)
+    return "\n".join(lines) if lines else SNAPSHOT_EMPTY_TEXT
+
+
+def build_system_prefix(snapshot: dict | None = None) -> str:
+    """稳定 system 前缀 = 静态分类规则 + 当前 Persona/Policy 快照文本。
+
+    同一 snapshot 下逐字稳定（信号事件不进前缀），以命中厂商前缀缓存——
+    命中是软目标不是契约（以 C2 归一化 usage 字段为准）。
+    """
+    return (
+        f"{CLASSIFY_SYSTEM_PREFIX}\n\n"
+        "当前 Persona 与 Policy 快照（只作分类参考，不要求改动它们）：\n"
+        f"{render_snapshot(snapshot)}"
+    )
+
+
+def build_classify_tail(signal: dict) -> str:
+    """尾部：本次信号事件 + 分类指令（信号内容不进入 system 前缀）。"""
+    payload = _signal_payload(signal)
+    signal_type = _signal_type(payload)
+    label = SIGNAL_LABELS.get(signal_type, signal_type or "未知")
+    lines = [
+        "【本次信号】",
+        f"信号类型：{signal_type or '未知'}（{label}）",
+        f"用户原话：{_signal_text(payload)}",
+    ]
+    facets = _known_facets(payload.get("facets"))
+    if facets:
+        labels = "、".join(
+            f"{signals.facet_info(facet)['label']}（{facet}）" for facet in facets
+        )
+        lines.append(f"用户已选属性：{labels}")
+    lines.extend(
+        [
+            "",
+            "【分类指令】",
+            "只判断上面这句话表达了哪个属性的偏好（可多选），不评审改动好坏；"
+            "按 system 里的属性词表与输出格式（facet / suggested_text / "
+            "confidence），只输出 JSON 数组。",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_classify_messages(snapshot: dict | None, signal: dict) -> list[dict]:
+    """构造分类窄调用的消息：稳定前缀在前，信号事件与指令在尾部。
+
+    两条消息：system（静态规则 + Persona/Policy 快照）+ user（信号 + 指令）。
+    同一 snapshot 下 system 逐字稳定，与具体信号无关（前缀缓存的软目标）。
+    """
+    return [
+        {"role": "system", "content": build_system_prefix(snapshot)},
+        {"role": "user", "content": build_classify_tail(signal)},
+    ]
+
+
 # --------------------------------------------------------------------- 纯逻辑出口
 
 
@@ -213,7 +364,7 @@ def _suggested_text(facet: str, text: str) -> str:
 def _candidate_for(
     facet: str,
     *,
-    text: str,
+    suggested_text: str,
     source_signal_event_id: int,
     guessed: bool,
     confidence: float,
@@ -224,7 +375,7 @@ def _candidate_for(
         facet=route["key"],
         target=route["target"],
         kind=route["kind"],
-        suggested_text=_suggested_text(route["key"], text),
+        suggested_text=suggested_text,
         confidence=float(confidence),
         source_signal_event_id=source_signal_event_id,
         guessed=guessed,
@@ -265,7 +416,7 @@ def classify_signal(
         return [
             _candidate_for(
                 facet,
-                text=text,
+                suggested_text=_suggested_text(facet, text),
                 source_signal_event_id=source_id,
                 guessed=False,
                 confidence=EXPLICIT_CONFIDENCE,
@@ -274,10 +425,10 @@ def classify_signal(
             for facet in facets
         ]
 
-    # 无属性有文本 → LLM 猜属性（下一步实现；纯负信号直接没有候选）。
+    # 无属性有文本 → LLM 猜属性（纯负信号直接没有候选）。
     if _needs_classification(payload, learning=True, facets=facets, text=text):
         return _classify_text(
-            payload,
+            signal,
             text=text,
             source_signal_event_id=source_id,
             signal_type=signal_type,
@@ -288,7 +439,7 @@ def classify_signal(
 
 
 def _classify_text(
-    payload: dict,
+    signal: dict,
     *,
     text: str,
     source_signal_event_id: int,
@@ -296,5 +447,127 @@ def _classify_text(
     snapshot: dict | None,
     llm,
 ) -> list[Candidate]:
-    """无属性有文本的窄调用（下一步：稳定前缀提示 + 健壮 JSON 解析）。"""
-    return []
+    """无属性有文本的窄调用：一次 `LLMProvider.complete` + 健壮 JSON 解析。
+
+    只问「这句话表达了哪个属性的偏好」（不评审）；坏响应/模型异常不抛穿，
+    返回空候选并打印一行告警（分类是旁路，不阻塞会话边界）。
+    """
+    provider = llm if llm is not None else _default_llm()
+    messages = build_classify_messages(snapshot, signal)
+    try:
+        reply = provider.complete(
+            messages, max_tokens=LLM_MAX_TOKENS, temperature=LLM_TEMPERATURE
+        )
+    except Exception as exc:  # noqa: BLE001 - 分类旁路：任何模型错误都不抛穿
+        _warn(f"LLM 调用失败，返回空候选：{type(exc).__name__}: {exc}")
+        return []
+    response_text = reply if isinstance(reply, str) else getattr(reply, "text", "")
+    return _parse_candidates(
+        str(response_text or ""),
+        source_signal_event_id=source_signal_event_id,
+        signal_type=signal_type,
+        signal_text=text,
+    )
+
+
+def _default_llm():
+    """缺省客户端经 `providers.get_llm()`（A3 走 seam，不碰 llm.py 内部）。"""
+    import providers  # noqa: PLC0415 - 懒 import，纯逻辑测试不构造客户端
+
+    return providers.get_llm()
+
+
+def _warn(message: str) -> None:
+    """分类告警（与 events 迁移的告警风格一致：旁路错误只打印，不抛）。"""
+    print(f"[classifier] {message}", flush=True)
+
+
+def _short(text: object, limit: int = 120) -> str:
+    """日志里的一行短文本（压缩空白 + 截断）。"""
+    return " ".join(str(text or "").split())[:limit]
+
+
+def _extract_json_array(text: str) -> list | None:
+    """从模型回复里提取 JSON 数组；容忍前后缀/代码块，失败返回 None。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        parsed = None
+    if isinstance(parsed, list):
+        return parsed
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw[start : end + 1])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _normalize_confidence(value: object) -> float | None:
+    """模型自报置信度 → [0, 1] 的 float；坏值（bool/非数字/NaN/Inf）返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return max(0.0, min(1.0, number))
+
+
+def _model_suggested_text(value: object, facet: str, signal_text: str) -> str:
+    """模型给的建议文本；缺/空则退回 facet 模板（不丢候选），超长截断。"""
+    text = str(value or "").strip()
+    if not text:
+        return _suggested_text(facet, signal_text)
+    return text[:MAX_SUGGESTED_CHARS]
+
+
+def _parse_candidates(
+    text: str,
+    *,
+    source_signal_event_id: int,
+    signal_type: str,
+    signal_text: str,
+) -> list[Candidate]:
+    """模型回复 → 候选；未知 facet / 坏置信度丢弃，重复 facet 保首个。"""
+    items = _extract_json_array(text)
+    if items is None:
+        _warn(f"分类响应不是 JSON 数组，返回空候选：{_short(text)!r}")
+        return []
+    candidates: list[Candidate] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        facet = str(item.get("facet") or "").strip()
+        if facet not in signals.FACET_KEYS or facet in seen:
+            continue
+        confidence = _normalize_confidence(item.get("confidence"))
+        if confidence is None:
+            continue
+        candidates.append(
+            _candidate_for(
+                facet,
+                suggested_text=_model_suggested_text(
+                    item.get("suggested_text"), facet, signal_text
+                ),
+                source_signal_event_id=source_signal_event_id,
+                guessed=True,
+                confidence=confidence,
+                signal_type=signal_type,
+            )
+        )
+        seen.add(facet)
+    return candidates

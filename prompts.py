@@ -93,3 +93,34 @@ WEB_FETCH_TOOL = {
 }
 
 TOOLS = [WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
+
+RECALL_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "recall",
+        "description": (
+            "回忆、检索过去对话里用户或助手说过的事（跨会话，本地历史，不联网）。"
+            "当用户问「我上次/上周/昨天说过什么」「我之前是不是提过…」或需要引用"
+            "旧对话里的事实/约定/偏好时调用。query 可直接用用户原话，可含时间表达"
+            "（昨天/上周/上个月/上次/最近/YYYY-MM-DD）。没有命中时会如实说明没有记录。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要回忆的内容/用户原话；可含「昨天/上周/上个月/上次/最近」或日期。",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "可选：起始日期 YYYY-MM-DD（按事件发生日，含当天）。",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "可选：结束日期 YYYY-MM-DD（按事件发生日，含当天）。",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}

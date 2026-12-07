@@ -264,6 +264,57 @@ class AppendTests(StoreCase):
         self.assertEqual(self.store.stats()["messages"], 24)
 
 
+class ListEventsTests(StoreCase):
+    """A3 读侧基础：按类型读事件（id 升序、payload 已解析、limit 取最早）。"""
+
+    def seed(self) -> tuple[int, int, int]:
+        signal = self.store.append_event(
+            "signal", conversation_id="c1", payload={"signal_type": "dislike", "facets": ["length"]}
+        )
+        message = self.add_message("普通消息")
+        candidate = self.store.append_event(
+            "candidate", conversation_id="c1", payload={"facet": "format", "confidence": 0.86}
+        )
+        return signal, message, candidate
+
+    def test_filters_by_type_and_parses_payloads_in_id_order(self):
+        signal, _message, candidate = self.seed()
+        events = self.store.list_events("signal")
+        self.assertEqual([event["id"] for event in events], [signal])
+        event = events[0]
+        self.assertEqual(event["type"], "signal")
+        self.assertEqual(event["conversation_id"], "c1")
+        self.assertEqual(event["payload"], {"signal_type": "dislike", "facets": ["length"]})
+        self.assertIn("occurred_at", event)
+        self.assertIn("event_date", event)
+
+        candidates = self.store.list_events("candidate")
+        self.assertEqual([event["id"] for event in candidates], [candidate])
+        self.assertEqual(candidates[0]["payload"]["facet"], "format")
+
+        all_events = self.store.list_events()
+        self.assertEqual([event["id"] for event in all_events], [signal, _message, candidate])
+        self.assertEqual(
+            [event["type"] for event in all_events], ["signal", "message", "candidate"]
+        )
+
+    def test_unknown_type_and_empty_database_return_empty_list(self):
+        self.assertEqual(self.store.list_events("signal"), [])
+        self.seed()
+        self.assertEqual(self.store.list_events("promotion"), [])
+
+    def test_limit_keeps_earliest_events(self):
+        for index in range(3):
+            self.store.append_event("signal", payload={"n": index})
+        events = self.store.list_events("signal", limit=2)
+        self.assertEqual([event["payload"]["n"] for event in events], [0, 1])
+        self.assertEqual(self.store.list_events("signal", limit=0), [])
+
+    def test_invalid_type_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.store.list_events("")
+
+
 class RebuildTests(StoreCase):
     def test_rebuild_reproduces_timeline_and_search(self):
         self.add_message("第一句香菜", created_at=stamp(2026, 11, 1))

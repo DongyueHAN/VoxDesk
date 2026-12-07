@@ -53,6 +53,7 @@ from providers import (  # noqa: E402
     SearchTools,
     run_tool_loop,
 )
+from recall import RecallToolExecutor  # noqa: E402
 from search import DeepSeekSearch  # noqa: E402
 
 RESPONSE_KEYS = {
@@ -533,7 +534,10 @@ class CompositionRootTests(unittest.TestCase):
             ), mock.patch.object(voice_app.paths, "ARCHIVE_DIR", base / "archive"):
                 app = server.app()
                 self.assertIsInstance(app.llm(), DeepSeekLLM)
-                self.assertIsInstance(app.tools(), SearchTools)
+                # A6 契约变更：tool 集合 = web 工具 + recall（默认 VOXDESK_RECALL_MODE=tool），
+                # 组合根用 RecallToolExecutor 包装 SearchTools；VoiceApp 仍原样透传注入的 executor。
+                self.assertIsInstance(app.tools(), RecallToolExecutor)
+                self.assertIsInstance(app.tools().inner, SearchTools)
                 self.assertIsNone(app.llm().model)  # transport 未构造
                 status = app.status()
                 self.assertTrue(status["ok"])

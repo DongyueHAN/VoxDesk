@@ -32,6 +32,11 @@ from providers import (  # noqa: E402
     Reply,
     ToolExecutor,
 )
+from recall import (  # noqa: E402
+    format_injection as format_recall_injection,
+    recall as recall_history,
+    recall_mode as resolve_recall_mode,
+)
 from store import ConversationStore  # noqa: E402
 from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体引擎不在此 import）
 
@@ -67,6 +72,7 @@ class VoiceApp:
         turn_manager: TurnManager | None = None,
         event_store: EventStore | None = None,
         tts_service: object | None = None,
+        recall_mode: str | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -91,6 +97,13 @@ class VoiceApp:
         可选 tts_service（B3）是 GSV 托管器（`GSVSupervisor`）——只读其 `status()`
         暴露给 `/api/health` 的 `tts_service`（duck-typed，缺失记 None）；编排不
         依赖它的具体类型，也不触发任何加载/探测。
+
+        可选 recall_mode（A6）：`tool`（默认）/`inject`/`off`，见 `recall.py`
+        模块 docstring。组合根按它决定是否把 `recall` 工具包进 tools；这里是
+        `inject` 模式每轮注入侧的实现（`_build_messages`）。不传时读
+        `VOXDESK_RECALL_MODE`（未知值回落 tool）。工具可用性边界保持原样：
+        现有 `_answer` 只在 `web=True` 时传 tools，**recall 工具随 web 开关**
+        （M1 默认 web=true）；inject 是本地检索，不受 web 开关影响。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -100,8 +113,14 @@ class VoiceApp:
         self._tts: TTSEngine | None = tts_engine
         self._event_store: EventStore | None = event_store
         self._tts_service: object | None = tts_service
+        self._recall_mode = resolve_recall_mode(recall_mode)
         self._tts_lock = threading.Lock()
         self.turns = turn_manager
+
+    @property
+    def recall_mode(self) -> str:
+        """每轮回忆的开关（A6）：`tool` / `inject` / `off`。"""
+        return self._recall_mode
 
     # ------------------------------------------------------------------ 模型
 
@@ -306,7 +325,12 @@ class VoiceApp:
         return conversation_id, chat, mode, created_new
 
     def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
-        """system 提示（+关网声明）→ 截断历史 → 本轮用户消息。"""
+        """system 提示（+关网声明，+可选回忆注入）→ 截断历史 → 本轮用户消息。
+
+        `recall_mode == "inject"`（A6）时，在 system 之后、历史之前插一条
+        「相关回忆」system 消息，内容来自 `recall(query=本轮用户 text)`；
+        无命中不插。回忆是旁路：检索失败只告警，不改变回答/存储/TTS 行为。
+        """
         messages = [{"role": "system", "content": system_prompt(mode)}]
         if not web:
             messages.append(
@@ -315,9 +339,29 @@ class VoiceApp:
                     "content": "本次会话的联网工具已关闭。不要声称你查询了网页；实时信息无法确认时请直接说明。",
                 }
             )
+        recall_injection = self._recall_injection(text)
+        if recall_injection:
+            messages.append({"role": "system", "content": recall_injection})
         messages.extend(self._recent_history(chat.get("messages") or []))
         messages.append({"role": "user", "content": text})
         return messages
+
+    def _recall_injection(self, text: str) -> str:
+        """inject 模式下检索本轮相关回忆并格式化为 system 内容；其余模式空串。
+
+        无命中或事件库不可用时返回空串（不插消息、不编造、不阻断聊天）。
+        """
+        if self._recall_mode != "inject":
+            return ""
+        try:
+            result = recall_history(text, store=self.events())
+        except Exception as exc:  # noqa: BLE001 - 回忆是旁路，失败不影响主链路
+            print(
+                f"[voice_app] 回忆检索失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return ""
+        return format_recall_injection(result)
 
     def _answer(self, messages: list[dict], *, web: bool) -> tuple[Reply, float]:
         """经 `LLMProvider` seam 单入口：web=True 传 ToolExecutor（共享 ≤3 轮

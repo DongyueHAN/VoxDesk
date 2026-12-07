@@ -25,10 +25,13 @@ const state = {
   archived: false,
   readOnly: false,
   busy: false,
+  // 当前会话在服务端 store 里的消息条数（A2 尾注信号用它算 response_index）。
+  messageCount: 0,
   chats: [],
   archives: [],
   stats: { active: 0, archive: 0, limits: { active: 30, archive: 100, bytes: 1048576 } },
   emote: "default",
+  dislikeCtx: null,
 };
 
 const EMOTES = {
@@ -180,6 +183,185 @@ async function api(path, options = {}) {
 }
 
 /* ============================================================
+ * 尾注信号（A2）：六按钮 + 不喜欢属性纠正弹窗 + /api/signals
+ * ============================================================ */
+// 属性维度：key 必须与 signals.py 的 FACETS 同步（服务端校验 key，这里只管
+// 展示）；顺序即弹窗里属性 chip 的展示顺序。
+const SIGNAL_FACETS = [
+  ["personality", "性格"],
+  ["tone", "语气"],
+  ["address", "称呼"],
+  ["length", "长度"],
+  ["format", "格式"],
+  ["structure", "结构"],
+  ["out_of_scope", "越界发言"],
+  ["forbidden_speech", "不该说的话"],
+  ["timbre", "音色"],
+  ["speed", "语速"],
+  ["volume", "音量"],
+  ["content_error", "内容错误"],
+  ["wrong_fact", "说错事实"],
+];
+
+async function postSignal(body) {
+  return api("/api/signals", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+// 信号请求体：conversation_id + 回答定位（response_index 优先，response_id 可选）。
+function signalBody(signalType, ctx, extra = {}) {
+  const conversationId = ctx.conversationId || state.currentId;
+  if (!conversationId) return null;
+  if (!Number.isInteger(ctx.index) && !ctx.responseId) return null;
+  const body = {
+    signal_type: signalType,
+    conversation_id: conversationId,
+    ...extra,
+  };
+  if (Number.isInteger(ctx.index)) body.response_index = ctx.index;
+  if (ctx.responseId) body.response_id = ctx.responseId;
+  return body;
+}
+
+async function recordSignal(signalType, ctx, extra = {}) {
+  const body = signalBody(signalType, ctx, extra);
+  if (!body) throw new Error("缺少会话或回答标识，无法记录信号");
+  return postSignal(body);
+}
+
+// 额度显示：tokens 恒显（输入 / 输出 / 合计），缺失的项不显示；
+// 缓存命中只在归一化字段 cache_hit_tokens 存在时显示（不占位、不补零、不猜）。
+function formatUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const parts = [];
+  if (Number.isFinite(usage.prompt_tokens)) parts.push(`输入 ${usage.prompt_tokens}`);
+  if (Number.isFinite(usage.completion_tokens)) parts.push(`输出 ${usage.completion_tokens}`);
+  if (Number.isFinite(usage.total_tokens)) parts.push(`合计 ${usage.total_tokens}`);
+  if (!parts.length) return null;
+  if (Number.isFinite(usage.cache_hit_tokens)) parts.push(`缓存命中 ${usage.cache_hit_tokens}`);
+  return parts.join(" · ");
+}
+
+function showUsage(usage) {
+  const text = formatUsage(usage);
+  if (!text) { toast("暂无额度数据"); return; }
+  toast(text);
+}
+
+let dislikeDialog = null;
+
+function ensureDislikeDialog() {
+  if (dislikeDialog) return dislikeDialog;
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.id = "dislikeDialog";
+  backdrop.hidden = true;
+  const modal = document.createElement("div");
+  modal.className = "modal";
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
+  modal.setAttribute("aria-labelledby", "dislikeTitle");
+  const title = document.createElement("h3");
+  title.id = "dislikeTitle";
+  title.textContent = "这条回答哪里不对？";
+  const hint = document.createElement("p");
+  hint.className = "modal-hint";
+  hint.textContent = "属性可多选。只写文本不选属性时先记录文本，属性由分类器稍后判断；什么都不选 = 纯负信号。";
+  const grid = document.createElement("div");
+  grid.className = "facet-grid";
+  for (const [key, label] of SIGNAL_FACETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "facet-chip";
+    chip.dataset.facet = key;
+    chip.textContent = label;
+    chip.setAttribute("aria-pressed", "false");
+    chip.addEventListener("click", () => {
+      const on = chip.getAttribute("aria-pressed") !== "true";
+      chip.setAttribute("aria-pressed", on ? "true" : "false");
+      chip.classList.toggle("on", on);
+    });
+    grid.appendChild(chip);
+  }
+  const text = document.createElement("textarea");
+  text.id = "dislikeText";
+  text.rows = 2;
+  text.maxLength = 500;
+  text.placeholder = "一句话说明哪里不对（可空）";
+  const actions = document.createElement("div");
+  actions.className = "modal-actions";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "ghost-btn";
+  cancel.id = "dislikeCancel";
+  cancel.textContent = "取消";
+  cancel.addEventListener("click", closeDislikeDialog);
+  const submit = document.createElement("button");
+  submit.type = "button";
+  submit.className = "send-btn";
+  submit.id = "dislikeSubmit";
+  submit.textContent = "提交";
+  submit.addEventListener("click", submitDislike);
+  actions.append(cancel, submit);
+  modal.append(title, hint, grid, text, actions);
+  backdrop.appendChild(modal);
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) closeDislikeDialog();
+  });
+  backdrop.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    closeDislikeDialog();
+  });
+  document.body.appendChild(backdrop);
+  dislikeDialog = { backdrop, grid, text, submit };
+  return dislikeDialog;
+}
+
+function openDislikeDialog(ctx) {
+  const dialog = ensureDislikeDialog();
+  // 快照会话 id：弹窗开着时切走会话也不会把信号写到别的会话上。
+  state.dislikeCtx = { ...ctx, conversationId: ctx.conversationId || state.currentId };
+  dialog.grid.querySelectorAll(".facet-chip").forEach((chip) => {
+    chip.setAttribute("aria-pressed", "false");
+    chip.classList.remove("on");
+  });
+  dialog.text.value = "";
+  dialog.submit.disabled = false;
+  dialog.backdrop.hidden = false;
+  dialog.text.focus();
+}
+
+function closeDislikeDialog() {
+  if (!dislikeDialog) return;
+  dislikeDialog.backdrop.hidden = true;
+  state.dislikeCtx = null;
+}
+
+async function submitDislike() {
+  if (!dislikeDialog || !state.dislikeCtx) return;
+  const ctx = state.dislikeCtx;
+  const facets = [...dislikeDialog.grid.querySelectorAll('.facet-chip[aria-pressed="true"]')]
+    .map((chip) => chip.dataset.facet);
+  const text = dislikeDialog.text.value.trim();
+  dislikeDialog.submit.disabled = true;
+  try {
+    await recordSignal("dislike", ctx, { facets, text });
+    closeDislikeDialog();
+    if (!facets.length && !text) toast("已记录：不喜欢（纯负信号）");
+    else if (!facets.length) toast("已记录：不喜欢（文本已记录，属性待分类）");
+    else toast(`已记录：不喜欢（${facets.length} 个属性）`);
+  } catch (err) {
+    dislikeDialog.submit.disabled = false;
+    toast(`记录失败：${err.message || err}`, true);
+  }
+}
+
+
+/* ============================================================
  * 侧栏 / 会话列表
  * ============================================================ */
 function updateStats() {
@@ -311,6 +493,143 @@ function addMeta(container, msg) {
   container.appendChild(meta);
 }
 
+// /api/chat 响应 → 渲染用的消息数据（新消息与重新生成共用）。
+function assistantData(data, { question = "", index = null, created_at = null } = {}) {
+  return {
+    sources: data.sources || [],
+    model: data.model,
+    tool_rounds: data.tool_rounds,
+    llm_ms: data.llm_ms,
+    tts_ms: data.tts_ms,
+    first_token_ms: data.first_token_ms,
+    audio: data.audio || null,
+    response_id: data.response_id,
+    emotion: data.emotion || "neutral",
+    created_at: created_at || new Date().toISOString(),
+    question,
+    index,
+    usage: data.usage || null,
+  };
+}
+
+function toolButton(label, title, onClick, { disabled = false } = {}) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "tool-btn";
+  btn.textContent = label;
+  if (title) btn.title = title;
+  btn.disabled = !!disabled;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+// 尾注六按钮：复制、重新生成、喜欢、不喜欢、朗读、额度（分享已删除，不建）。
+// 复制/朗读只作弱遥测（learning=false），喜欢/不喜欢/重新生成进学习回路。
+function assistantTools(wrap, text, msg) {
+  const tools = document.createElement("div");
+  tools.className = "msg-tools";
+  const ctx = {
+    conversationId: msg.conversationId || null,
+    index: Number.isInteger(msg.index) ? msg.index : null,
+    responseId: msg.response_id || null,
+    question: msg.question || "",
+    source: msg.source || "text",
+  };
+
+  tools.appendChild(toolButton("复制", "复制回答正文", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("已复制");
+    } catch {
+      toast("复制失败", true);
+    }
+    recordSignal("copy", ctx).catch((err) => console.warn("copy signal failed", err));
+  }));
+
+  tools.appendChild(toolButton("重新生成", "用同一提问重新生成；旧回答不再显示", () => {
+    regenerateAnswer(wrap, msg, ctx);
+  }));
+
+  tools.appendChild(toolButton("喜欢", "记录喜欢（进学习回路）", async () => {
+    try {
+      await recordSignal("like", ctx);
+      toast("已记录：喜欢");
+    } catch (err) {
+      toast(`记录失败：${err.message || err}`, true);
+    }
+  }));
+
+  tools.appendChild(toolButton("不喜欢", "记录不喜欢，并说明哪里不对", () => {
+    openDislikeDialog(ctx);
+  }));
+
+  tools.appendChild(toolButton("朗读", msg.audio ? "重播这条回答的语音" : "这条回答没有音频", () => {
+    playAudio(msg.audio);
+    recordSignal("replay", ctx).catch((err) => console.warn("replay signal failed", err));
+  }, { disabled: !msg.audio }));
+
+  // 额度只是显示（design），不产生信号事件；usage 软依赖 C2 落库字段。
+  tools.appendChild(toolButton("额度", "查看这条回答的 tokens 用量", () => {
+    showUsage(msg.usage);
+  }));
+
+  return tools;
+}
+
+// 重新生成：事件绑定被顶掉的旧回答（服务端写 replaces）；界面就地替换显示。
+// 已知偏差：存储层仍会留下新的 user + assistant 消息（A2 票据明说，不改
+// store.py 的持久化语义）。
+async function regenerateAnswer(row, msg, ctx) {
+  if (state.readOnly) { toast("已归档的对话只读，不能重新生成", true); return; }
+  if (state.busy) { toast("请等当前回答完成", true); return; }
+  if (continuous.active || autoTurn.active) { toast("连续对话进行中，暂不能重新生成", true); return; }
+  const conversationId = ctx.conversationId || state.currentId;
+  const question = String(ctx.question || "").trim();
+  if (!conversationId) { toast("会话尚未保存，无法重新生成", true); return; }
+  if (!question) { toast("找不到这条回答对应的提问，无法重新生成", true); return; }
+
+  state.busy = true;
+  row.classList.add("regenerating");
+  // 强负信号先落库：即使重新生成失败，这条否定已经记在旧回答上。
+  recordSignal("regenerate", { ...ctx, conversationId })
+    .catch((err) => console.warn("regenerate signal failed", err));
+  try {
+    const data = await api("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        conversation_id: conversationId,
+        text: question,
+        mode: state.mode,
+        speak: state.ttsOn,
+        web: state.webOn,
+        source: ctx.source || "text",
+        asr_ms: 0,
+        track_playback: false,
+      }),
+    });
+    const newRow = messageElement("assistant", data.reply || "（空回复）", assistantData(data, {
+      question,
+      index: state.messageCount + 1,
+    }));
+    row.replaceWith(newRow);
+    state.messageCount += 2; // 服务端追加了新的 user + assistant
+    state.currentId = data.conversation_id || conversationId;
+    setEmote(emoteFromEmotion(data.emotion));
+    if (data.tts_error) toast(`文字已保存；朗读失败：${data.tts_error}`, true);
+    else if (data.audio && state.ttsOn) playAudio(data.audio);
+    await refreshLists();
+    toast("已重新生成");
+  } catch (err) {
+    row.classList.remove("regenerating");
+    toast(`重新生成失败：${err.message || err}`, true);
+  } finally {
+    state.busy = false;
+    syncDialogueUI();
+  }
+}
+
+
 function messageElement(role, text, msg = {}) {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
@@ -327,26 +646,7 @@ function messageElement(role, text, msg = {}) {
   addMeta(wrap, { role, ...msg });
   if (msg.playback?.status === "interrupted") addInterruptedBadge(wrap);
 
-  if (role === "assistant") {
-    const tools = document.createElement("div");
-    tools.className = "msg-tools";
-    const copy = document.createElement("button");
-    copy.className = "tool-btn";
-    copy.textContent = "复制";
-    copy.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(text); toast("已复制"); }
-      catch { toast("复制失败", true); }
-    });
-    tools.appendChild(copy);
-    if (msg.audio) {
-      const replay = document.createElement("button");
-      replay.className = "tool-btn";
-      replay.textContent = "重播";
-      replay.addEventListener("click", () => { playAudio(msg.audio); });
-      tools.appendChild(replay);
-    }
-    wrap.appendChild(tools);
-  }
+  if (role === "assistant") wrap.appendChild(assistantTools(wrap, text, msg));
   return wrap;
 }
 
@@ -439,7 +739,9 @@ function applyMode(mode) {
 function newChat() {
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
+  closeDislikeDialog();
   state.currentId = null;
+  state.messageCount = 0;
   state.archived = false;
   state.readOnly = false;
   localStorage.removeItem(LS.last);
@@ -460,7 +762,9 @@ async function loadChat(id, archived = false) {
   const data = await api(`/api/chats/${encodeURIComponent(id)}${archived ? "?archived=1" : ""}`);
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
+  closeDislikeDialog();
   state.currentId = data.id;
+  state.messageCount = (data.messages || []).length;
   state.archived = archived;
   state.readOnly = archived;
   applyMode(data.mode || "general");
@@ -473,13 +777,16 @@ async function loadChat(id, archived = false) {
     note.textContent = "这条对话已归档，只读。可在左侧归档列表点 ↩ 恢复后继续。";
     LOG.appendChild(note);
   }
-  for (const msg of data.messages || []) {
+  // 尾注信号要能定位到 store 里的那条回答：渲染时带 messages 下标与它对应的提问。
+  let question = "";
+  (data.messages || []).forEach((msg, index) => {
     if (msg.role === "user") {
+      question = msg.text || "";
       LOG.appendChild(messageElement("user", msg.text || "", msg));
     } else if (msg.role === "assistant") {
-      LOG.appendChild(messageElement("assistant", msg.text || "", msg));
+      LOG.appendChild(messageElement("assistant", msg.text || "", { ...msg, index, question }));
     }
-  }
+  });
   setComposerEnabled(!archived);
   if (!archived) localStorage.setItem(LS.last, id);
   const lastAssistant = [...(data.messages || [])].reverse().find((m) => m.role === "assistant");
@@ -560,19 +867,11 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
     if ($("chatTitle").textContent === "新对话") {
       $("chatTitle").textContent = value.slice(0, 24);
     }
-    const msgData = {
-      sources: data.sources || [],
-      model: data.model,
-      tool_rounds: data.tool_rounds,
-      llm_ms: data.llm_ms,
-      tts_ms: data.tts_ms,
-      first_token_ms: data.first_token_ms,
-      audio: data.audio || null,
-      response_id: data.response_id,
-      emotion: data.emotion || "neutral",
-      created_at: new Date().toISOString(),
-    };
-    addAssistant(data.reply || "（空回复）", msgData);
+    addAssistant(data.reply || "（空回复）", assistantData(data, {
+      question: value,
+      index: state.messageCount + 1,
+    }));
+    state.messageCount += 2; // 服务端刚追加了 user + assistant
     setEmote(emoteFromEmotion(data.emotion));
     if (data.tts_error) toast(`文字已保存；朗读失败：${data.tts_error}`, true);
     let playback = null;

@@ -35,6 +35,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
+import events  # noqa: E402
 import llm  # noqa: E402
 import llm_templates  # noqa: E402
 import providers  # noqa: E402
@@ -295,10 +296,13 @@ class UsagePersistenceTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
         self.llm = ScriptedLLM()
-        self.app = voice_app.VoiceApp(llm_provider=self.llm)
+        # A1（已合入）：事件库是聊天旁路，注入临时库 → 不写仓库 data/。
+        self.event_store = events.EventStore(base / "events.db")
+        self.app = voice_app.VoiceApp(llm_provider=self.llm, event_store=self.event_store)
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
 
     def tearDown(self) -> None:
+        self.event_store.close()
         self._tmp.cleanup()
 
     def chat(self, **kw):
@@ -433,10 +437,13 @@ class FakeVendorUsageEndToEndTests(unittest.TestCase):
         self.server.response = FAKE_CHAT_RESPONSE
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
-        self.app = voice_app.VoiceApp()
+        # A1（已合入）：事件库是聊天旁路，注入临时库 → 不写仓库 data/。
+        self.event_store = events.EventStore(base / "events.db")
+        self.app = voice_app.VoiceApp(event_store=self.event_store)
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
 
     def tearDown(self) -> None:
+        self.event_store.close()
         self._tmp.cleanup()
 
     def _chat_with_default_provider(self) -> dict:

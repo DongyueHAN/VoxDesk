@@ -25,13 +25,23 @@ CHATS_DIR = DATA_DIR / "chats"
 ARCHIVE_DIR = DATA_DIR / "archive"
 KB_INDEX_DIR = DATA_DIR / "kb"
 MEMORY_DIR = DATA_DIR / "memory"
+TTS_CONFIG = DATA_DIR / "tts_config.json"  # B2：三个 TTS 后端由它选择（gitignored）
+GSV_DIR = DATA_DIR / "gsv"  # GPT-SoVITS 托管产物：tts_infer.yaml（服务端启动会重写）
 OUT_DIR = ROOT / "out"
 
 ENV_FILES = [ROOT / ".env", Path(r"D:\VoxDesk\demo\.env")]
 
 
 def ensure_dirs() -> None:
-    for path in (DATA_DIR, CHATS_DIR, ARCHIVE_DIR, KB_INDEX_DIR, MEMORY_DIR, OUT_DIR):
+    for path in (
+        DATA_DIR,
+        CHATS_DIR,
+        ARCHIVE_DIR,
+        KB_INDEX_DIR,
+        MEMORY_DIR,
+        GSV_DIR,
+        OUT_DIR,
+    ):
         path.mkdir(parents=True, exist_ok=True)
 
 

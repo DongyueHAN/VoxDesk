@@ -96,7 +96,8 @@ class VoiceApp:
         llm_provider：LLM seam（= `LLMProvider` Protocol），组合根构造
         `DeepSeekLLM`；≤3 轮工具循环在共享实现 `providers.run_tool_loop`
         （写一次），adapter 只做单轮 transport。tools：`ToolExecutor` port，
-        组合根构造 `SearchTools`；web=True 时传给 `complete`。
+        组合根构造完整工具链；`_answer` 每轮按 web 开关取过滤视图（web=False
+        只隐藏联网工具，本地 recall/read_skill 恒在）。
 
         不变式：**TTS 引擎非线程安全，调用方串行化**——`_tts_lock` 留在
         `synth_wav`/`warmup`，引擎自身不保证并发安全。ASR 的 `_asr_lock`
@@ -115,9 +116,10 @@ class VoiceApp:
         可选 recall_mode（A6）：`tool`（默认）/`inject`/`off`，见 `recall.py`
         模块 docstring。组合根按它决定是否把 `recall` 工具包进 tools；这里是
         `inject` 模式每轮注入侧的实现（`_build_messages`）。不传时读
-        `VOXDESK_RECALL_MODE`（未知值回落 tool）。工具可用性边界保持原样：
-        现有 `_answer` 只在 `web=True` 时传 tools，**recall 工具随 web 开关**
-        （M1 默认 web=true）；inject 是本地检索，不受 web 开关影响。
+        `VOXDESK_RECALL_MODE`（未知值回落 tool）。工具可用性边界：web 开关
+        **只**过滤联网工具（web_search / web_fetch），`recall` 与 `read_skill`
+        是本地工具、关掉联网后仍可用（M1 验收 3 / A7）；inject 是本地检索，
+        不受 web 开关影响。
         可选 promotion（A4）由组合根注入 `PromotionStore`（与事件库同一
         SQLite 文件）；未注入时首次边界才懒创建，且路径优先取注入的事件库
         路径（测试可注入临时路径，不写仓库 data/）。构造本身不建库不写盘。
@@ -489,17 +491,20 @@ class VoiceApp:
         return format_recall_injection(result)
 
     def _answer(self, messages: list[dict], *, web: bool) -> tuple[Reply, float]:
-        """经 `LLMProvider` seam 单入口：web=True 传 ToolExecutor（共享 ≤3 轮
-        工具循环）；web=False tools=None 单轮。返回 (frozen Reply, 耗时 ms)。
+        """经 `LLMProvider` seam 单入口：工具视图按 web 开关过滤后交给共享工具循环。
 
-        ticket 05 contract：直接使用 seam 的 `Reply`（旧 `AgentReply` 映射
-        已删），下游（_persist/_assemble）字段契约不变（/api/chat 响应 dict
-        形状与 seam 前完全一致）。
+        **工具可用性边界（code-review 修复）**：web 只过滤联网工具
+        （`providers.WEB_TOOL_NAMES` = web_search / web_fetch）；本地工具
+        （`recall` / `read_skill`）恒在，回忆方式由 `recall_mode` 决定（off 时
+        组合根不挂 recall）。因此关掉联网后 M1 验收 3 / A7 的本地能力仍可用。
+        web=True 时拿到组合根注入的同一 ToolExecutor 实例（契约不变）；
+        web=False 时是 `FilteredToolExecutor` 过滤视图。共享 ≤3 轮工具循环
+        （`providers.run_tool_loop`）语义不变：`tools=None` 才是单轮，这里永远
+        传工具视图（可能为空 schema → transport 侧退化为单轮）。
         """
         t0 = time.perf_counter()
-        reply = self.llm().complete(
-            messages, tools=self.tools() if web else None, max_rounds=3
-        )
+        tools = providers.filter_tools_for_web(self.tools(), web=web)
+        reply = self.llm().complete(messages, tools=tools, max_rounds=3)
         llm_ms = (time.perf_counter() - t0) * 1000
         return reply, llm_ms
 
@@ -623,16 +628,27 @@ class VoiceApp:
         无 pending 隐式信号时是**纯本地检查**、不调 LLM；有 pending 时分类
         最多一次（分类后候选已存在，下轮不再调用）。晋升是旁路：失败只告警、
         不影响回复。隐式阈值与版本库同文件（ADR-0001），重启后状态仍在。
+        连接语义与 `_system_prefix` 一致：组合根注入的 PromotionStore 复用其
+        长生命周期实例；未注入（测试/脚本）时用一次性连接、用完关闭——不在
+        事件库临时目录上留长连接（Windows 会锁住临时目录）。
         """
         try:
-            result = self.promotion().promote(
-                "implicit_threshold",
-                conversation_id=conversation_id,
-                store=self.events(),
-                llm=self.llm(),
-                mode=mode,
-                implicit_only=True,
-            )
+            injected = self._promotion
+            promotion = injected
+            if promotion is None:
+                promotion = PromotionStore(self.events().db_path)
+            try:
+                result = promotion.promote(
+                    "implicit_threshold",
+                    conversation_id=conversation_id,
+                    store=self.events(),
+                    llm=self.llm(),
+                    mode=mode,
+                    implicit_only=True,
+                )
+            finally:
+                if injected is None:
+                    promotion.close()
             if isinstance(result, dict) and result.get("changed"):
                 print(
                     f"[voice_app] 隐式阈值晋升：版本 {result.get('version_id')}"

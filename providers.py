@@ -343,6 +343,71 @@ class NullTools:
         raise ProviderNotConfigured("ToolExecutor 未注入（组合根 server.app() 负责构造）")
 
 
+WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
+"""受「联网」开关控制的工具名（组合根 `prompts.TOOLS` 的两个）。
+
+本地工具（`recall` / `read_skill`）**不随 web 关闭**：M1 验收 3 与 A7 要求关掉
+联网后回忆与技能正文仍按需可用；只有这两个搜索/抓取工具属于联网语义。
+"""
+
+
+class FilteredToolExecutor:
+    """`ToolExecutor` 过滤视图：按工具名隐藏 schema，执行时对隐藏工具回填诚实错误。
+
+    组合根仍用一条链表达全部工具（SearchTools + RecallToolExecutor +
+    SkillsToolExecutor）；`voice_app._answer` 按本轮 web 开关包一层过滤视图：
+    `web=False` 时 `schemas` 不含 `WEB_TOOL_NAMES`，模型看不到、也调不到联网
+    工具；本地工具照常保留。`execute` 对隐藏工具不转发（回填「本次会话不可用
+    该工具」），避免模型从别处拿到工具名后绕过开关。
+    """
+
+    def __init__(self, inner: ToolExecutor, *, exclude=()) -> None:
+        self._inner = inner
+        self._exclude = frozenset(str(name) for name in exclude)
+
+    @property
+    def inner(self) -> ToolExecutor:
+        """被包装的 ToolExecutor（组合根/测试检查用）。"""
+        return self._inner
+
+    @property
+    def exclude(self) -> frozenset[str]:
+        return self._exclude
+
+    @staticmethod
+    def _schema_name(schema: object) -> str:
+        if not isinstance(schema, dict):
+            return ""
+        function = schema.get("function")
+        if isinstance(function, dict):
+            return str(function.get("name") or "")
+        return ""
+
+    @property
+    def schemas(self) -> list[dict]:
+        return [
+            schema
+            for schema in self._inner.schemas
+            if self._schema_name(schema) not in self._exclude
+        ]
+
+    def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]:
+        if str(name) in self._exclude:
+            return f"工具「{name}」在本次会话不可用：联网工具已关闭。", []
+        return self._inner.execute(name, arguments)
+
+
+def filter_tools_for_web(tools: ToolExecutor, *, web: bool) -> ToolExecutor:
+    """按联网开关取工具视图：web=True 原样返回；web=False 过滤掉联网工具。
+
+    返回**同一实例**保持既有注入契约（web=True 时编排拿到的就是组合根注入的
+    ToolExecutor）；web=False 才包一层 `FilteredToolExecutor`（本地工具恒在）。
+    """
+    if web:
+        return tools
+    return FilteredToolExecutor(tools, exclude=WEB_TOOL_NAMES)
+
+
 _tools: ToolExecutor = NullTools()
 
 

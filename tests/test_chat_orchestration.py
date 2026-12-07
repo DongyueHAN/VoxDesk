@@ -281,7 +281,12 @@ class ResponseShapeTests(OrchestrationCase):
         self.assertIn("联网工具已关闭", msgs[1]["content"])
         self.assertEqual(msgs[2], {"role": "user", "content": "你好"})
         self.assertEqual(len(msgs), 3)
-        self.assertIsNone(self.llm.calls[0]["tools"])
+        # 契约变更（code-review 修复）：web=False 不再传 tools=None，而是过滤视图——
+        # 本地工具（recall/read_skill）恒在，web 工具被过滤；FakeTools 只有 web_search，
+        # 所以过滤后 schemas 为空。
+        tools = self.llm.calls[0]["tools"]
+        self.assertIsInstance(tools, providers.FilteredToolExecutor)
+        self.assertEqual(tools.schemas, [])
 
     def test_web_passes_injected_tool_executor_with_budget_3(self) -> None:
         sources = [{"title": "t", "url": "https://example.com", "snippet": "s", "date": ""}]
@@ -590,7 +595,7 @@ class ImplicitThresholdTurnTests(OrchestrationCase):
 
     FORMAT_JSON = json.dumps(
         [{"facet": "format",
-          "suggested_text": "格式：回答不要使用列表、编号或分条，改用自然段落。",
+          "suggested_text": "回答不要使用列表、编号或分条，改用连贯的自然段落。",
           "confidence": 0.9}],
         ensure_ascii=False,
     )
@@ -627,7 +632,8 @@ class ImplicitThresholdTurnTests(OrchestrationCase):
         third = self.chat(conversation_id=cid, text="再给我三个建议", web=False)
         prefix = self.system_prefix(self.answer_call())
         self.assertIn("【规约】", prefix)
-        self.assertIn("格式：回答不要使用列表、编号或分条，改用自然段落。", prefix)
+        self.assertIn("不要使用列表", prefix)
+        self.assertIn("行内序号", prefix)  # 可执行规则兜底：也禁止行内序号枚举
         self.assertNotIn("【规约】", third["reply"])  # 规则只进 system，不进回答正文
         self.assertEqual(len(self.promotion.list_versions()), 2)  # initial + 阈值晋升
 
@@ -651,10 +657,7 @@ class ImplicitThresholdTurnTests(OrchestrationCase):
             event_store2.close()
         self.assertEqual(len(llm2.calls), 1)  # 无 pending：不调分类模型
         self.assertIn("【规约】", llm2.calls[0]["messages"][0]["content"])
-        self.assertIn(
-            "格式：回答不要使用列表、编号或分条，改用自然段落。",
-            llm2.calls[0]["messages"][0]["content"],
-        )
+        self.assertIn("不要使用列表", llm2.calls[0]["messages"][0]["content"])
 
     def test_no_pending_implicit_signals_does_not_call_the_model_extra(self):
         self.chat(text="你好", web=False)
@@ -680,6 +683,65 @@ class ImplicitThresholdTurnTests(OrchestrationCase):
             result = app.chat(text="别用列表", web=False, speak=False)
         self.assertEqual(result["reply"], "照常回答")
         self.assertIn("隐式阈值晋升失败", out.getvalue())
+
+
+class ToolBoundaryTests(OrchestrationCase):
+    """工具可用性边界（code-review 修复）：web 开关只过滤联网工具。
+
+    M1 验收 3 / A7：关掉联网（web=False）后 `recall` 与 `read_skill` 仍可用；
+    `web_search` / `web_fetch` 随 web 开关过滤。工具链用真实组合器
+    （RecallToolExecutor + SkillsToolExecutor）+ fake 内层（不出网）。
+    """
+
+    def build_chain(self, *, with_recall: bool = True):
+        from recall import RecallToolExecutor
+        from skills import SkillStore, SkillsToolExecutor
+
+        inner = FakeTools()  # schemas 只有 web_search（模拟组合根里的 SearchTools）
+        chain = inner
+        if with_recall:
+            chain = RecallToolExecutor(chain, self.event_store)
+        return SkillsToolExecutor(chain, SkillStore(Path(self._tmp.name) / "skills"))
+
+    @staticmethod
+    def tool_names(executor) -> list[str]:
+        return [schema["function"]["name"] for schema in executor.schemas]
+
+    def test_web_false_keeps_local_tools_and_filters_web_tools(self) -> None:
+        self.app._tools = self.build_chain()  # noqa: SLF001 - 测试注入
+        self.chat(web=False)
+        tools = self.llm.calls[0]["tools"]
+        self.assertIsInstance(tools, providers.FilteredToolExecutor)
+        self.assertEqual(self.tool_names(tools), ["recall", "read_skill"])
+
+    def test_web_true_keeps_all_tools(self) -> None:
+        chain = self.build_chain()
+        self.app._tools = chain  # noqa: SLF001
+        self.chat(web=True)
+        tools = self.llm.calls[0]["tools"]
+        self.assertIs(tools, chain)  # web=True 原样过 seam（既有注入契约不变）
+        self.assertEqual(self.tool_names(tools), ["web_search", "recall", "read_skill"])
+
+    def test_recall_off_has_only_local_skill_tool(self) -> None:
+        self.app._tools = self.build_chain(with_recall=False)  # noqa: SLF001
+        self.chat(web=False)
+        self.assertEqual(self.tool_names(self.llm.calls[0]["tools"]), ["read_skill"])
+
+    def test_filtered_view_does_not_forward_web_tool_calls(self) -> None:
+        view = providers.filter_tools_for_web(self.build_chain(), web=False)
+        content, sources = view.execute("web_search", {"query": "now"})
+        self.assertEqual(sources, [])
+        self.assertIn("不可用", content)
+        self.assertIn("联网工具已关闭", content)
+        # 本地工具照常委托：未知技能是 read_skill 自己的诚实文案。
+        content, _ = view.execute("read_skill", {"name": "不存在"})
+        self.assertIn("没有找到技能", content)
+
+    def test_filtered_view_schemas_do_not_mutate_inner(self) -> None:
+        chain = self.build_chain()
+        before = [schema["function"]["name"] for schema in chain.schemas]
+        providers.filter_tools_for_web(chain, web=False).schemas
+        self.assertEqual([schema["function"]["name"] for schema in chain.schemas], before)
 
 
 class ContractTests(OrchestrationCase):

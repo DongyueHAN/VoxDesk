@@ -428,10 +428,14 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertEqual(call["max_rounds"], 3)
         self.assertEqual(call["messages"][-1], {"role": "user", "content": "你好"})
 
-    def test_web_false_tools_none_single_shot(self) -> None:
+    def test_web_false_filters_web_tools_and_keeps_local_view(self) -> None:
+        # code-review 修复：web=False 只过滤联网工具，本地工具（recall/read_skill）
+        # 恒在；本 fake 只有 web_search，所以过滤后 schemas 为空（本地工具由其他
+        # 组合器提供）。共享循环入口不变（max_tokens/temperature 仍是回答调用）。
         self.chat(web=False)
         call = self.llm.calls[0]
-        self.assertIsNone(call["tools"])
+        self.assertIsInstance(call["tools"], providers.FilteredToolExecutor)
+        self.assertEqual(call["tools"].schemas, [])
         self.assertEqual(call["max_tokens"], 900)
         self.assertEqual(call["temperature"], 0.7)
         self.assertIn("联网工具已关闭", call["messages"][1]["content"])

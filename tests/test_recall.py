@@ -641,9 +641,9 @@ class ToolLoopEndToEndTests(StoreCase):
         assistant = app.store.get(result["conversation_id"])["messages"][1]
         self.assertEqual(assistant["tool_rounds"], 1)
 
-    def test_voice_app_web_false_keeps_tools_off_boundary(self) -> None:
-        # 边界（保持现状）：web=False 时 _answer 不传 tools → recall 工具也不可用。
-        # 这是 A6 有意保留的现有行为（M1 默认 web=true），不是缺陷隐藏。
+    def test_voice_app_web_false_keeps_recall_tool(self) -> None:
+        # code-review 修复：web=False 只过滤联网工具（web_search/web_fetch），
+        # recall 是**本地**工具、关掉联网后仍可用（M1 验收 3 / A7）。
         import store
         import voice_app
 
@@ -655,7 +655,8 @@ class ToolLoopEndToEndTests(StoreCase):
         )
         app.store = store.ConversationStore(self.base / "chats", self.base / "archive")
         app.chat(text="我上次说过什么", web=False, speak=False)
-        self.assertIsNone(transport.calls[0]["tools"])
+        names = [tool["function"]["name"] for tool in transport.calls[0]["tools"]]
+        self.assertEqual(names, ["recall"])
 
 
 class DummyVoiceApp:

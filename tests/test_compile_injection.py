@@ -33,6 +33,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
 
 import events  # noqa: E402
 import promote  # noqa: E402
+import providers  # noqa: E402
 import prompts  # noqa: E402
 import signals  # noqa: E402
 import store  # noqa: E402
@@ -207,7 +208,8 @@ class MessageLayoutTests(CompileInjectionCase):
         self.assertIn("联网工具已关闭", messages[1]["content"])
         self.assertEqual(messages[2], {"role": "user", "content": "你好"})
         self.assertEqual(len(messages), 3)
-        self.assertIsNone(self.llm.calls[0]["tools"])
+        # code-review 修复：web=False 传的是工具过滤视图（本地工具恒在），不是 None。
+        self.assertIsInstance(self.llm.calls[0]["tools"], providers.FilteredToolExecutor)
 
     def test_web_true_keeps_prefix_then_history_then_current_user(self) -> None:
         conversation_id = self.conversation_with_turns()
@@ -271,7 +273,8 @@ class FullChainBehaviourTests(CompileInjectionCase):
         self.assertEqual(result["emotion"], "neutral")
         self.assertEqual(result["emotion_ms"], 0.0)
         self.assertEqual(len(self.llm.calls), 1)
-        self.assertIsNone(self.llm.calls[0]["tools"])
+        # code-review 修复：web=False 传的是工具过滤视图（本地工具恒在），不是 None。
+        self.assertIsInstance(self.llm.calls[0]["tools"], providers.FilteredToolExecutor)
 
     def test_companion_mode_still_classifies_emotion_through_same_seam(self) -> None:
         self.llm.script = [Reply(text="回答"), Reply(text="positive")]

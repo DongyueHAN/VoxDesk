@@ -148,8 +148,10 @@ def app(
     用它的 `index_lines()` 让技能索引常驻编译前缀），并把它包进工具链
     `SkillsToolExecutor(RecallToolExecutor(SearchTools, event_store), skill_store)`
     ——`read_skill` 工具按需取正文；索引与正文共用同一 store，口径一致。
-    工具可用性边界同 A6：只有 `web=True` 时 `_answer` 才传 tools（recall 与
-    read_skill 都随 web 开关；M1 默认 web=true）。
+    工具可用性边界（code-review 修复）：组合根只表达**一条全量工具链**；
+    `voice_app._answer` 每轮按 web 开关取 `providers.filter_tools_for_web`
+    过滤视图——web=False 只隐藏联网工具（web_search/web_fetch），本地
+    recall/read_skill 恒在（M1 验收 3 / A7 要求关掉联网后本地能力仍可用）。
     """
     global APP
     if APP is None:

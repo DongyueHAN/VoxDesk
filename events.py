@@ -241,6 +241,15 @@ class EventStore:
     def __exit__(self, *exc_info: object) -> None:
         self.close()
 
+    @property
+    def db_path(self) -> str:
+        """事件库文件路径（默认 `paths.EVENTS_DB`，调用时解析）。
+
+        A4 晋升库（`promote.PromotionStore`）用它开同一 SQLite 文件的连接
+        （ADR-0001 单文件 CQRS）；只读路径不建库不写盘。
+        """
+        return self._target()
+
     # ------------------------------------------------------------------ 写侧
 
     def append_event(

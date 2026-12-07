@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 import events  # noqa: E402
 import paths  # noqa: E402
+import promote  # noqa: E402
 import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
@@ -95,6 +96,9 @@ def app() -> voice_app.VoiceApp:
     事件库（A1）：构造 `EventStore` 并在这里做一次遗留 JSON 会话回填
     （`migrate_legacy_store` 幂等，失败只打印警告、不阻塞启动），然后注入
     `VoiceApp`——事件是聊天的旁路，组合根负责开库与 day-zero 迁移。
+    晋升与版本（A4）：构造 `PromotionStore(event_store.db_path)`，与事件日志
+    **同一个 SQLite 文件**（ADR-0001），注入 `VoiceApp`；归档边界由本文件的
+    archive 路由触发晋升，上下文 80% 边界由 `VoiceApp.chat` 触发。
     回忆（A6）：`VOXDESK_RECALL_MODE` 决定检索怎么用——`tool`（默认）用
     `RecallToolExecutor` 在 `SearchTools` 上组合出 `recall(query)` 工具再注入；
     `inject` 不挂工具、由 `VoiceApp` 每轮注入；`off` 两者都不做。工具模式与
@@ -127,6 +131,7 @@ def app() -> voice_app.VoiceApp:
         tools = SearchTools()
         if mode == "tool":
             tools = RecallToolExecutor(tools, event_store)  # 与 A1 事件库同一实例
+        promotion = promote.PromotionStore(event_store.db_path)  # 与事件库同一 SQLite 文件
         def make_vad():
             from voxdesk_audio.vad import SileroVAD
             return SileroVAD(paths.VAD_MODEL)
@@ -134,8 +139,44 @@ def app() -> voice_app.VoiceApp:
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, recall_mode=mode,
+            promotion=promotion,
         )
     return APP
+
+
+def archive_boundary_promote(application: voice_app.VoiceApp, conversation_id: str) -> dict | None:
+    """归档边界晋升（A4，ADR-0002）：**失败只告警，归档响应不受影响**。
+
+    归档成功后调用 `PromotionStore.promote(reason="archive")`；边界会话 mode
+    从已归档会话读取（Persona 修订落到对应 Persona 卡，Policy 全局）。
+    返回晋升结果（changed 时打印一行日志），任何异常都不抛给 HTTP 层。
+    """
+    try:
+        mode = "general"
+        try:
+            mode = application.store.get(conversation_id, archived=True).get("mode") or "general"
+        except Exception:  # noqa: BLE001 - 读不到 mode 就按默认 general
+            pass
+        result = application.promotion().promote(
+            "archive",
+            conversation_id=conversation_id,
+            store=application.events(),
+            llm=application.llm(),
+            mode=mode,
+        )
+        if isinstance(result, dict) and result.get("changed"):
+            print(
+                f"[promote] 归档边界晋升：版本 {result.get('version_id')}"
+                f"（{conversation_id}）",
+                flush=True,
+            )
+        return result
+    except Exception as exc:  # noqa: BLE001 - 晋升是旁路，不能让归档失败
+        print(
+            f"[promote] 归档边界晋升失败（不影响归档）：{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return None
 
 
 def register_wav(name: str) -> None:
@@ -184,6 +225,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path == "/api/health":
             self._json(app().status())
+        elif path == "/api/versions":
+            promotion = app().promotion()
+            self._json({
+                "versions": promotion.list_versions(),
+                "current_version_id": promotion.current_state()["current_version_id"],
+            })
+        elif path.startswith("/api/versions/"):
+            self._version_get(path)
+        elif path == "/api/current":
+            self._json(app().promotion().current_state())
         elif path == "/api/chats":
             archived = _as_bool(query.get("archived", ["0"])[0], False)
             self._json(app().store.list(archived=archived))
@@ -254,6 +305,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/signals":
                 self._signals_post()
                 return
+            if path == "/api/versions/rollback":
+                self._rollback_post()
+                return
+            if path.startswith("/api/policies/") and path.endswith("/toggle"):
+                self._policy_toggle_post(path)
+                return
             if path == "/api/ocr":
                 import ocr as _ocr
                 self._json({"error": "not_implemented", **_ocr.contract()}, 501)
@@ -269,7 +326,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/chats/") and path.endswith("/archive"):
                 chat_id = path.split("/")[3]
-                self._json(app().store.archive(chat_id))
+                result = app().store.archive(chat_id)
+                archive_boundary_promote(app(), chat_id)  # A4：失败不影响归档响应
+                self._json(result)
                 return
             if path.startswith("/api/chats/") and path.endswith("/restore"):
                 chat_id = path.split("/")[3]
@@ -278,6 +337,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
         except TurnError as exc:
             self._json({"error": str(exc), "type": "TurnError"}, exc.status)
+        except promote.PromotionError as exc:
+            # 用户操作错误契约：未知版本/Policy、无版本可回退 → 404；
+            # 其余（参数形状）→ 400。沿用既有 400/404 风格。
+            self._json(
+                {"error": str(exc), "type": type(exc).__name__},
+                int(getattr(exc, "status", 400) or 400),
+            )
         except StoreError as exc:
             self._error(exc)
         except (DeepSeekError, LLMError) as exc:
@@ -418,6 +484,47 @@ class Handler(BaseHTTPRequestHandler):
             response_id=body.get("response_id"),
         )
         self._json({"ok": True, **result})
+
+    def _version_get(self, path: str) -> None:
+        """`GET /api/versions/<id>`：版本详情（snapshot/diff）；未知/非法 id → 404。"""
+        raw = path[len("/api/versions/"):]
+        if not raw.isdigit():
+            self._json({"error": "not found"}, 404)
+            return
+        try:
+            self._json(app().promotion().get_version(int(raw)))
+        except promote.PromotionError as exc:
+            self._json(
+                {"error": str(exc), "type": type(exc).__name__},
+                int(getattr(exc, "status", 404) or 404),
+            )
+
+    def _rollback_post(self) -> None:
+        """`POST /api/versions/rollback`：**只有用户**能发起的回退（ADR-0002）。
+
+        body `{"version_id": int|null}`；null = 回退到当前版本的上一版。回退
+        总是追加一个新版本（reason=user_rollback），不就地改写历史。
+        """
+        body = self._read_json()
+        version_id = body.get("version_id")
+        if version_id is not None and (
+            isinstance(version_id, bool) or not isinstance(version_id, int)
+        ):
+            raise ValueError("version_id 必须是整数或 null")
+        self._json(app().promotion().rollback(version_id))
+
+    def _policy_toggle_post(self, path: str) -> None:
+        """`POST /api/policies/<id>/toggle`：单条 Policy 停用/启用。
+
+        `enabled` 必须是 JSON 布尔（显式 bool 校验，不做 `bool("false")` 强转，
+        S1 口径）；未知 Policy 404。
+        """
+        policy_id = unquote(path[len("/api/policies/"):-len("/toggle")])
+        body = self._read_json()
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须是布尔值")
+        self._json({"ok": True, **app().promotion().set_policy_enabled(policy_id, enabled)})
 
     def _timbre_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)

@@ -5,6 +5,9 @@
 > **S2 已跑通**（2026-11-05）：加 `PiperEngine`，**`service.py` 一行未改**。
 > **B2 已接入**（2026-12-08）：TTS 后端由配置选择（默认 `http` = GSV 参考音色）；
 > 真音色未验收——缺用户提供的参考音频 wav + 逐字稿。
+> **B3 已接入**（2026-12-08）：主程序托管 GSV 进程（拉起/就绪/崩溃重启/退出清理），
+> 预热失败不阻塞启动，GSV 不可用时自动回落 SAPI。真 GSV 已用**合成参考音频**
+> 跑通「托管→真合成→停止」；用户真音色仍未验收（缺用户参考音频）。
 
 | 项 | 值 |
 | --- | --- |
@@ -229,10 +232,70 @@ uv run pytest -q
   声码器由 GSV 按 version 自动取。托管 YAML 由 `TTSConfig.gsv_yaml_text()` 生成到
   `data/gsv/tts_infer.yaml`——服务端启动会重写它，所以必须留在可写目录。
 - `http` 缺 `ref_audio_path` / `prompt_text` 时 `TTSConfig.engine_ready()` 为 False
-  （用户尚未提供参考音频的现状）：组合根不崩，预热失败降级留给 B3 托管票。
+  （用户尚未提供参考音频的现状）：组合根不崩，也不拉起 GSV，直接降级到系统音色
+  （B3 托管/降级）。
 
 > 真 GSV 合成未验证（2026-12-08）：缺用户提供的参考音频 wav + 逐字稿；HTTP 契约由
 > `tests/test_http_engine.py` 的假服务钉住，配置/权重路径由 `tests/test_tts_config.py` 钉住。
+
+## GSV 托管与降级（B3）
+
+`engine: http` 时由主程序（`server.py`）负责 GPT-SoVITS 独立运行时的生命周期，
+日常不用先手动开服务：
+
+- **先探端口再决定**：`127.0.0.1:<gsv_port>` 已被占用 → 协议探测
+  （`POST /tts {}` 期望 `400 {"message":"ref_audio_path is required"}`，零推理）。
+  健康则标记 `external` 复用、不 spawn；不健康则 `failed` 并降级——避免白等一次
+  完整模型加载才拿到退出码 3（GSV 事实笔记 §6.2）。
+- **托管启动**：未占用 → 写托管 YAML（默认 `data/gsv/tts_infer.yaml`，服务端启动会
+  重写它，**必须可写**）→ spawn
+  `runtime\python.exe -I api_v2.py -a 127.0.0.1 -p <port> -c <yaml>` → 轮询
+  TCP connect（`gsv_start_timeout` 默认 120s；冷启动实测 ~57-61s）→ 就绪后再做
+  一次协议探测。失败杀进程标 `failed`，**不抛异常**（调用方决定降级）。
+- **崩溃重启**：运行中退出 → 有限次退避重启（`gsv_restart_limit`，默认 3）；
+  退出码 3（端口占用）不热循环，先查端口；超限 `failed`。
+- **日志**：stdout/stderr 用线程按 **GBK**（`-I` 下是 cp936）`errors=replace` 解码，
+  保留截断 tail 供诊断，不阻塞主流程。
+- **退出清理**：`terminate → wait(5s) → kill`（Windows 无子进程需清理），
+  主程序退出时显式 stop，另有 `atexit` 兜底。
+- **不拉起的情形**：`engine_ready()` 为 False（缺 `ref_audio_path`/`prompt_text`，
+  用户尚未提供参考音频的现状）时不拉起 GSV、直接降级，不干等超时；
+  `gsv_autostart=false` 时不托管（用已在运行的外部服务）。
+- **降级包装**（`fallback.py`，`fallback_enabled` 默认 true）：GSV 首次失败后
+  **永久**切 SAPI（v1 不自动回切，避免每句都等 HTTP 超时）；`signature` 随之变成
+  SAPI 的——缓存键必须变，否则命中旧音色缓存；`voices()`/`loaded` 跟随活跃引擎。
+- **预热失败不阻塞**：`voice_app.warmup()` 按 ASR/TTS 分段容错，`server.prepare()`
+  打印 `[startup]` 警告后照常启动 Web。
+- `/api/health` 新增（只读）：`tts_engine`（活跃引擎）、`tts_degraded`、
+  `tts_service`（托管器 `state/pid/port/restarts/last_error/log_tail`）；
+  `/api/health` 的 `tts_loaded` 跟随活跃引擎。
+
+配置补充（`data/tts_config.json` 键名 = `TTSConfig` 字段）：
+`fallback_enabled`、`gsv_autostart`、`gsv_port`、`gsv_start_timeout`、
+`gsv_restart_limit`、`gsv_yaml_path`、`gsv_runtime_python`、`gsv_api_script` 等。
+
+### 真机验证（2026-12-08，`D:\Models\GPT-SoVITS-v5-20261006`，RTX 4060 Laptop）
+
+用 SAPI 不可用（本会话无音频驱动）时的替代方案：临时生成 5s/16kHz 单声道参考音频，
+临时配置 `TTSConfig(ref_audio_path=<临时>, prompt_text="这是用于测试的参考音频。")`：
+
+| 项 | 实测 |
+| --- | --- |
+| `GSVSupervisor.start()` | `running`，约 **26s**（热缓存；冷启动 ~57-61s），pid 有值、restarts=0 |
+| 托管 YAML | 写在可写目录（非模型目录出厂文件），服务端正常改写 |
+| 首次 `HttpEngine.synth` | **16.65s** → 0.44s 音频；含首句 prompt 缓存 + CUDA graph 捕获 |
+| 第二次 `synth` | **2.97s** → 4.68s 音频（GSV 服务端日志：`3.455 0.063 2.383 1.619`） |
+| 输出 WAV | **48000 Hz / mono / 16-bit**（v5 自报采样率），`RIFF/WAVE` 合法 |
+| `stop()` | **0.19s**，pid 归 null，端口释放、无子进程残留 |
+| 关服务后降级 | `FallbackTTSEngine`：真 HttpEngine 失败 → `degraded=true`、原因含超时、走 fallback 出 wav |
+| Web 全链路 | 默认配置（缺参考音频）：Web **315ms 启动**（ASR/TTS 预热失败只告警），一轮对话文字正常、`tts_error` 说明 SAPI 不可用；配置真 GSV 后：`tts_service.state=running`、chat `tts_ms≈12.9s`、音频 48kHz 11.92s、退出后 GSV 进程消失 |
+
+> 未验证：**用户真音色**（缺用户参考音频 wav + 逐字稿）；**真 SAPI 降级**（本会话
+> 无音频驱动，`SpVoice.AudioOutputStream` 报 0x8004503A，降级链路以 fake fallback
+> + 真 HttpEngine 失败验证）。
+> 环境备注：本会话沙箱禁止「工作区 python 拉起的孙进程」写工作区外路径，而 GSV 的
+> numba 缓存默认写模型目录；真机验证时用 `NUMBA_CACHE_DIR` 指到可写目录绕行。
+> 真实交互会话里模型目录可写（直接命令行启动实测通过），产品代码不需要该绕行。
 
 ## 结构
 
@@ -242,6 +305,9 @@ tts/
 │  ├─ splitter.py   切句：句末断 → 合并短句 → 超长硬切（纯函数，最好测）
 │  ├─ config.py     TTSConfig：JSON/环境变量/默认值 + 三后端选择 + GSV 托管配置（B2）
 │  ├─ engine.py     TTSEngine 协议 + SapiEngine + PiperEngine + make_engine()
+│  ├─ fallback.py   FallbackTTSEngine：GSV 失败后永久回落 SAPI（B3）
+│  ├─ supervisor.py GSVSupervisor：拉起/就绪探测/崩溃重启/退出清理（B3）
+│  ├─ http_engine.py HttpEngine：GSV api_v2 的 HTTP 适配器（B1）
 │  ├─ player.py     WavPlayer：异步播放 + 10ms 轮询取消
 │  ├─ service.py    队列 + 缓存 + 换代（generation）+ 统计（S2 未改动）
 │  ├─ sapi.py       COM 封装（枚举 / 朗读 / 合成）

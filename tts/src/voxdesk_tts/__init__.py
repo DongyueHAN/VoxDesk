@@ -6,6 +6,8 @@ S2：加入 `PiperEngine`，验证"换引擎不改调用方"。
 B1：加入 `HttpEngine`（GPT-SoVITS v5 本地 HTTP 服务，`docs/spec/tts-gsv.md`）。
 B2：加入 `TTSConfig` / `load_config`——三个后端由配置选择（默认 http），
     组合根 `server.app()` 从 `data/tts_config.json` 读。
+B3：加入 `GSVSupervisor`（托管 GPT-SoVITS 独立运行时）与 `FallbackTTSEngine`
+    （GSV 不可用时回落 SAPI，声音不断）。
 """
 
 from __future__ import annotations
@@ -16,15 +18,19 @@ from typing import Any
 from .config import ENGINES, TTSConfig, load_config, make_engine_from_config
 from .console import enable_utf8
 from .engine import DEFAULT_PIPER_MODEL, EngineVoice, PiperEngine, SapiEngine, TTSEngine
+from .fallback import FallbackTTSEngine
 from .http_engine import HttpEngine
 from .player import WavPlayer, wav_seconds
 from .sapi import Voice, list_voices, speak, synth_to_wav
 from .service import TTSService
 from .splitter import split
+from .supervisor import GSVSupervisor
 
 __all__ = [
     "DEFAULT_PIPER_MODEL",
     "EngineVoice",
+    "FallbackTTSEngine",
+    "GSVSupervisor",
     "HttpEngine",
     "PiperEngine",
     "SapiEngine",

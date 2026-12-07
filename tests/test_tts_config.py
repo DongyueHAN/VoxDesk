@@ -32,6 +32,7 @@ for candidate in (str(ROOT), str(ROOT / "tts" / "src")):
 
 import paths  # noqa: E402
 from voxdesk_tts import (  # noqa: E402
+    FallbackTTSEngine,
     HttpEngine,
     PiperEngine,
     SapiEngine,
@@ -132,6 +133,13 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(cfg.piper_rate, 0)
         self.assertIsNone(cfg.sapi_voice)
         self.assertEqual(cfg.sapi_rate, 0)
+
+    def test_fallback_enabled_defaults_true_and_json_can_disable(self) -> None:
+        # B3：http 引擎默认包降级（SAPI 顶住）；显式关闭才保留裸引擎
+        self.assertTrue(self.load_defaults().fallback_enabled)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp), {"fallback_enabled": False})
+            self.assertFalse(load_config(path, env={}).fallback_enabled)
 
 
 class ConfigSourceTests(unittest.TestCase):
@@ -391,6 +399,7 @@ class EngineReadyTests(unittest.TestCase):
         json.dumps(described)  # 供 B3 打日志/健康面，必须可序列化
         self.assertEqual(described["engine"], "http")
         self.assertTrue(described["ready"])
+        self.assertTrue(described["fallback_enabled"])  # B3：降级包装开关进诊断
         self.assertIn(AUDIO_URL, described["http_base_url"])
         self.assertEqual(described["gsv"]["version"], "v5turbo")
         self.assertEqual(Path(described["gsv"]["t2s_weights"]), PINNED_T2S)
@@ -511,12 +520,18 @@ class CompositionRootTests(unittest.TestCase):
                 loader.assert_called_once_with(server.paths.TTS_CONFIG)
             app.events().close()
         engine = app.tts()
-        self.assertIsInstance(engine, HttpEngine)
-        self.assertEqual(engine.base_url, AUDIO_URL)
-        self.assertEqual(engine.ref_audio_path, REF_AUDIO)
-        self.assertEqual(engine.prompt_text, PROMPT_TEXT)
-        self.assertEqual(engine.timeout, 8.0)
+        # B3 契约变更：http 引擎默认包 FallbackTTSEngine（配置齐全 → 不降级）。
+        # 配置 → 引擎的映射仍钉在 primary 上（B2 的断言保持原意）。
+        self.assertIsInstance(engine, FallbackTTSEngine)
+        self.assertFalse(engine.degraded)
+        primary = engine.primary
+        self.assertIsInstance(primary, HttpEngine)
+        self.assertEqual(primary.base_url, AUDIO_URL)
+        self.assertEqual(primary.ref_audio_path, REF_AUDIO)
+        self.assertEqual(primary.prompt_text, PROMPT_TEXT)
+        self.assertEqual(primary.timeout, 8.0)
         self.assertFalse(app.status()["tts_loaded"])  # 构造 ≠ 加载/就绪
+        self.assertEqual(app.status()["tts_engine"], "http")  # 活跃引擎（B3）
 
     def test_app_reads_engine_from_json_config_file(self) -> None:
         import server
@@ -556,9 +571,15 @@ class CompositionRootTests(unittest.TestCase):
                 app = server.app()
             app.events().close()
         engine = app.tts()
-        self.assertIsInstance(engine, HttpEngine)
-        self.assertEqual(engine.base_url, "http://127.0.0.1:9880")
-        self.assertFalse(engine.loaded)
+        # 默认配置缺参考音频 → B3 包装器初始降级到系统音色（HTTP 仍配置好可查）
+        self.assertIsInstance(engine, FallbackTTSEngine)
+        self.assertTrue(engine.degraded)
+        self.assertIn("参考音频", engine.fallback_reason or "")
+        self.assertIsInstance(engine.primary, HttpEngine)
+        self.assertEqual(engine.primary.base_url, "http://127.0.0.1:9880")
+        self.assertFalse(engine.primary.loaded)
+        self.assertEqual(app.status()["tts_engine"], "sapi")  # 活跃引擎 = fallback
+        self.assertTrue(app.status()["tts_degraded"])
 
 
 class PathsConstantsTests(unittest.TestCase):

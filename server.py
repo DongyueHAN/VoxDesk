@@ -12,7 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -83,6 +83,26 @@ def register_wav(name: str) -> None:
             _wavs.pop(old).unlink(missing_ok=True)
 
 
+def _static_target(relative: str) -> Path | None:
+    """把 `/static/` 后的相对路径解析为 STATIC 内的真实文件路径（S1）。
+
+    先解百分号编码，再拼接并 ``resolve()`` 规范化——展开 ``..``、Windows
+    反斜杠、盘符/绝对路径与符号链接——最后必须仍在 STATIC 内；越界一律
+    返回 None，由调用方回与未知路径相同的 404（不泄漏文件存在性、不回显
+    路径）。
+    """
+    try:
+        decoded = unquote(relative)
+        if "\x00" in decoded:
+            return None
+        target = (STATIC / decoded).resolve()
+        if not target.is_relative_to(STATIC.resolve()):
+            return None
+        return target
+    except (OSError, ValueError):
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "VoxDeskWeb/0.5"
 
@@ -129,7 +149,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
         elif path.startswith("/static/"):
-            target = STATIC / path[len("/static/"):]
+            target = _static_target(path[len("/static/"):])
+            if target is None or not target.is_file():
+                # 越界、缺失与目录统一 404：不泄漏存在性、不回显路径（S1）
+                self._json({"error": "not found"}, 404)
+                return
             ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
             self._file(target, ctype)
         elif path in ("/app.css", "/app.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):

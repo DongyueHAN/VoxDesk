@@ -35,6 +35,36 @@ MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 128 * 1024
 
+_TRUE_STRINGS = frozenset({"1", "true", "yes"})
+_FALSE_STRINGS = frozenset({"0", "false", "no"})
+
+
+def _as_bool(value: object, default: bool) -> bool:
+    """把 JSON 值/查询参数显式解析为布尔（S1，旧 API.md §8 #3）。
+
+    JSON 布尔照用；字符串 ``true/false/0/1/yes/no`` 大小写不敏感；数字
+    0/1 对应假/真；缺失（None）与未知值一律返回 ``default``——不抛 400，
+    保持既有宽进兼容。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_STRINGS:
+            return True
+        if text in _FALSE_STRINGS:
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+    return default
+
+
 APP: voice_app.VoiceApp | None = None
 _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
@@ -122,11 +152,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/health":
             self._json(app().status())
         elif path == "/api/chats":
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             self._json(app().store.list(archived=archived))
         elif path.startswith("/api/chats/"):
             chat_id = path.rsplit("/", 1)[-1]
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             try:
                 self._json(app().store.get(chat_id, archived=archived))
             except StoreError as exc:
@@ -312,12 +342,12 @@ class Handler(BaseHTTPRequestHandler):
             conversation_id=str(body.get("conversation_id") or ""),
             text=text,
             mode=str(body.get("mode") or "general"),
-            speak=bool(body.get("speak", True)),
-            web=bool(body.get("web", True)),
+            speak=_as_bool(body.get("speak"), True),
+            web=_as_bool(body.get("web"), True),
             source=str(body.get("source") or "text"),
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
-            track_playback=bool(body.get("track_playback", False)),
+            track_playback=_as_bool(body.get("track_playback"), False),
         )
         name = result.get("audio")
         if name:

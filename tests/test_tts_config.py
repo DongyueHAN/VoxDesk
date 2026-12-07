@@ -133,6 +133,13 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertIsNone(cfg.sapi_voice)
         self.assertEqual(cfg.sapi_rate, 0)
 
+    def test_fallback_enabled_defaults_true_and_json_can_disable(self) -> None:
+        # B3：http 引擎默认包降级（SAPI 顶住）；显式关闭才保留裸引擎
+        self.assertTrue(self.load_defaults().fallback_enabled)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp), {"fallback_enabled": False})
+            self.assertFalse(load_config(path, env={}).fallback_enabled)
+
 
 class ConfigSourceTests(unittest.TestCase):
     """配置源与优先级：显式 overrides > 环境变量 > JSON > 内置默认。"""
@@ -391,6 +398,7 @@ class EngineReadyTests(unittest.TestCase):
         json.dumps(described)  # 供 B3 打日志/健康面，必须可序列化
         self.assertEqual(described["engine"], "http")
         self.assertTrue(described["ready"])
+        self.assertTrue(described["fallback_enabled"])  # B3：降级包装开关进诊断
         self.assertIn(AUDIO_URL, described["http_base_url"])
         self.assertEqual(described["gsv"]["version"], "v5turbo")
         self.assertEqual(Path(described["gsv"]["t2s_weights"]), PINNED_T2S)

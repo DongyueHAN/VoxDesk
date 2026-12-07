@@ -2,7 +2,7 @@
 
 分支 `codex/continuous-dialogue`，基于兼容分支 `0c19c3f`，提交 `60b67e5`。两分支已推送到 `DongyueHAN/VoxDesk`，尚未合并，本分支按依赖顺序审查。实现决策见实现ADR-0014。后续可选耳机模式独立说明见 [HEADPHONE_BARGE_IN.md](HEADPHONE_BARGE_IN.md)，不改变本页原半双工流程。
 
-点“开始连续对话”，循环监听→首次自动提交→等待回答→本轮播完→下一轮监听。固定1376与冻结B均保留，F2和“开始一轮”仍可独立使用。朗读关闭时文字回复成功即可续听；播报中关闭朗读会跳过剩余声音。每轮调用原单轮接口，新turn_id、新ASR/VAD/策略状态，首轮成功后沿用同一conversation_id。
+点“开始连续对话”，循环监听→首次自动提交→等待回答→本轮播完→下一轮监听。固定1376与动态话轮检测均保留，F2和“开始一轮”仍可独立使用。朗读关闭时文字回复成功即可续听；播报中关闭朗读会跳过剩余声音。每轮调用原单轮接口，新turn_id、新ASR/VAD/策略状态，首轮成功后沿用同一conversation_id。
 
 ## 实现
 
@@ -21,11 +21,11 @@
 | --- | --- |
 | 原Python回归 | 181项通过，连续控制无后端业务改动 |
 | 控制器/播放定向检查 | `node --test tests/test_continuous_dialogue.cjs`：9项通过，含三轮同会话/唯一提交、朗读关闭、迟到响应/ended、错误暂停/显式恢复、独立音频实例、播放超时及自然结束前pause事件 |
-| 浏览器连续闭环 | 11项检查通过：固定有声3轮、固定无声3轮、冻结B有声3轮均同会话/不同turn且各提交一次；9次采集开始均不在请求或播报期间。取消/迟到响应/旧ended、换会话/隐藏/Escape、网络/媒体/设备失败与显式恢复通过。`out/continuous-work/browser.json`；0个未处理异常 |
+| 浏览器连续闭环 | 11项检查通过：固定有声3轮、固定无声3轮、动态话轮检测有声3轮均同会话/不同turn且各提交一次；9次采集开始均不在请求或播报期间。取消/迟到响应/旧ended、换会话/隐藏/Escape、网络/媒体/设备失败与显式恢复通过。`out/continuous-work/browser.json`；0个未处理异常 |
 | 单轮与F2浏览器回归 | 原6项检查通过，包含单轮连续两次、取消、F2真实ASR、换会话取消、真实Piper WAV解码播放；`out/auto-turn-work/browser.json` |
 | 真麦克风/扬声器听感 | **待测**。2026-12-07用户回复暂不方便说话，测试后再反馈；不将假麦克风测试当作人工验收 |
 
-浏览器测试使用现有normal录音，在既有补2s版本后再明确追加1000ms测试静音以覆盖冻结B兜底；夹具和来源哈希在`out/continuous-work/fixture.json`，不修改原录音、不入Git。实际跑Worklet、ASR、SileroVAD、策略、会话存储与Piper；LLM用本地脚本“收到。”保证短且确定的播报。网络/迟到响应/媒体错误用定向注入，不能声称这些测试验证了真实网络或人类听感。
+浏览器测试使用现有normal录音，在既有补2s版本后再明确追加1000ms测试静音以覆盖动态话轮检测兜底；夹具和来源哈希在`out/continuous-work/fixture.json`，不修改原录音、不入Git。实际跑Worklet、ASR、SileroVAD、策略、会话存储与Piper；LLM用本地脚本“收到。”保证短且确定的播报。网络/迟到响应/媒体错误用定向注入，不能声称这些测试验证了真实网络或人类听感。
 
 ```powershell
 node --test tests/test_continuous_dialogue.cjs
@@ -35,6 +35,6 @@ node tests/test_turn_worklet.cjs
 node tests/browser_continuous.cjs
 ```
 
-测试服务8814使用脚本回复；测试完成后已关闭。当前人工试用服务为 **http://127.0.0.1:8816/**，使用既有真实DeepSeek配置，通过忽略目录`.scratch/continuous-dialogue/start_continuous.py`复用原模型/环境；与原8800/8812分离。人工步骤：打开8816，选择策略，点击开始，连续完成三轮并确认声音结束后才重新亮起采集；试关闭朗读、停止/Escape及恢复。冻结B另试一次。用户方便后反馈，当前保持人工待测。
+测试服务8814使用脚本回复；测试完成后已关闭。当前人工试用服务为 **http://127.0.0.1:8816/**，使用既有真实DeepSeek配置，通过忽略目录`.scratch/continuous-dialogue/start_continuous.py`复用原模型/环境；与原8800/8812分离。人工步骤：打开8816，选择策略，点击开始，连续完成三轮并确认声音结束后才重新亮起采集；试关闭朗读、停止/Escape及恢复。动态话轮检测另试一次。用户方便后反馈，当前保持人工待测。
 
 PR标题：`feat: add continuous half-duplex dialogue with playback-aware rearm`。基线为`0c19c3f`，只审查连续控制器、播放完成隔离、必要UI挂接和验证；已推送，未发布或合并。真实网络超时后服务端是否已完成仍不可知，不自动重发旧轮；真实设备、权限及声音听感待用户验收。

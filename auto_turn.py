@@ -305,7 +305,7 @@ class TurnManager:
                     raise TurnError("上一轮仍在采集或释放模型，请稍后")
             if kind == "frozenB" and (self.scorer is None or self.scorer.process.poll() is not None):
                 if self.scorer_factory is None:
-                    raise TurnError("未配置冻结 B 评分器", 503)
+                    raise TurnError("未配置动态话轮检测评分器", 503)
                 self.scorer = self.scorer_factory()
             if self.vad_factory is None:
                 raise TurnError("未配置自动话轮 VAD", 503)

@@ -42,7 +42,7 @@ class SmartTurnProcess:
                 raise ValueError(ready.get("error", "模型未就绪"))
         except (ValueError, TypeError):
             self.close()
-            raise ValueError("冻结 B 不可用：检查 VOXDESK_TURN_PYTHON、VOXDESK_TURN_MODEL 及冻结依赖") from None
+            raise ValueError("动态话轮检测不可用：检查 VOXDESK_TURN_PYTHON、VOXDESK_TURN_MODEL 及冻结依赖") from None
         self.runtime = ready
 
     def _readline(self, timeout):
@@ -50,7 +50,7 @@ class SmartTurnProcess:
             return self.responses.get(timeout=timeout)
         except queue.Empty:
             self.close()
-            raise ValueError("冻结 B 评分进程超时") from None
+            raise ValueError("动态话轮检测评分进程超时") from None
 
     def __call__(self, audio):
         import numpy as np
@@ -59,10 +59,10 @@ class SmartTurnProcess:
         self.process.stdin.flush()
         line = self._readline(10)
         if not line:
-            raise RuntimeError("冻结 B 评分进程已退出")
+            raise RuntimeError("动态话轮检测评分进程已退出")
         result = json.loads(line)
         if "score" not in result:
-            raise RuntimeError("冻结 B 评分失败")
+            raise RuntimeError("动态话轮检测评分失败")
         return result
 
     def close(self):

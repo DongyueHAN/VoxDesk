@@ -38,7 +38,7 @@ test('three rounds keep conversation, submit once, and never listen before the m
   dialogue.stop();
 });
 
-test('TTS off resumes only after a successful text reply, fixed and frozen B',async()=>{
+test('TTS off resumes only after a successful text reply, fixed and dynamic turn detection',async()=>{
   for(const policy of ['fixed1376','frozenB']) {
     const response=deferred();const {dialogue,calls}=fixture({submit:()=>response.promise});
     dialogue.start(policy);await flush();

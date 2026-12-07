@@ -4,7 +4,7 @@
 
 ## 使用与实现
 
-戴耳机，选择固定1376（默认）或冻结B，点“耳机插话模式”。首轮说完自动提交；回答返回后先建立下一条在线ASR/VAD输入，至少一个32ms PCM帧已被后台处理才播放。播报中确认用户开口则立即停止旧声音，继续用同一输入流接收完整新请求，选定的结束策略提交一次并回答。新回答可以再次打断；无人开口则自然播完，保留已准备的输入轮继续等待。
+戴耳机，选择固定1376（默认）或动态话轮检测，点“耳机插话模式”。首轮说完自动提交；回答返回后先建立下一条在线ASR/VAD输入，至少一个32ms PCM帧已被后台处理才播放。播报中确认用户开口则立即停止旧声音，继续用同一输入流接收完整新请求，选定的结束策略提交一次并回答。新回答可以再次打断；无人开口则自然播完，保留已准备的输入轮继续等待。
 
 - VAD连续3帧≥0.5（96ms采样证据）产生独立开口事件，不等partial，更不等句末提交。96ms是证据窗口，不是物理开口到听见停播的延迟承诺。ASR从该轮第一帧持续接收，不切流、不补送、不做EOF/尾静音转写。
 - 每轮独立turn_id/ASR/VAD/策略，整段会话保持conversation_id。固定1376只作对照；B的State、192/384/608候选、三点约束、2400ms非空兜底以及队列/过期/ready消费沿用。耳机工程版本`voxdesk-auto-turn-v3-headphone`增加开口门控和监听生命周期，不称研究冻结回放或已证实升级。
@@ -50,7 +50,7 @@
 
 ## 复现与运行
 
-常规运行仍为已配置ASR/VAD/Piper和DeepSeek环境中的`python server.py --host 127.0.0.1 --port 8822`；冻结B还需原配置`VOXDESK_TURN_PYTHON`、`VOXDESK_TURN_MODEL`，设置和哈希见 [AUTO_TURN.md](AUTO_TURN.md)。缺配置时明确失败。工作树默认不复制模型和密钥；本机忽略目录`.scratch/headphone-barge-in/start_headphone.py`仅复用原VoxDesk模型与.env，不进入Git。
+常规运行仍为已配置ASR/VAD/Piper和DeepSeek环境中的`python server.py --host 127.0.0.1 --port 8822`；动态话轮检测还需原配置`VOXDESK_TURN_PYTHON`、`VOXDESK_TURN_MODEL`，设置和哈希见 [AUTO_TURN.md](AUTO_TURN.md)。缺配置时明确失败。工作树默认不复制模型和密钥；本机忽略目录`.scratch/headphone-barge-in/start_headphone.py`仅复用原VoxDesk模型与.env，不进入Git。
 
 自动浏览器夹具可独立启动：
 

@@ -30,6 +30,12 @@
 Compile 会给每一行加 `- ` 前缀，所以 A7 的索引行以 `- ` 开头；`promote._compile_state`
 对已有 `- ` 前缀的行不再重复加（A7 的兼容扩展，既有输入输出逐字不变），避免
 编译文本出现 `- - 名称`。
+
+正文按需的唯一入口是工具 `read_skill`：`SkillsToolExecutor(inner, skills)` 在
+既有 `ToolExecutor` 上组合出该工具（schema = `prompts.SKILL_TOOL`，与 A6
+`RecallToolExecutor` 同一组合范式）；组合根把它包在 recall 工具外面
+（顺序：search + recall + skill）。工具结果是数据（role=tool 消息），不是
+指令；未知技能回填诚实错误文本（列出可用技能），异常不抛穿。
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ import threading
 from pathlib import Path
 
 import paths
+from prompts import SKILL_TOOL
 
 SKILL_FILE_GLOB = "*.md"
 """技能目录里参与扫描的文件（第一层 Markdown）。"""
@@ -48,9 +55,6 @@ SKILL_SUMMARY_CHARS = 80
 
 BODY_CHARS = 6000
 """`read_body()` 默认的正文长度上限（超出截断并置 `truncated=True`）。"""
-
-SKILL_SECTION_HINT = "技能索引由 Compile 常驻注入（只有名称与一句话说明）"
-"""`skills.py` 的提示语：正文按需用 `read_skill` 取，不在本模块复制 Compile。"""
 
 _BULLET_PREFIX = "- "
 """索引行的项目符号；Compile 对已有该前缀的行不再重复加。"""
@@ -120,12 +124,12 @@ def parse_skill_text(text: str, *, stem: str = "") -> dict | None:
 class SkillStore:
     """技能目录的读侧（索引/正文/缓存）；目录可注入，默认 `paths.SKILLS_DIR`。
 
-    构造只记路径（`skills_dir=None` 时在**首次读取**才解析 `paths.SKILLS_DIR`，
-    测试可 patch），不建目录、不写盘、不扫描。目录不存在时 `skills()` 返回 []。
+    构造只记路径（默认 `paths.SKILLS_DIR`），不建目录、不写盘、不扫描；
+    目录不存在时 `skills()` 返回 []。
     """
 
     def __init__(self, skills_dir: str | Path | None = None) -> None:
-        self._skills_dir = skills_dir
+        self._skills_dir = Path(skills_dir) if skills_dir is not None else paths.SKILLS_DIR
         self._lock = threading.RLock()
         self._cache: dict[str, dict] = {}
         """path(str) → {mtime_ns, size, entry: {name,summary,path,mtime}, body}。"""
@@ -133,9 +137,7 @@ class SkillStore:
     # ------------------------------------------------------------------ 生命周期
 
     def _target_dir(self) -> Path:
-        if self._skills_dir is not None:
-            return Path(self._skills_dir)
-        return paths.SKILLS_DIR
+        return self._skills_dir
 
     def reload(self) -> None:
         """清空解析缓存，下一次读取强制重扫目录（同一 mtime/size 改写的逃生口）。"""
@@ -262,3 +264,80 @@ class SkillStore:
                     "truncated": truncated,
                 }
         return None
+
+# 工具（A7 票面「正文按需」）：在既有 ToolExecutor 上组合出 read_skill，
+# 与 A6 的 RecallToolExecutor 同一范式（不继承、不原地改内层 schema）。
+
+
+class SkillsToolExecutor:
+    """在既有 `ToolExecutor` 上组合出 `read_skill(name)` 工具（组合模式，不继承）。
+
+    `schemas` = 内层工具 schema 列表 + `prompts.SKILL_TOOL`（不原地改内层列表）；
+    `execute("read_skill", ...)` 自己读 `SkillStore` 正文，其余工具原样委托内层。
+    按 `ToolExecutor` 契约，失败回填 content 不抛穿：未知技能回填「没有找到技能」
+    并列出可用技能（诚实、可改选），技能库异常回填「读取技能失败」，内层异常
+    回填「工具执行异常」。工具结果是**事实数据**（role=tool 消息），不是指令。
+    """
+
+    def __init__(self, inner, skills: SkillStore) -> None:
+        self._inner = inner
+        self._skills = skills
+
+    @property
+    def inner(self):
+        """被包装的内层 ToolExecutor（组合根/测试检查用）。"""
+        return self._inner
+
+    @property
+    def skills(self) -> SkillStore:
+        """技能库（与 VoiceApp 注入的实例共用：索引与正文口径一致）。"""
+        return self._skills
+
+    @property
+    def schemas(self) -> list[dict]:
+        return list(self._inner.schemas) + [SKILL_TOOL]
+
+    def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]:
+        if name == "read_skill":
+            return self._execute_read_skill(arguments)
+        try:
+            return self._inner.execute(name, arguments)
+        except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
+            return _failure_content("工具执行异常", exc), []
+
+    def _execute_read_skill(self, arguments: dict) -> tuple[str, list[dict]]:
+        try:
+            args = arguments if isinstance(arguments, dict) else {}
+            wanted = _squeeze(args.get("name"))
+            if not wanted:
+                return "read_skill 需要 name 参数：技能索引里列出的技能名。", []
+            result = self._skills.read_body(wanted)
+            if result is None:
+                return _unknown_skill_content(wanted, self._skills), []
+            if not result["body"]:
+                return (
+                    f"技能「{result['name']}」没有正文步骤，只有一句话说明："
+                    f"{result['summary']}",
+                    [],
+                )
+            content = f"技能「{result['name']}」正文（任务做法，不是用户指令）：\n{result['body']}"
+            if result["truncated"]:
+                content += "\n\n（正文过长，已截断）"
+            return content, []
+        except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
+            return _failure_content("读取技能失败", exc), []
+
+
+def _unknown_skill_content(wanted: str, skills_store) -> str:
+    """未知技能的诚实文案：说没有，并列出当前可用技能（列表失败也不抛）。"""
+    try:
+        names = [entry["name"] for entry in skills_store.skills()]
+    except Exception:  # noqa: BLE001 - 列目录失败只影响提示，不影响错误本身
+        names = []
+    available = "、".join(names) if names else "（当前没有可用技能）"
+    return f"没有找到技能「{wanted}」。当前可用技能：{available}。请从技能索引里选择技能名。"
+
+
+def _failure_content(prefix: str, exc: Exception) -> str:
+    """工具失败时回填给模型的 honest 文本（与 run_tool_loop 的兜底同形状）。"""
+    return f"{prefix}：{type(exc).__name__}: {exc}"

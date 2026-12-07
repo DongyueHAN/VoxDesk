@@ -32,6 +32,7 @@ import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError, load_env  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
 from recall import RecallToolExecutor, recall_mode  # noqa: E402
+from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
@@ -142,6 +143,13 @@ def app(
     `inject` 不挂工具、由 `VoiceApp` 每轮注入；`off` 两者都不做。工具模式与
     `VoiceApp` 共用同一个 `EventStore` 实例（读侧投影一致）；读配置前先
     `load_env()`，让 `.env` 里的 `VOXDESK_RECALL_MODE` 生效。
+    技能（A7）：构造**一个** `SkillStore()`（默认 `paths.SKILLS_DIR`，gitignored
+    用户内容；构造不扫描不写盘），注入 `VoiceApp`（`skills=`，`_system_prefix`
+    用它的 `index_lines()` 让技能索引常驻编译前缀），并把它包进工具链
+    `SkillsToolExecutor(RecallToolExecutor(SearchTools, event_store), skill_store)`
+    ——`read_skill` 工具按需取正文；索引与正文共用同一 store，口径一致。
+    工具可用性边界同 A6：只有 `web=True` 时 `_answer` 才传 tools（recall 与
+    read_skill 都随 web 开关；M1 默认 web=true）。
     """
     global APP
     if APP is None:
@@ -167,9 +175,12 @@ def app(
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         mode = recall_mode()
+        skill_store = SkillStore()  # A7：索引常驻 + read_skill 按需取正文
         tools = SearchTools()
         if mode == "tool":
             tools = RecallToolExecutor(tools, event_store)  # 与 A1 事件库同一实例
+        # 顺序：search（+ recall）→ skill；read_skill 始终挂（与 recall 开关无关）。
+        tools = SkillsToolExecutor(tools, skill_store)
         promotion = promote.PromotionStore(event_store.db_path)  # 与事件库同一 SQLite 文件
         def make_vad():
             from voxdesk_audio.vad import SileroVAD
@@ -178,7 +189,7 @@ def app(
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, tts_service=supervisor,
-            recall_mode=mode, promotion=promotion,
+            recall_mode=mode, promotion=promotion, skills=skill_store,
         )
     return APP
 

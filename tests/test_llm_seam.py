@@ -55,6 +55,7 @@ from providers import (  # noqa: E402
 )
 from recall import RecallToolExecutor  # noqa: E402
 from search import DeepSeekSearch  # noqa: E402
+from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 
 RESPONSE_KEYS = {
     "conversation_id",
@@ -531,13 +532,22 @@ class CompositionRootTests(unittest.TestCase):
                 voice_app.paths, "EVENTS_DB", base / "events.db"
             ), mock.patch.object(
                 voice_app.paths, "CHATS_DIR", base / "chats"
-            ), mock.patch.object(voice_app.paths, "ARCHIVE_DIR", base / "archive"):
+            ), mock.patch.object(
+                voice_app.paths, "ARCHIVE_DIR", base / "archive"
+            ), mock.patch.object(
+                voice_app.paths, "SKILLS_DIR", base / "skills"
+            ):
                 app = server.app()
                 self.assertIsInstance(app.llm(), DeepSeekLLM)
-                # A6 契约变更：tool 集合 = web 工具 + recall（默认 VOXDESK_RECALL_MODE=tool），
-                # 组合根用 RecallToolExecutor 包装 SearchTools；VoiceApp 仍原样透传注入的 executor。
-                self.assertIsInstance(app.tools(), RecallToolExecutor)
-                self.assertIsInstance(app.tools().inner, SearchTools)
+                # A6/A7 契约变更：tool 集合 = web 工具 + recall（默认
+                # VOXDESK_RECALL_MODE=tool）+ read_skill；组合根用
+                # SkillsToolExecutor 包 RecallToolExecutor 包 SearchTools，
+                # VoiceApp 仍原样透传注入的 executor。
+                self.assertIsInstance(app.tools(), SkillsToolExecutor)
+                self.assertIsInstance(app.tools().inner, RecallToolExecutor)
+                self.assertIsInstance(app.tools().inner.inner, SearchTools)
+                self.assertIsInstance(app.skills(), SkillStore)
+                self.assertIs(app.tools().skills, app.skills())
                 self.assertIsNone(app.llm().model)  # transport 未构造
                 status = app.status()
                 self.assertTrue(status["ok"])
@@ -559,7 +569,11 @@ class CompositionRootTests(unittest.TestCase):
                 voice_app.paths, "EVENTS_DB", base / "events.db"
             ), mock.patch.object(
                 voice_app.paths, "CHATS_DIR", base / "chats"
-            ), mock.patch.object(voice_app.paths, "ARCHIVE_DIR", base / "archive"):
+            ), mock.patch.object(
+                voice_app.paths, "ARCHIVE_DIR", base / "archive"
+            ), mock.patch.object(
+                voice_app.paths, "SKILLS_DIR", base / "skills"
+            ):
                 os.environ.pop(llm_module.KEY_ENV, None)
                 app = server.app()  # 缺 key：组合根不 raise
                 app.store = store.ConversationStore(base / "chats", base / "archive")

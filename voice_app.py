@@ -38,6 +38,7 @@ from recall import (  # noqa: E402
     recall as recall_history,
     recall_mode as resolve_recall_mode,
 )
+from skills import SkillStore  # noqa: E402
 from store import ConversationStore  # noqa: E402
 from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体引擎不在此 import）
 
@@ -84,6 +85,7 @@ class VoiceApp:
         tts_service: object | None = None,
         recall_mode: str | None = None,
         promotion: PromotionStore | None = None,
+        skills: SkillStore | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -123,6 +125,12 @@ class VoiceApp:
         A5 起 `_build_messages` 每轮把 `promotion().compile_current(会话 mode)`
         作为 system **稳定前缀**（主链路；读失败回退基线并告警，见
         `_system_prefix`），`mode` 映射到对应 Persona 卡。
+        可选 skills（A7）由组合根注入 `SkillStore`；未注入时懒创建默认
+        `SkillStore()`（路径 `paths.SKILLS_DIR`，构造不扫描不写盘，测试可
+        patch）。技能**索引**每轮常驻在 system 稳定前缀（
+        `compile_current(mode, skill_index=...)`），**正文**不进入前缀，由
+        模型经 `read_skill` 工具按需取；技能索引读取失败只告警、退化为无
+        技能段，不影响聊天主链路。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -134,6 +142,7 @@ class VoiceApp:
         self._tts_service: object | None = tts_service
         self._recall_mode = resolve_recall_mode(recall_mode)
         self._promotion: PromotionStore | None = promotion
+        self._skills: SkillStore | None = skills
         self._context_promote_marks: dict[str, int] = {}
         self._context_promote_lock = threading.Lock()
         self._tts_lock = threading.Lock()
@@ -262,6 +271,16 @@ class VoiceApp:
             self._promotion = PromotionStore(db_path)
         return self._promotion
 
+    def skills(self) -> SkillStore:
+        """技能库（A7）：组合根注入的 `SkillStore`；未注入时懒创建默认实例。
+
+        默认 `SkillStore()` 只记 `paths.SKILLS_DIR`，**首次读取**才扫描目录；
+        构造/import 不建目录、不写盘（测试 patch 路径或注入临时目录）。
+        """
+        if self._skills is None:
+            self._skills = SkillStore()
+        return self._skills
+
     # ------------------------------------------------------------------ ASR
 
     def transcribe(self, raw: bytes) -> dict:
@@ -369,24 +388,41 @@ class VoiceApp:
         created_new = not chat.get("messages")
         return conversation_id, chat, mode, created_new
 
-    def _system_prefix(self, mode: str) -> str:
-        """编译注入的 system 前缀（A5）：当前 Persona/Policy → 稳定文本。
+    def _skill_index(self) -> list[str]:
+        """常驻技能索引行（A7）：`skills().index_lines()`；读取失败告警并退化。
 
-        正常路径**逐字**等于 `promotion().compile_current(mode)`（A4 编译：
-        技能索引 > 规约 > Persona；不含日期/随机/每轮变量，可命中厂商前缀
-        缓存——命中是软目标不是契约）。组合根注入的 `PromotionStore` 用作
-        长生命周期实例；未注入（测试/脚本）时用一次性连接读编译文本再关闭，
-        **不**在事件库上留长连接（Windows 会锁住临时目录，也避免读前缀就
-        常驻一个库句柄）。编译失败（库损坏 / 注入的 fake 没有该能力）时回退
-        行为基线 `【Persona】\\n + prompts.system_prompt(mode)` 并告警：聊天
-        是主链路，不因为读不到定制状态就整轮失败。
+        技能目录是用户内容（可能被删/权限坏），索引是主链路的增强而不是
+        依赖：读不到就当这轮没有技能，聊天照常。
         """
         try:
+            return self.skills().index_lines()
+        except Exception as exc:  # noqa: BLE001 - 索引是增强，失败不阻断聊天
+            print(
+                f"[voice_app] 技能索引读取失败（本轮无技能索引）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return []
+
+    def _system_prefix(self, mode: str) -> str:
+        """编译注入的 system 前缀（A5/A7）：Persona/Policy + **技能索引** → 稳定文本。
+
+        正常路径**逐字**等于 `promotion().compile_current(mode, skill_index=
+        skills().index_lines())`（A4 编译：技能索引 > 规约 > Persona；不含日期/
+        随机/每轮变量，可命中厂商前缀缓存——命中是软目标不是契约）。只注入
+        技能**索引**（名称 + 一句话说明），正文由模型经 `read_skill` 工具按需取。
+        组合根注入的 `PromotionStore` 用作长生命周期实例；未注入（测试/脚本）时
+        用一次性连接读编译文本再关闭，**不**在事件库上留长连接（Windows 会锁住
+        临时目录，也避免读前缀就常驻一个库句柄）。编译失败（库损坏 / 注入的
+        fake 没有该能力）时回退行为基线 `【Persona】\\n + prompts.system_prompt(mode)`
+        并告警：聊天是主链路，不因为读不到定制状态就整轮失败。
+        """
+        skill_index = self._skill_index()
+        try:
             if self._promotion is not None:
-                return self._promotion.compile_current(mode)
+                return self._promotion.compile_current(mode, skill_index=skill_index)
             promotion = PromotionStore(self.events().db_path)
             try:
-                return promotion.compile_current(mode)
+                return promotion.compile_current(mode, skill_index=skill_index)
             finally:
                 promotion.close()
         except Exception as exc:  # noqa: BLE001 - 注入是主链路，读不到就回退基线
@@ -397,13 +433,14 @@ class VoiceApp:
             return f"{PERSONA_SECTION}\n{system_prompt(mode)}"
 
     def _build_messages(self, chat: dict, *, mode: str, text: str, web: bool) -> list[dict]:
-        """稳定前缀（编译注入的 Persona/Policy）→ 关网声明 → 回忆注入 → 历史 → 本轮用户。
+        """稳定前缀（编译注入的 Persona/Policy + 技能索引）→ 关网声明 → 回忆注入 → 历史 → 本轮用户。
 
-        A5：首条 system 是 `promotion().compile_current(mode)` 的**逐字稳定**
-        文本（默认状态 = `【Persona】\\n` + 原 `prompts.system_prompt(mode)`，
+        A5/A7：首条 system 是 `promotion().compile_current(mode, skill_index=
+        skills().index_lines())` 的**逐字稳定**文本（技能索引段在规约与 Persona
+        之前；默认状态 = `【Persona】\\n` + 原 `prompts.system_prompt(mode)`，
         行为基线不漂）；每轮变化的东西（web 声明、回忆、历史、本轮 user）都
         排在稳定前缀之后，以尽量命中厂商前缀缓存。`mode` 由会话决定，映射到
-        对应的 Persona 卡。
+        对应的 Persona 卡。技能正文不进入前缀，由 `read_skill` 工具按需取。
         `recall_mode == "inject"`（A6）时，在 system 之后、历史之前插一条
         「相关回忆」system 消息，内容来自 `recall(query=本轮用户 text)`；
         无命中不插。回忆是旁路：检索失败只告警，不改变回答/存储/TTS 行为。

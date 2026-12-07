@@ -3,6 +3,29 @@
 本项目从快速 demo 进入正常开发后，发布记录以本文 + Git tag 为准。
 格式参考 Keep a Changelog；版本号按需使用 `w0.x` / SemVer。
 
+## [w0.9] - 2026-12-08
+
+### Added
+
+- **A 线 · 定制层**：事件日志与投影（`events.py`，SQLite、中文检索、遗留 JSON 幂等回填 `source=migration`）、尾注信号面（`signals.py`，六按钮/属性多选纠正/额度显隐）、分类器（`classifier.py`，只分类不评审、稳定前缀提示）、晋升与版本（`promote.py`，会话边界/快照 diff/单条 Policy 停用/用户回滚）、编译注入（system 稳定前缀、mode→Persona）、回忆工具（`recall.py` + 每轮注入开关）、技能库（`skills.py`，索引常驻、`read_skill` 正文按需）；隐式纠正信号与「判断器认定」边界（ADR-0004）。
+- **B 线 · TTS 后端**：`HttpEngine`（GPT-SoVITS POST /tts、原子落盘、缓存键）、`TTSConfig`（三后端配置切换、v5 权重钉死、可写 v5 YAML 生成）、`GSVSupervisor`（拉起/健康检查/崩溃重启/退出清理/GBK 日志）、`FallbackTTSEngine`（预热失败不阻塞、永久回落 SAPI、签名随活跃引擎变）。
+- **C 线 · 厂商模板**：五模板数据表 + OpenAI 兼容共享 transport + claude 独立 adapter（system 顶层、x-api-key）；usage 归一化（三键 + 可选 `cache_hit_tokens`，缺失不产键）与落库/响应。
+- **S 安全票**：`/static/*` 目录包含性校验 + 显式 bool 解析；`web_fetch` SSRF 五条校验（DNS 全量/私网回环/重定向链/响应体上限/公网 http-s）与 fake-ip 例外；预算耗尽强制末轮 DSML 标记清洗。
+- 测试与验证资产：全量测试 804 passed / 4 skipped / 290 subtests；真实 DeepSeek golden set（隐式纠正红/绿、长度变短、golden harness `goldenset.py`）；假 HTTP 厂商/GSV 契约测试；headless Chrome CDP fixture 与真机 GSV/supervisor 验证脚本（临时产物不入库）。
+
+### Changed
+
+- 默认 TTS 引擎切为 `http`（GPT-SoVITS v5）；缺用户参考音频时组合根初始降级 SAPI，`server.prepare()` 预热失败不阻塞 Web 启动。
+- `/api/chat` additive：`usage`（可 null）、可选 `regenerate_index`（就地重新生成）；`/api/health` additive：`tts_engine`/`tts_degraded`/`tts_service`。
+- `voice_app` 聊天 system 前缀改为 Compile 输出（技能索引 > 规约 > Persona），`prompts.system_prompt` 保留为基线种子；`web=False` 只隐藏联网工具，`recall`/`read_skill` 保留；claude 模板工具轮降级为单轮无工具（不阻塞对话）。
+- 事件库为新增旁路，会话 JSON 存储契约（30 活跃/100 归档/1MB/原子写）不变（ADR-0003）。
+
+### Fixed
+
+- S1：`/static/*` 路径穿越（`..`/编码/反斜杠/绝对路径/junction）与 `bool("false")` 判真；S2：`web_fetch` SSRF 与重定向链校验缺口（默认接入，探测失败降级告警）；S3：工具预算耗尽强制末轮 DSML 标记泄漏。
+- 代码评审收尾（`8a166fa`）：补隐式纠正信号入口（M1 用户故事 1 此前无路径）、规则文本改可执行祈使句、重新生成就地替换不重复落库、工具边界、S2 重定向接线、术语与重复 helper 清理。
+- `tests/test_tts_seam.py` 采样率断言按用户批准放宽为「引擎自报、下游只校验有效可播放」（契约变更，报告已登记）。
+
 ## [Unreleased] - 2026-12-07
 
 ### Changed

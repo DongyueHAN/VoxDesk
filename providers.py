@@ -669,6 +669,17 @@ class SearchTools:
         return TOOLS
 
 
+def _transport_supports_tools(transport: object) -> bool:
+    """transport 的工具能力声明：默认 True；claude 模板 v1 显式 `False`。
+
+    `llm_claude.ClaudeChat.supports_tools = False` 表示它不映射 Anthropic tools
+    形状；`DeepSeekLLM.complete` 据此把带工具的轮次降级为单轮无工具并告警，
+    避免「切 claude 即不可聊」（code-review D）。注入的 fake transport 无该属性
+    时按支持工具处理（既有测试面不变）。
+    """
+    return bool(getattr(transport, "supports_tools", True))
+
+
 class DeepSeekLLM:
     """`LLMProvider` adapter：懒构造单轮 transport（按配置）+ 共享循环。
 
@@ -689,6 +700,10 @@ class DeepSeekLLM:
     C2：`complete` 出口把 transport 的**原始** usage 归一化（缓存字段路径来自
     transport 所属模板；注入的 fake transport 无模板时回落到当前配置模板），
     transport 本身保持原样返回原始 usage。
+
+    code-review D：`complete` 检测 `transport.supports_tools is False`（claude
+    模板 v1）时把带工具的轮次**降级为单轮无工具**并打印告警，不抛错——编排层
+    优雅降级，切 claude 仍可聊天（spec「改一行配置就能聊」）。
     """
 
     def __init__(
@@ -753,6 +768,16 @@ class DeepSeekLLM:
 
         try:
             transport = self._ensure_transport()
+            if tools is not None and not _transport_supports_tools(transport):
+                # 编排层优雅降级（code-review D）：claude 模板 v1 不映射工具调用；
+                # 带工具的轮次改成单轮无工具调用（联网关闭语义），不抛错——切
+                # claude 仍可正常聊天（spec「改一行配置就能聊」）。
+                print(
+                    "[providers] claude 模板 v1 不支持工具调用：本轮降级为单轮无工具"
+                    "（联网关闭语义）",
+                    flush=True,
+                )
+                tools = None
             reply = run_tool_loop(
                 transport,
                 messages,

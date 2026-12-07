@@ -744,6 +744,39 @@ class ToolBoundaryTests(OrchestrationCase):
         self.assertEqual([schema["function"]["name"] for schema in chain.schemas], before)
 
 
+class ClaudeTemplateDegradeTests(OrchestrationCase):
+    """code-review D：claude 模板下 web=True 也能聊（工具轮降级单轮 + 告警）。"""
+
+    def test_web_chat_with_claude_transport_returns_text_without_tools(self) -> None:
+        class ClaudeLikeTransport:
+            supports_tools = False
+            model = "claude-like"
+
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            def chat(self, messages, *, tools=None, max_tokens=900, temperature=0.7):
+                self.calls.append({"tools": tools, "messages": messages})
+                if tools:
+                    raise AssertionError("claude 模板不应带工具请求")
+                return ChatReply(text="Claude 回答", model="claude-like")
+
+        transport = ClaudeLikeTransport()
+        self.app._llm_provider = DeepSeekLLM(transport_factory=lambda: transport)  # noqa: SLF001
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        out = StringIO()
+        with redirect_stdout(out):
+            result = self.chat(web=True)
+        self.assertEqual(result["reply"], "Claude 回答")
+        self.assertEqual(result["sources"], [])
+        self.assertEqual(result["tool_rounds"], 0)
+        self.assertIn("claude 模板 v1 不支持工具调用", out.getvalue())
+        self.assertEqual(len(transport.calls), 1)
+        self.assertIsNone(transport.calls[0]["tools"])
+
+
 class ContractTests(OrchestrationCase):
     """ticket 05 contract：只依赖抽象；未注入 → Null fail-fast。"""
 

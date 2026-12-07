@@ -1,0 +1,314 @@
+"""classifier.py 的测试（A3 分类器：信号事件 → 候选）。
+
+接缝（票面 A3；docs/spec/conditioning.md §测试决策 Seam 2）：
+- `classifier.classify_signal`：显式否定（不喜欢/重新生成 + 属性）按
+  `signals` 路由表**直接**产出高置信候选，不调模型；一个属性都没选但有文本
+  时才是 LLM 窄调用（fake LLM 注入，**绝不真调模型**）。
+- `classifier.classify_and_record` / `classify_pending`：候选只追加为
+  `type="candidate"` 事件，幂等；A4 晋升读这批事件。
+- `classifier.build_classify_messages`：稳定前缀（system + Persona/Policy
+  快照）在前、信号 + 分类指令在尾部（前缀缓存是软目标，不是契约）。
+
+期望值来自独立规格（docs/design/user-signals.md §属性维度决定路由、
+§分类器不是评审器），不 import 实现里的路由表做同义反复。
+测试不真调模型、不发网络请求、不写仓库 data/（临时目录注入）。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "src")):
+    if candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+import classifier  # noqa: E402
+import signals  # noqa: E402
+import store  # noqa: E402
+from events import EventStore  # noqa: E402
+from providers import Reply  # noqa: E402
+
+STAMP = "2026-12-01T10:00:00+0800"
+LEARNING_TYPES = frozenset({"like", "dislike", "regenerate"})
+
+# design §属性维度决定路由 的独立规格（不 import 实现）。
+FACET_TARGETS = {
+    "personality": "persona",
+    "tone": "persona",
+    "address": "persona",
+    "length": "policy",
+    "format": "policy",
+    "structure": "policy",
+    "out_of_scope": "policy",
+    "forbidden_speech": "policy",
+    "timbre": "tts",
+    "speed": "tts",
+    "volume": "tts",
+    "content_error": "recall",
+    "wrong_fact": "recall",
+}
+
+
+def signal_event(
+    event_id: int = 1,
+    *,
+    signal_type: str = "dislike",
+    facets=(),
+    text: str = "",
+    needs_classification: bool | None = None,
+    learning: bool | None = None,
+) -> dict:
+    """A2 `signals.record_signal` 真实 payload 形状的事件 dict（get_event 形状）。"""
+    facet_list = list(facets)
+    if learning is None:
+        learning = signal_type in LEARNING_TYPES
+    if needs_classification is None:
+        needs_classification = signal_type == "dislike" and not facet_list and bool(text)
+    return {
+        "id": event_id,
+        "type": "signal",
+        "conversation_id": "c1",
+        "response_id": None,
+        "occurred_at": "2026-12-01T10:00:00+08:00",
+        "event_date": "2026-12-01",
+        "source": "live",
+        "external_key": None,
+        "payload": {
+            "signal_type": signal_type,
+            "facets": facet_list,
+            "text": text,
+            "learning": learning,
+            "needs_classification": needs_classification,
+            "answer": {"response_index": 1, "response_id": None, "created_at": STAMP},
+        },
+    }
+
+
+class FakeLLM:
+    """LLMProvider fake：记录 messages、返回脚本化文本；不碰网络/模型。"""
+
+    def __init__(self, text: str = "[]", *, error: Exception | None = None) -> None:
+        self.text = text
+        self.error = error
+        self.calls: list[list[dict]] = []
+
+    @property
+    def call_count(self) -> int:
+        return len(self.calls)
+
+    def complete(self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7):
+        self.calls.append(messages)
+        if self.error is not None:
+            raise self.error
+        return Reply(text=self.text, model="fake-model")
+
+
+class CandidateShapeTests(unittest.TestCase):
+    """Candidate 是 A3 → A4 的稳定交接面（payload 字段名即契约）。"""
+
+    def test_to_payload_has_stable_keys_and_round_trips(self):
+        candidate = classifier.Candidate(
+            facet="format",
+            target="policy",
+            kind="policy_candidate",
+            suggested_text="不要使用列表",
+            confidence=0.86,
+            source_signal_event_id=7,
+            guessed=True,
+            signal_type="dislike",
+        )
+        payload = candidate.to_payload()
+        self.assertEqual(
+            set(payload),
+            {
+                "facet",
+                "target",
+                "kind",
+                "suggested_text",
+                "confidence",
+                "source_signal_event_id",
+                "guessed",
+                "signal_type",
+            },
+        )
+        self.assertEqual(classifier.Candidate.from_payload(payload), candidate)
+        self.assertEqual(json.loads(json.dumps(payload))["facet"], "format")
+
+    def test_from_payload_rejects_unknown_facet(self):
+        payload = {
+            "facet": "loudness",
+            "target": "policy",
+            "kind": "policy_candidate",
+            "suggested_text": "x",
+            "confidence": 0.5,
+            "source_signal_event_id": 1,
+            "guessed": True,
+            "signal_type": "dislike",
+        }
+        with self.assertRaises(ValueError):
+            classifier.Candidate.from_payload(payload)
+
+
+class ExplicitSignalTests(unittest.TestCase):
+    """显式否定 + 属性：不经模型，直接按路由表产出高置信候选。"""
+
+    def test_dislike_with_length_facet_routes_to_policy_without_llm(self):
+        llm = FakeLLM()
+        candidates = classifier.classify_signal(
+            signal_event(facets=["length"], text="太长了"), llm=llm
+        )
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate.facet, "length")
+        self.assertEqual(candidate.target, "policy")
+        self.assertEqual(candidate.kind, "policy_candidate")
+        self.assertFalse(candidate.guessed)
+        self.assertGreaterEqual(candidate.confidence, 0.9)
+        self.assertLessEqual(candidate.confidence, 1.0)
+        self.assertEqual(candidate.source_signal_event_id, 1)
+        self.assertEqual(candidate.signal_type, "dislike")
+        self.assertIn("长度", candidate.suggested_text)
+        self.assertIn("太长了", candidate.suggested_text)
+        self.assertEqual(llm.call_count, 0)
+
+    def test_timbre_speed_volume_go_to_tts_not_policy(self):
+        for facet in ("timbre", "speed", "volume"):
+            with self.subTest(facet=facet):
+                candidates = classifier.classify_signal(
+                    signal_event(facets=[facet], text="换个声音"), llm=FakeLLM()
+                )
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(candidates[0].target, "tts")
+                self.assertEqual(candidates[0].kind, "tts_config")
+                self.assertNotEqual(candidates[0].kind, "policy_candidate")
+                self.assertEqual(candidates[0].target, FACET_TARGETS[facet])
+
+    def test_out_of_scope_and_forbidden_speech_are_hard_policy_constraints(self):
+        for facet in ("out_of_scope", "forbidden_speech"):
+            with self.subTest(facet=facet):
+                candidates = classifier.classify_signal(
+                    signal_event(facets=[facet], text="别聊那个"), llm=FakeLLM()
+                )
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(candidates[0].target, "policy")
+                self.assertEqual(candidates[0].kind, "policy_constraint")
+                self.assertIn("硬约束", candidates[0].suggested_text)
+
+    def test_multiple_facets_produce_one_candidate_each_in_order(self):
+        candidates = classifier.classify_signal(
+            signal_event(facets=["length", "format", "timbre"], text="短一点，别用列表，声音别太尖"),
+            llm=FakeLLM(),
+        )
+        self.assertEqual([c.facet for c in candidates], ["length", "format", "timbre"])
+        self.assertEqual(
+            [(c.target, c.kind) for c in candidates],
+            [("policy", "policy_candidate"), ("policy", "policy_candidate"), ("tts", "tts_config")],
+        )
+        self.assertTrue(all(c.guessed is False for c in candidates))
+
+    def test_regenerate_with_facet_is_explicit_negative_too(self):
+        candidates = classifier.classify_signal(
+            signal_event(signal_type="regenerate", facets=["tone"], text="语气太冲"),
+            llm=FakeLLM(),
+        )
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].target, "persona")
+        self.assertEqual(candidates[0].kind, "persona_revision")
+        self.assertGreaterEqual(candidates[0].confidence, 0.9)
+
+    def test_every_design_facet_has_a_semantic_template(self):
+        for facet, target in FACET_TARGETS.items():
+            with self.subTest(facet=facet):
+                candidates = classifier.classify_signal(
+                    signal_event(facets=[facet], text="这句是用户原话"), llm=FakeLLM()
+                )
+                self.assertEqual(len(candidates), 1)
+                candidate = candidates[0]
+                self.assertEqual(candidate.target, target)
+                self.assertTrue(candidate.suggested_text.strip())
+                self.assertIn("这句是用户原话", candidate.suggested_text)
+                self.assertIn(signals.facet_info(facet)["label"], candidate.suggested_text)
+
+    def test_facet_without_text_still_gets_a_standalone_suggestion(self):
+        candidates = classifier.classify_signal(signal_event(facets=["format"]), llm=FakeLLM())
+        self.assertEqual(len(candidates), 1)
+        self.assertTrue(candidates[0].suggested_text.strip())
+        self.assertIn("格式", candidates[0].suggested_text)
+
+
+class NoCandidateTests(unittest.TestCase):
+    """纯负信号与遥测不产生候选；也不该调模型。"""
+
+    def test_pure_negative_produces_no_candidate(self):
+        llm = FakeLLM()
+        self.assertEqual(classifier.classify_signal(signal_event(facets=[], text=""), llm=llm), [])
+        self.assertEqual(llm.call_count, 0)
+
+    def test_telemetry_signals_produce_no_candidate(self):
+        for signal_type in ("copy", "replay"):
+            with self.subTest(signal_type=signal_type):
+                llm = FakeLLM()
+                self.assertEqual(
+                    classifier.classify_signal(signal_event(signal_type=signal_type), llm=llm), []
+                )
+                self.assertEqual(llm.call_count, 0)
+
+    def test_like_produces_no_candidate(self):
+        llm = FakeLLM()
+        self.assertEqual(classifier.classify_signal(signal_event(signal_type="like"), llm=llm), [])
+        self.assertEqual(llm.call_count, 0)
+
+
+class A2RecordedSignalTests(unittest.TestCase):
+    """用 A2 真实写侧产出的事件（不是手搓形状）验证端到端契约。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.events = EventStore(base / "events.db")
+        self.addCleanup(self.events.close)
+        self.chats = store.ConversationStore(base / "chats", base / "archive")
+        conversation = self.chats.create(mode="general")
+        self.conversation_id = conversation["id"]
+        self.chats.append_turns(
+            self.conversation_id,
+            {"role": "user", "text": "给我一个列表", "source": "text", "created_at": STAMP},
+            {"role": "assistant", "text": "1. 第一点\n2. 第二点", "sources": [], "tool_rounds": 0,
+             "model": "fake-model", "llm_ms": 10, "created_at": STAMP},
+        )
+
+    def record(self, **kwargs) -> dict:
+        kwargs.setdefault("signal_type", "dislike")
+        kwargs.setdefault("conversation_id", self.conversation_id)
+        kwargs.setdefault("response_index", 1)
+        return signals.record_signal(self.events, self.chats, **kwargs)
+
+    def test_real_a2_signal_routes_directly_and_carries_its_event_id(self):
+        result = self.record(facets=["format"], text="别用列表")
+        event = self.events.get_event(result["event_id"])
+        llm = FakeLLM()
+        candidates = classifier.classify_signal(event, llm=llm)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].target, "policy")
+        self.assertEqual(candidates[0].kind, "policy_candidate")
+        self.assertEqual(candidates[0].facet, "format")
+        self.assertEqual(candidates[0].source_signal_event_id, result["event_id"])
+        self.assertFalse(candidates[0].guessed)
+        self.assertEqual(llm.call_count, 0)
+
+    def test_real_a2_text_only_signal_is_marked_for_llm_classification(self):
+        result = self.record(facets=[], text="别用列表")
+        event = self.events.get_event(result["event_id"])
+        self.assertTrue(event["payload"]["needs_classification"])
+        self.assertTrue(event["payload"]["learning"])
+
+
+if __name__ == "__main__":
+    unittest.main()

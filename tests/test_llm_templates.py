@@ -595,20 +595,29 @@ class ClaudeAdapterTests(unittest.TestCase):
         self.assertIn("不支持工具调用", message)
         self.assertEqual(self.server.requests, [])  # 明确报错，不静默忽略、不发请求
 
-    def test_claude_tools_error_translated_by_provider(self) -> None:
+    def test_claude_tools_degrade_to_single_round_with_warning(self) -> None:
+        """code-review D：编排层把 claude 的工具轮降级为单轮无工具（不抛错）。"""
+        from contextlib import redirect_stdout
+        from io import StringIO
+
         class _Tools:
             schemas = TOOL_SCHEMAS
 
             def execute(self, name, arguments):
-                raise AssertionError("工具不应被执行")
+                raise AssertionError("降级单轮不应执行工具")
 
+        out = StringIO()
         with clean_env(VOXDESK_LLM_TEMPLATE="claude", ANTHROPIC_API_KEY="claude-env-key"):
             adapter = providers.DeepSeekLLM(base_url=f"{self.server.base_url}/v1")
-            with self.assertRaises(providers.LLMError) as ctx:
-                adapter.complete(USER_ONLY, tools=_Tools())
-        self.assertIn("不支持工具调用", str(ctx.exception))
-        self.assertIsInstance(ctx.exception.__cause__, DeepSeekError)
-        self.assertEqual(self.server.requests, [])
+            with redirect_stdout(out):
+                reply = adapter.complete(USER_ONLY, tools=_Tools())
+        self.assertIn("不支持工具调用", out.getvalue())
+        self.assertIn("降级为单轮无工具", out.getvalue())
+        self.assertEqual(reply.text, "你好！")
+        self.assertEqual(reply.tool_rounds, 0)
+        self.assertEqual(len(self.server.requests), 1)  # 只发单轮请求
+        body = json.loads(self.server.last_request()["body"].decode("utf-8"))
+        self.assertNotIn("tools", body)
 
     def test_claude_missing_key_error_readable(self) -> None:
         with clean_env():

@@ -50,6 +50,14 @@
 
 ## 候选应用规则（本票口径）
 
+- **阈值只用于隐式信号**（ADR-0002 / docs/design/user-signals.md）：分类器把
+  LLM 猜属性的候选标 `guessed=True`（用户没点属性、只说了「别用列表」这类
+  隐式纠正）。隐式候选**同一 facet 累计 ≥ `IMPLICIT_MIN_HITS`（2）条**才应用；
+  不足则保留 pending（不写 `candidate_promotions`），等下一次边界再试。
+  显式否定（用户已选属性，`guessed=False`）不设阈值、立即应用。
+- `promote(..., implicit_only=True)` 只处理隐式候选，显式候选原样留 pending
+  （`reason="awaiting_boundary"`）——`voice_app.chat` 每轮开头用它做「隐式阈值
+  判断器认定」，这样普通显式候选仍只在归档/上下文边界晋升。
 - Policy / Policy 硬约束候选 → 新增 `policy_current` 条目（同文本去重；
   文本 → id 是稳定哈希，重启/回退后相同文本仍是同一条）。
 - Persona 修订候选 → 把 `suggested_text` 追加为对应 mode Persona 的新段落
@@ -67,14 +75,12 @@ import hashlib
 import json
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import classifier
 import paths
 import prompts
-
-TZ = timezone(timedelta(hours=8))
+from textutil import now_iso, squeeze
 
 MODES = ("general", "companion")
 """Persona 卡的两个 mode（GLOSSARY：Mode 映射到一张 Persona 卡）。"""
@@ -100,6 +106,14 @@ _CANDIDATE_POLICY_KINDS = {
 
 SKIPPED_CANDIDATE_KINDS = ("tts_config", "fact_record")
 """不自动应用、只记录 skipped 的候选类型（音色不是性格；事实归 Recall）。"""
+
+IMPLICIT_MIN_HITS = 2
+"""隐式候选的晋升阈值：同一 facet 累计 ≥2 条 LLM 猜属性的候选才应用。
+
+ADR-0002「阈值只用于隐式信号」：用户没点属性、只在聊天里说了一句「别用列表」，
+单次命中的 facet 是模型猜的，要两次独立命中才值得改规矩；显式否定（用户已选
+属性）不设阈值、立即应用。docstring 见模块顶部「候选应用规则」。
+"""
 
 REASON_ARCHIVE = "archive"
 REASON_CONTEXT_WINDOW = "context_window"
@@ -191,11 +205,6 @@ class NoVersionError(PromotionError):
 # --------------------------------------------------------------- 小工具（时间）
 
 
-def _now_iso() -> str:
-    """+08:00 的秒级 ISO8601（版本/状态表时间；不进编译文本）。"""
-    return datetime.now(TZ).replace(microsecond=0).isoformat(timespec="seconds")
-
-
 def _mode(value: object) -> str:
     """校验 mode 属于 MODES；非法值抛 ValueError（400）。"""
     text = str(value or "").strip()
@@ -208,12 +217,6 @@ def _policy_id(text: str) -> str:
     """Policy 的稳定 id：文本哈希。相同文本重启/回退后仍是同一条。"""
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
     return f"pol-{digest}"
-
-
-def _short(text: object, limit: int = VERSION_SUMMARY_CHARS) -> str:
-    """压缩空白并截断，用于版本列表 summary。"""
-    squeezed = " ".join(str(text or "").split())
-    return squeezed if len(squeezed) <= limit else squeezed[: limit - 1] + "…"
 
 
 class PromotionStore:
@@ -259,7 +262,7 @@ class PromotionStore:
         种子 = `prompts.GENERAL_PROMPT` / `COMPANION_PROMPT`：A5 接入编译后，
         没有晋升时注入文本的 Persona 段逐字等于原来的 system prompt。
         """
-        stamp = _now_iso()
+        stamp = now_iso()
         conn.execute(
             "INSERT OR IGNORE INTO persona_current (mode, text, updated_at, source) "
             "VALUES ('general', ?, ?, 'default')",
@@ -461,7 +464,7 @@ class PromotionStore:
             parts.append(f"跳过 {len(skipped)} 项")
         if not parts:
             parts.append(note or reason)
-        return _short("，".join(parts))
+        return squeeze("，".join(parts), VERSION_SUMMARY_CHARS, ellipsis=True)
 
     @classmethod
     def _version_dict(cls, row: sqlite3.Row) -> dict:
@@ -549,7 +552,7 @@ class PromotionStore:
     ) -> int:
         """追加一个版本并移动 `current_version_id`（调用方负责事务）。"""
         parent = self._current_version_id(conn)
-        stamp = _now_iso()
+        stamp = now_iso()
         cursor = conn.execute(
             "INSERT INTO versions (created_at, reason, conversation_id, snapshot, diff, "
             "parent_version_id, applied_candidate_ids, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -583,7 +586,7 @@ class PromotionStore:
         """尚未晋升的 candidate 事件 → `[(event_id, payload, Candidate | None)]`。
 
         Candidate 解析失败时保留 None（调用方记为 skipped，不阻塞其余候选）。
-        按事件 id 升序（分类器写入顺序 = 用户反馈顺序）。
+        按事件 id 升序（分类器写入顺序 = 用户纠正顺序）。
         """
         promoted = {
             int(row["candidate_event_id"])
@@ -657,6 +660,7 @@ class PromotionStore:
         store=None,
         llm=None,
         mode: str | None = None,
+        implicit_only: bool = False,
     ) -> dict:
         """**会话边界**晋升：分类待处理信号 → 应用未晋升候选 → 追加版本。
 
@@ -667,9 +671,16 @@ class PromotionStore:
         （显式否定不调模型）。`mode` 是边界会话 mode（归档会话 / 当前对话），
         仅影响 Persona 修订；Policy 是全局的。
 
+        **隐式阈值**（ADR-0002）：`guessed=True` 的候选（LLM 从文本猜属性，
+        用户没点属性）同一 facet 累计 ≥ `IMPLICIT_MIN_HITS`（2）条才应用，
+        不足的保留 pending（`skipped.reason="below_implicit_threshold"`）；
+        显式否定（`guessed=False`）不设阈值、立即应用。`implicit_only=True`
+        只处理隐式候选，显式候选原样留 pending（`reason="awaiting_boundary"`），
+        供 `voice_app.chat` 每轮做「判断器认定」边界调用。
+
         返回：`{changed, reason, version_id, candidates, applied_candidate_ids,
-        skipped, diff}`。`skipped` 记录 `tts_config` / `fact_record` 等**不自动
-        应用**的候选（见模块 docstring）。
+        skipped, diff}`。`skipped` 记录阈值未到 / 边界未到 / `tts_config` /
+        `fact_record` 等**不自动应用**的候选（见模块 docstring）。
         """
         if store is None:
             raise ValueError("promote 需要 A1 EventStore（读 candidate 事件）")
@@ -697,8 +708,14 @@ class PromotionStore:
             # ② 读取尚未晋升的候选
             pending = self._pending_candidates(conn, store)
 
+            # ②b 隐式阈值：同一 facet 的 guessed 候选计数（ADR-0002）
+            guessed_counts: dict[str, int] = {}
+            for _event_id, _payload, _candidate in pending:
+                if _candidate is not None and _candidate.guessed:
+                    guessed_counts[_candidate.facet] = guessed_counts.get(_candidate.facet, 0) + 1
+
             # ③ 应用候选（Policy 新增 / Persona 追加；其他类型记录 skipped）
-            stamp = _now_iso()
+            stamp = now_iso()
             added: list[dict] = []
             persona_changes: list[dict] = []
             skipped: list[dict] = []
@@ -709,6 +726,25 @@ class PromotionStore:
                         skipped.append(
                             {"candidate_event_id": event_id, "facet": "", "kind": "",
                              "reason": "invalid_payload"}
+                        )
+                        continue
+                    if implicit_only and not candidate.guessed:
+                        # 「判断器认定」边界只处理隐式候选；显式候选等归档/上下文边界。
+                        skipped.append(
+                            {"candidate_event_id": event_id, "facet": candidate.facet,
+                             "kind": candidate.kind, "target": candidate.target,
+                             "reason": "awaiting_boundary"}
+                        )
+                        continue
+                    if candidate.guessed and guessed_counts.get(candidate.facet, 0) < IMPLICIT_MIN_HITS:
+                        # 隐式信号阈值未到：不晋升、写回 pending（不写 candidate_promotions），
+                        # 等下一次边界累计到 ≥2 条同 facet 候选再应用。
+                        skipped.append(
+                            {"candidate_event_id": event_id, "facet": candidate.facet,
+                             "kind": candidate.kind, "target": candidate.target,
+                             "reason": "below_implicit_threshold",
+                             "facet_hits": guessed_counts.get(candidate.facet, 0),
+                             "required_hits": IMPLICIT_MIN_HITS}
                         )
                         continue
                     text = candidate.suggested_text.strip()
@@ -848,7 +884,7 @@ class PromotionStore:
             if current["enabled"] == enabled:
                 return {"changed": False, "version_id": None, "policy": current}
             with conn:
-                stamp = _now_iso()
+                stamp = now_iso()
                 conn.execute(
                     "UPDATE policy_current SET enabled = ?, updated_at = ? WHERE id = ?",
                     (1 if enabled else 0, stamp, wanted_id),
@@ -963,7 +999,7 @@ class PromotionStore:
             if not isinstance(target_policies, list):
                 target_policies = []
             before = self._state_snapshot(conn)
-            stamp = _now_iso()
+            stamp = now_iso()
             with conn:
                 for mode in MODES:
                     source_persona = target_persona.get(mode) if isinstance(target_persona, dict) else None

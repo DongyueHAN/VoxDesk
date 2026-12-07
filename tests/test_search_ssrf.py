@@ -7,7 +7,9 @@
   探测链，每一跳 Location 重新校验；opener 注入 fake。
 - `_post` 响应体上限与显式超时：本机 `http.server`（127.0.0.1:0）验证，不发
   真实公网请求。
-- `fetch()` 生产接线：私网 URL 在调用 DeepSeek API 之前就被拒。
+- `fetch()` 生产接线：默认接入本地重定向链校验（`FETCH_PROBE_TIMEOUT` 3s、
+  最多 `MAX_REDIRECTS` 跳）；私网 URL / 危险重定向目标在调用 DeepSeek API
+  之前就被拒；探测基础设施失败（`RedirectProbeError`）只告警、继续抓取。
 
 跑法（仓库根）：
     & 'D:\\VoxDesk\\.agents\\impl-venv\\Scripts\\python.exe' -m pytest tests/test_search_ssrf.py -q
@@ -15,12 +17,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import socket
 import sys
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlparse
@@ -32,6 +37,7 @@ if str(ROOT) not in sys.path:
 import search  # noqa: E402
 from search import (  # noqa: E402
     DeepSeekSearch,
+    RedirectProbeError,
     SearchError,
     _validate_fetch_url,
 )
@@ -456,7 +462,11 @@ class ResponseLimitAndTimeoutTests(unittest.TestCase):
 
 
 class FetchProductionWiringTests(unittest.TestCase):
-    """生产路径接线：`fetch()` 在调用 DeepSeek API 之前完成 URL 校验。"""
+    """生产路径接线：`fetch()` 在调用 DeepSeek API 之前完成 URL + 重定向链校验。
+
+    默认契约：本地重定向预检开启（3s / 最多 5 跳）。探测基础设施失败只告警，
+    继续交给服务端抓取；重定向目标危险才拒绝。
+    """
 
     def test_fetch_rejects_private_literal_before_api_call(self):
         client = DeepSeekSearch(api_key="test-key")
@@ -484,9 +494,12 @@ class FetchProductionWiringTests(unittest.TestCase):
 
     def test_fetch_allows_public_url_and_keeps_response_shape(self):
         client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
-        with mock.patch.object(
-            DeepSeekSearch, "_post", return_value={"title": "t", "content": "c"}
-        ) as post:
+        with (
+            mock.patch.object(search, "_default_probe", return_value=(200, None)),
+            mock.patch.object(
+                DeepSeekSearch, "_post", return_value={"title": "t", "content": "c"}
+            ) as post,
+        ):
             page = client.fetch(" https://example.com/now ")
         self.assertEqual(page, {"title": "t", "content": "c"})
         path, payload = post.call_args.args
@@ -494,22 +507,40 @@ class FetchProductionWiringTests(unittest.TestCase):
         self.assertTrue(payload["url"].startswith("https://example.com/now?"))
         self.assertIn("_voxdesk_ts=", payload["url"])  # 原有反缓存参数保留
 
-    def test_fetch_does_not_probe_redirects_locally(self):
-        # 有意不接入本地重定向探测：见模块/`_validate_redirect_chain` 限制说明。
+    def test_fetch_probes_redirects_by_default(self):
+        # 评审 E 项契约：默认即启用本地重定向链校验（不再需要 probe_redirects=True）。
         client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
+        self.assertTrue(client.probe_redirects)
         with (
-            mock.patch.object(search, "_default_probe", side_effect=AssertionError("不应探测")) as probe,
-            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "x"}),
+            mock.patch.object(search, "_default_probe", return_value=(200, None)) as probe,
+            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "x"}) as post,
         ):
-            client.fetch("https://example.com/now")
-        probe.assert_not_called()
+            self.assertEqual(client.fetch("https://example.com/now"), {"content": "x"})
+        probe.assert_called_once()
+        post.assert_called_once()
+        # fetch 探测使用 3s 短超时，不复用 10s 的 PROBE_TIMEOUT（生产延迟上限）。
+        self.assertEqual(search.FETCH_PROBE_TIMEOUT, 3.0)
+        self.assertEqual(probe.call_args.kwargs["timeout"], search.FETCH_PROBE_TIMEOUT)
 
-    def test_optional_redirect_probe_blocks_private_redirect_before_api_call(self):
+    def test_probe_redirects_can_still_be_disabled_explicitly(self):
+        # 保留开关：显式 False 时完全不做本地探测（离线/降级路径）。
         client = DeepSeekSearch(
             api_key="test-key",
             resolver=lambda host, port: [PUBLIC_IPV4],
-            probe_redirects=True,
+            probe_redirects=False,
         )
+        with (
+            mock.patch.object(
+                search, "_default_probe", side_effect=AssertionError("不应探测")
+            ) as probe,
+            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "x"}) as post,
+        ):
+            self.assertEqual(client.fetch("https://example.com/now"), {"content": "x"})
+        probe.assert_not_called()
+        post.assert_called_once()
+
+    def test_fetch_blocks_private_redirect_before_api_call_by_default(self):
+        client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
         with (
             mock.patch.object(
                 search, "_default_probe", return_value=(302, "http://169.254.169.254/latest/meta-data/")
@@ -519,14 +550,66 @@ class FetchProductionWiringTests(unittest.TestCase):
             with self.assertRaises(SearchError) as ctx:
                 client.fetch("https://example.com/go")
         self.assertIn("非公网", str(ctx.exception))
+        # 危险目标必须是策略拒绝，不能被当成「探测基础设施失败」降级放行。
+        self.assertNotIsInstance(ctx.exception, RedirectProbeError)
         post.assert_not_called()
 
-    def test_optional_redirect_probe_allows_public_target(self):
-        client = DeepSeekSearch(
-            api_key="test-key",
-            resolver=lambda host, port: [PUBLIC_IPV4],
-            probe_redirects=True,
-        )
+    def test_fetch_follows_public_redirect_chain_by_default(self):
+        client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
+        with (
+            mock.patch.object(
+                search,
+                "_default_probe",
+                side_effect=[(302, "https://cdn.example.net/final"), (200, None)],
+            ) as probe,
+            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "x"}) as post,
+        ):
+            self.assertEqual(client.fetch("https://example.com/now"), {"content": "x"})
+        self.assertEqual(probe.call_count, 2)
+        post.assert_called_once()
+
+    def test_fetch_probe_infrastructure_failure_warns_and_fetches(self):
+        # 探测基础设施失败（连接失败/超时/DNS 临时故障）≠ 目标危险：告警后继续抓取。
+        client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(
+                search,
+                "_default_probe",
+                side_effect=RedirectProbeError("重定向预检失败：连接被拒绝"),
+            ) as probe,
+            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "ok"}) as post,
+            contextlib.redirect_stdout(stdout),
+        ):
+            page = client.fetch("https://example.com/now")
+        self.assertEqual(page, {"content": "ok"})
+        probe.assert_called_once()
+        post.assert_called_once()
+        output = stdout.getvalue()
+        self.assertIn("[search]", output)
+        self.assertIn("跳过本地校验继续抓取", output)
+        self.assertIn("连接被拒绝", output)
+
+    def test_fetch_tolerates_real_probe_network_error_shape(self):
+        # 端到端形状：真实 `_default_probe` 把 URLError 翻成 RedirectProbeError，
+        # fetch 告警后继续（不是 mock 直接塞异常）。
+        client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: [PUBLIC_IPV4])
+        broken_opener = mock.Mock()
+        broken_opener.open.side_effect = urllib.error.URLError("connection refused")
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(search.urllib.request, "build_opener", return_value=broken_opener),
+            mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "ok"}) as post,
+            contextlib.redirect_stdout(stdout),
+        ):
+            page = client.fetch("https://example.com/now")
+        self.assertEqual(page, {"content": "ok"})
+        post.assert_called_once()
+        self.assertIn("跳过本地校验继续抓取", stdout.getvalue())
+
+    def test_fetch_allows_proxy_fake_ip_with_default_probe(self):
+        # fake-ip 例外（lead 批准）在默认接入探测后的 fetch 生产路径仍放行。
+        client = DeepSeekSearch(api_key="test-key", resolver=lambda host, port: ["198.18.0.207"])
         with (
             mock.patch.object(search, "_default_probe", return_value=(200, None)),
             mock.patch.object(DeepSeekSearch, "_post", return_value={"content": "x"}) as post,
@@ -558,6 +641,33 @@ class RedirectProbeAdapterTests(unittest.TestCase):
         self.addCleanup(stop_server, server)
         self.assertEqual(self._probe(base), (302, "/next"))
         self.assertEqual([method for method, _path in paths], ["HEAD", "GET"])
+
+    def test_timeout_is_redirect_probe_error(self):
+        # 探测基础设施失败用独立异常类型：fetch 会告警放行，而不是当成危险目标拒绝。
+        broken = mock.Mock()
+        broken.open.side_effect = TimeoutError("timed out")
+        with mock.patch.object(search.urllib.request, "build_opener", return_value=broken):
+            with self.assertRaises(RedirectProbeError) as ctx:
+                search._default_probe("https://example.com/x", timeout=0.01)
+        self.assertIn("预检超时", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, SearchError)  # 兼容旧契约：仍是 SearchError
+
+    def test_connection_error_is_redirect_probe_error(self):
+        broken = mock.Mock()
+        broken.open.side_effect = urllib.error.URLError("connection refused")
+        with mock.patch.object(search.urllib.request, "build_opener", return_value=broken):
+            with self.assertRaises(RedirectProbeError) as ctx:
+                search._default_probe("https://example.com/x", timeout=0.01)
+        self.assertIn("预检失败", str(ctx.exception))
+
+    def test_connection_refused_loopback_is_redirect_probe_error(self):
+        # 真实 socket 失败路径（仅回环，零公网）：连接被拒 → 探测基础设施失败。
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with self.assertRaises(RedirectProbeError) as ctx:
+            search._default_probe(f"http://127.0.0.1:{port}/", timeout=2.0)
+        self.assertIn("预检失败", str(ctx.exception))
 
 
 class ExecuteToolSemanticsTests(unittest.TestCase):

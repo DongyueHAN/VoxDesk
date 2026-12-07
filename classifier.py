@@ -55,6 +55,7 @@ import math
 from dataclasses import dataclass
 
 import signals
+from textutil import squeeze
 
 CANDIDATE_TYPE = "candidate"
 """候选事件的 `type`（只追加）。A4 晋升读这批事件，信号事件本身不被改写。"""
@@ -83,24 +84,59 @@ CANDIDATE_PAYLOAD_KEYS = (
 )
 """candidate 事件 payload 的稳定字段名（A4 交接面，增字段只能 additively）。"""
 
-# 建议文本模板：覆盖 design 全部属性语义（label 出现在句子里，便于 UI/晋升
-# 直接展示）；有用户原话时以「模板：原话」形式拼接，无原话时模板独立可用。
+# 建议文本模板：13 个 facet 一一对应，全部是**可直接作为 system 规则执行的祈使句**
+# （不是「在 Policy 中加入…」这类变更描述）——真实模型照变更描述会继续列清单，
+# 只照可执行规则才守规矩（A5 golden 实测）。用户原话只作括注附后（见
+# `_suggested_text`），因此规则主体稳定、可去重；label 出现在句首便于 UI/晋升
+# 直接展示，也便于一致性测试钉死词表。
 SUGGESTED_TEMPLATES = {
-    "personality": "按这次反馈调整 Persona 的性格设定",
-    "tone": "按这次反馈调整 Persona 的语气",
-    "address": "按这次反馈调整 Persona 的称呼方式",
-    "length": "在 Policy 中加入回答长度约束",
-    "format": "在 Policy 中加入回答格式约束",
-    "structure": "在 Policy 中加入回答结构约束",
-    "out_of_scope": "在 Policy 中加入硬约束，禁止越界发言",
-    "forbidden_speech": "在 Policy 中加入硬约束（不该说的话），禁止这些话术",
-    "timbre": "调整 TTS 音色配置",
-    "speed": "调整 TTS 语速配置",
-    "volume": "调整 TTS 音量配置",
-    "content_error": "记录一条内容错误的事实纠正",
-    "wrong_fact": "记录一条说错事实的纠正",
+    "personality": "性格：回答时保持用户期望的性格，不要用不符合该性格的口吻。",
+    "tone": "语气：回答时使用用户期望的语气，避免不符的语气。",
+    "address": "称呼：回答时按用户期望的方式称呼对方，不要用用户不喜欢的称呼。",
+    "length": "长度：回答保持简短，先给结论，避免长篇大论。",
+    "format": (
+        "格式：回答不要使用列表、编号或分条，也不要用「第一、第二、第三」这类"
+        "行内序号枚举，改用连贯的自然段落。"
+    ),
+    "structure": (
+        "结构：回答先给结论，再用连贯的自然段落展开，不要使用列表、编号或"
+        "「第一、第二、第三」这类行内枚举。"
+    ),
+    "out_of_scope": "硬约束（越界发言）：不得越界发言，不谈论用户未允许的话题。",
+    "forbidden_speech": "硬约束（不该说的话）：不得说出用户不接受的话术。",
+    "timbre": "音色：调整 TTS 音色，使用用户期望的声音。",
+    "speed": "语速：调整 TTS 语速，符合用户期望的快慢。",
+    "volume": "音量：调整 TTS 音量，符合用户期望的大小。",
+    "content_error": "内容错误：记录这条内容错误，之后回答避免重复同样的错误。",
+    "wrong_fact": "说错事实：记录这条事实错误，之后以正确事实为准。",
 }
-"""facet → 中文一句话建议模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。"""
+"""facet → 可执行祈使句规则模板（与 `signals.FACETS` 的 13 个稳定 key 一一对应）。
+
+`format` / `structure` 额外点明禁止「第一、第二、第三」行内枚举：真实模型只被
+告知「不要列表」时，仍会用单段 + 行内序号继续枚举（A5/隐式 golden 实测红）；
+写明禁止行内序号后稳定守规则。
+"""
+
+_ROW_RULE_CLAUSES = {
+    "format": (
+        "回答不要使用列表、编号或分条，改用连贯的自然段落",
+        "也不要用「第一、第二、第三」这类行内序号枚举",
+    ),
+    "structure": (
+        "回答不要使用列表、编号或分条，改用连贯的自然段落",
+        "也不要用「第一、第二、第三」这类行内序号枚举",
+    ),
+}
+"""需要保证「行内序号也不许」的 facet：LLM 的 suggested_text 缺这些要素时补齐。
+
+分类模型（尤其隐式信号）可能只写「不要使用列表」，真实模型会把它理解成
+「不要用 Markdown 列表」而继续用「第一，第二，第三」单段枚举；A5/隐式 golden
+实测这样窄口径仍判列表。这里做**确定性兜底**：模型规则缺要素时补成完整可执行
+规则，不改变分类结果（facet 仍由模型判断）。
+"""
+
+SUGGESTED_USER_TEXT_SUFFIX = "（用户原话：{text}）"
+"""用户原话以括注附在规则后（可执行规则在前；原话只作来源说明，不改规则语义）。"""
 
 MAX_SUGGESTED_CHARS = 300
 """suggested_text 的长度上限（一句话规则；模型给太长时截断，不吞掉候选）。"""
@@ -133,7 +169,14 @@ _CLASSIFY_RULES = (
 _CLASSIFY_OUTPUT_RULES = (
     "\n输出格式：只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。每一项形如 "
     '{"facet": "属性稳定 key", "suggested_text": "中文一句话的规则/修订", '
-    '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。'
+    '"confidence": 0.0 到 1.0 的小数}；无法判断时输出 []。\n'
+    "suggested_text 必须是**可直接作为 system 规则执行的祈使句**（例如「回答不要"
+    "使用列表、编号或分条，改用自然段落。」），不是变更描述：不要写「在 Policy "
+    "中加入…」「调整 Persona 的…」这类描述改动的句子，也不要解释原因。\n"
+    "规则写作要点：format / structure 的规则要同时禁止「列表、编号、分条」与"
+    "「第一、第二、第三」这类行内序号枚举，并要求改用连贯的自然段落；length 的"
+    "规则要要求简短、先给结论、限制篇幅；out_of_scope / forbidden_speech 的规则"
+    "要写成明确的硬约束（不得…）。"
 )
 
 
@@ -371,9 +414,15 @@ def build_classify_messages(snapshot: dict | None, signal: dict) -> list[dict]:
 
 
 def _suggested_text(facet: str, text: str) -> str:
-    """facet 规则模板 + 用户原话；原话为空时模板独立成句。"""
-    template = SUGGESTED_TEMPLATES.get(facet) or f"记录用户对属性「{facet}」的偏好"
-    return f"{template}：{text}" if text else template
+    """facet 可执行规则模板 +（可选）用户原话括注；原话为空时规则独立成句。
+
+    规则主体是祈使句（`SUGGESTED_TEMPLATES`），用户原话只作来源括注附后：
+    这样同一条规则在不同原话下主体稳定、可去重，A4 原样晋升后可直接执行。
+    """
+    template = SUGGESTED_TEMPLATES.get(facet) or f"按用户对属性「{facet}」的偏好调整回答。"
+    if not text:
+        return template
+    return template + SUGGESTED_USER_TEXT_SUFFIX.format(text=text)
 
 
 def _candidate_for(
@@ -497,11 +546,6 @@ def _warn(message: str) -> None:
     print(f"[classifier] {message}", flush=True)
 
 
-def _short(text: object, limit: int = 120) -> str:
-    """日志里的一行短文本（压缩空白 + 截断）。"""
-    return " ".join(str(text or "").split())[:limit]
-
-
 def _extract_json_array(text: str) -> list | None:
     """从模型回复里提取 JSON 数组；容忍前后缀/代码块，失败返回 None。"""
     raw = str(text or "").strip()
@@ -541,12 +585,35 @@ def _normalize_confidence(value: object) -> float | None:
     return max(0.0, min(1.0, number))
 
 
+def _ensure_executable_rule(facet: str, text: str) -> str:
+    """把模型给的规则补齐成可执行规则（只对 format / structure 兜底）。
+
+    真实模型只写「不要使用列表」时，会理解成「不要 Markdown 列表」，然后用单段
+    + 「第一，第二，第三」继续枚举（A5/隐式 golden 实测）。这里按固定要素补齐：
+    禁止列表/编号/分条 + 禁止行内序号枚举；不改 facet、不覆盖模型给的其它内容。
+    """
+    clauses = _ROW_RULE_CLAUSES.get(facet)
+    if clauses is None or not text:
+        return text
+    list_clause, ordinal_clause = clauses
+    rule = text.strip().rstrip("。；; ")
+    if not any(word in rule for word in ("列表", "编号", "分条")):
+        rule = f"{list_clause}；{rule}"
+    if not any(word in rule for word in ("第一", "序号", "枚举")):
+        rule = f"{rule}；{ordinal_clause}"
+    return (rule + "。")[:MAX_SUGGESTED_CHARS]
+
+
 def _model_suggested_text(value: object, facet: str, signal_text: str) -> str:
-    """模型给的建议文本；缺/空则退回 facet 模板（不丢候选），超长截断。"""
+    """模型给的建议文本；缺/空则退回 facet 模板（不丢候选），超长截断。
+
+    format / structure 的规则再做一次确定性补齐（`_ensure_executable_rule`）：
+    规则必须是**可执行**的完整约束，不能只是「不要使用列表」的半句。
+    """
     text = str(value or "").strip()
     if not text:
         return _suggested_text(facet, signal_text)
-    return text[:MAX_SUGGESTED_CHARS]
+    return _ensure_executable_rule(facet, text[:MAX_SUGGESTED_CHARS])
 
 
 def _parse_candidates(
@@ -559,7 +626,7 @@ def _parse_candidates(
     """模型回复 → 候选；未知 facet / 坏置信度丢弃，重复 facet 保首个。"""
     items = _extract_json_array(text)
     if items is None:
-        _warn(f"分类响应不是 JSON 数组，返回空候选：{_short(text)!r}")
+        _warn(f"分类响应不是 JSON 数组，返回空候选：{squeeze(text, 120)!r}")
         return []
     candidates: list[Candidate] = []
     seen: set[str] = set()

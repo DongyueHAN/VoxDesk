@@ -11,6 +11,11 @@
 
 v1 不映射工具调用：`chat(tools=...)` 抛清晰的 `DeepSeekError`（本 adapter 与
 `providers.run_tool_loop` 的 transport seam 对工具形状不兼容），不静默忽略。
+**编排层已兜底**：`providers.DeepSeekLLM.complete` 检测到 claude 模板时，把带
+工具的一轮**降级为单轮无工具**调用并记一行告警（联网关闭语义），所以把
+`VOXDESK_LLM_TEMPLATE` 改成 claude 仍可正常聊天（spec「改一行配置就能聊」）。
+本 adapter 的 `chat(tools=...)` 抛错保留为**防御性 seam 守卫**：直接调用
+transport 的代码不应拿到静默忽略工具的错误形状。
 错误族沿用 `llm.DeepSeekError`：`providers.DeepSeekLLM` 照旧翻译成 `LLMError`，
 server 的 502 映射不变。
 """
@@ -48,7 +53,13 @@ class ClaudeChat:
 
     构造参数覆盖模板数据；`template=None` 时按当前选择配置（`VOXDESK_LLM_TEMPLATE`）。
     缺 key 抛 `DeepSeekError`，与 OpenAI 兼容族同一错误族/文案风格。
+
+    `supports_tools = False` 是给编排层的**能力声明**：`providers.DeepSeekLLM`
+    据此把带工具的轮次降级为单轮无工具（不抛错、记告警），保证切 claude 可聊。
     """
+
+    supports_tools = False
+    """claude 模板 v1 不支持工具调用（联网关闭语义）；编排层据此优雅降级。"""
 
     def __init__(
         self,

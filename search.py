@@ -28,6 +28,8 @@ MAX_URL_LENGTH = 8192
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 5
 PROBE_TIMEOUT = 10.0
+# fetch() 生产路径的重定向预检短超时：预检是附加防线，不能给每次 fetch 加太多延迟。
+FETCH_PROBE_TIMEOUT = 3.0
 _REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 _REDIRECT_METHOD_FALLBACK = frozenset({405, 501})
 # Clash/sing-box 等代理的 TUN/fake-ip 模式默认 fake-ip 池（IANA benchmarking 段）。
@@ -38,19 +40,30 @@ class SearchError(RuntimeError):
     pass
 
 
+class RedirectProbeError(SearchError):
+    """本地重定向探测的**基础设施失败**（连接失败/超时/DNS 临时故障等）。
+
+    与「重定向目标危险」的 `SearchError` 分开：`fetch()` 对本类只打一行告警，
+    继续交给 DeepSeek Fetch API 服务端抓取；危险目标（私网/非法 scheme/凭据/
+    跳数超限/缺 Location）则直接拒绝、不调用 `_post`。
+    """
+
+
 # ---------------------------------------------------------------------- SSRF 校验
 #
 # `web_fetch` 的 URL 来自模型（可能受搜索/网页内容诱导），必须当不可信输入处理。
 # 校验分层（S2）：
 #   1. `_validate_fetch_url`：scheme/凭据/长度 + host 解析后的**全部** A/AAAA
 #      记录，任一私网/回环/链路本地/保留/未指定/多播地址即拒绝。
-#   2. `_validate_redirect_chain`：不跟随重定向的本地探测，每一跳 Location 重新
-#      走 1 的校验。
+#   2. `_validate_redirect_chain`：不跟随重定向的本地探测（`fetch` 默认接入），
+#      每一跳 Location 重新走 1 的校验。目标危险 → `SearchError` 拒绝；探测
+#      基础设施失败 → `RedirectProbeError`，fetch 告警后降级放行。
 #   3. `_post`：响应体上限 + 显式超时。
 #
-# 限制（必须写清）：真正抓取网页的是 DeepSeek Fetch API 服务端，本地 DNS 校验
-# 防的是「把明显的内网地址交给第三方抓取」这一类；它无法校验服务端侧的解析结果
-# 与重定向（TOCTOU/DNS rebinding 在服务端仍可能发生），也不是本机出站请求。
+# 限制（必须写清）：真正抓取网页的是 DeepSeek Fetch API 服务端；本地 DNS 校验
+# 与重定向预检防的是「把明显的内网地址交给第三方抓取」这一类，它无法校验服务端
+# 侧的解析结果与重定向（TOCTOU/DNS rebinding 在服务端仍可能发生）。预检本身是
+# 一次本机出站 HEAD/GET（不跟随、正文最多 1 字节且不读），失败只告警不阻断。
 #
 # 已知例外：本机代理（Clash/sing-box 等）的 TUN/fake-ip DNS 会把所有外网域名
 # 解析到 198.18.0.0/15，本地拿不到真实 A/AAAA；整组答案都落在该段时放行（字面量
@@ -156,8 +169,13 @@ def _validate_fetch_url(url: str, *, resolver=None) -> str:
         if not records:
             raise SearchError(f"域名解析失败：{host}（没有 A/AAAA 记录）")
     if not literal and all(_is_proxy_fake_ip(record) for record in records):
-        # fake-ip 代理 DNS：外网域名统一解析到 198.18.0.0/15，本地拿不到真实
-        # A/AAAA；放行（详见模块顶部「已知例外」）。真实抓取在服务端重新解析。
+        # **有意偏离（lead 2026-12-08 批准）**：整组解析结果都落在本地代理
+        # fake-ip 池 198.18.0.0/15 时放行。理由：本机 FlClash 等代理的 TUN/
+        # fake-ip DNS 对外网域名只返回该段占位地址，本地拿不到真实 A/AAAA；
+        # 若按私网拒绝，web_fetch 在 fake-ip 环境下 100% 不可用。边界：只对
+        # 「域名解析结果」生效，字面量 IP 不享受；答案集混入任何非 fake-ip
+        # 私网记录仍整体拒绝；真实抓取由 DeepSeek 服务端重新解析，本例外不
+        # 放宽服务端侧校验。
         return url
     for record in records:
         if not _is_public_ip(record):
@@ -176,7 +194,8 @@ def _default_probe(url: str, *, timeout: float = PROBE_TIMEOUT) -> tuple[int, st
     """不跟随重定向地探测 URL：返回 (HTTP 状态码, Location 或 None)。
 
     HEAD 优先；站点以 405/501 拒绝 HEAD 时回退 GET + `Range: bytes=0-0`
-    （只取 1 字节，不读正文）。网络失败/超时统一翻成 SearchError。
+    （只取 1 字节，不读正文）。网络失败/超时统一翻成 `RedirectProbeError`
+    （`SearchError` 子类，表示探测基础设施失败，不是目标危险）。
     """
     opener = urllib.request.build_opener(_NoRedirectHandler)
     headers = {"User-Agent": "VoxDesk/0.9 (web_fetch redirect probe)"}
@@ -196,9 +215,13 @@ def _default_probe(url: str, *, timeout: float = PROBE_TIMEOUT) -> tuple[int, st
             status, location = once("GET", {"Range": "bytes=0-0"})
         return status, location
     except TimeoutError as exc:
-        raise SearchError(f"重定向预检超时（>{timeout:g} 秒）：{url}") from exc
+        raise RedirectProbeError(f"重定向预检超时（>{timeout:g} 秒）：{url}") from exc
     except urllib.error.URLError as exc:  # HTTPError 已在 once 内转成返回值
-        raise SearchError(f"重定向预检失败：{exc.reason}") from exc
+        raise RedirectProbeError(f"重定向预检失败：{exc.reason}") from exc
+    except OSError as exc:
+        # 兜底其余网络层错误（连接重置、未被包装成 URLError 的 OSError 等）；
+        # 同属探测基础设施失败，不能当成「重定向目标危险」。
+        raise RedirectProbeError(f"重定向预检失败：{exc}") from exc
 
 
 def _validate_redirect_chain(
@@ -214,10 +237,10 @@ def _validate_redirect_chain(
     opener(url, *, timeout) -> (status, location)，默认 `_default_probe`；
     测试注入 fake opener 做到零真实网络。返回链上最终（非 3xx）URL。
 
-    当前**未接入** `DeepSeekSearch.fetch` 的生产路径：真正抓取由 DeepSeek Fetch
-    API 服务端完成，本地探测只会增加每次 fetch 的延迟，且服务端的链路（地理/
-    UA/cookie）可能与本地不一致；严格失败还会误伤本地网络异常时本可抓取的页面。
-    保留该校验件供本地抓取路径或后续接入使用（见模块顶部限制说明）。
+    `DeepSeekSearch.fetch()` 默认接入（`probe_redirects=True`）：探测超时用
+    fetch 专用的 `FETCH_PROBE_TIMEOUT`（3s），最多 `MAX_REDIRECTS` 跳。本函数
+    对两类失败原样上抛，由 fetch 区分：目标危险 → `SearchError`（拒绝）；探测
+    基础设施失败 → `RedirectProbeError`（告警后降级放行，抓取仍在服务端完成）。
     """
     probe = opener or _default_probe
     current = _validate_fetch_url(url, resolver=resolver)
@@ -249,14 +272,15 @@ class DeepSeekSearch:
         timeout: float = 30.0,
         *,
         resolver=None,
-        probe_redirects: bool = False,
+        probe_redirects: bool = True,
     ) -> None:
         load_env()
         self.api_key = api_key or get_api_key()
         self.timeout = timeout
         # resolver 仅测试注入（fake DNS）；生产路径为 None → `_resolve_host`。
         self._resolver = resolver
-        # 可选本地重定向预检（默认关闭，原因见 `_validate_redirect_chain` docstring）。
+        # 本地重定向预检：默认开启（FETCH_PROBE_TIMEOUT 超时、MAX_REDIRECTS 跳）；
+        # 显式 False 可关闭（离线/降级场景），见 `fetch` 与 `_validate_redirect_chain`。
         self.probe_redirects = probe_redirects
         self._cache: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
 
@@ -327,7 +351,8 @@ class DeepSeekSearch:
         return [r for r in results if isinstance(r, dict)][:count]
 
     def fetch(self, url: str) -> dict:
-        # S2：scheme/凭据/长度 + 解析后全部 A/AAAA 必须是公网地址。
+        # S2：scheme/凭据/长度 + 解析后全部 A/AAAA 必须是公网地址；随后默认做
+        # 本地重定向链预检（逐跳重新校验 scheme+DNS）。
         # 真正抓取在 DeepSeek 服务端完成；本地校验拦住明显的 SSRF 形状（见模块顶部限制）。
         url = _validate_fetch_url(url, resolver=self._resolver)
         parsed = urlparse(url)
@@ -339,8 +364,20 @@ class DeepSeekSearch:
         query.append(("_voxdesk_ts", str(int(time.time() * 1000))))
         request_url = urlunparse(parsed._replace(query=urlencode(query)))
         if self.probe_redirects:
-            # 可选：本地不跟随重定向探测，逐跳重新校验；探测失败按 SearchError 处理。
-            _validate_redirect_chain(request_url, resolver=self._resolver)
+            # 默认接入：本地不跟随重定向探测，逐跳重新校验 scheme + DNS。
+            # 两类失败分开处理：探测基础设施失败 → 告警后继续；目标危险 →
+            # SearchError 直接上抛，不调用 `_post`。
+            try:
+                _validate_redirect_chain(
+                    request_url,
+                    resolver=self._resolver,
+                    timeout=FETCH_PROBE_TIMEOUT,
+                )
+            except RedirectProbeError as exc:
+                print(
+                    f"[search] 重定向预检失败，跳过本地校验继续抓取：{exc}",
+                    flush=True,
+                )
         # 不缓存 fetch：实时页面必须每次重新抓取。
         return self._post(FETCH_PATH, {"url": request_url})
 

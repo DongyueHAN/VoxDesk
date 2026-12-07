@@ -464,5 +464,132 @@ class SignalsApiTests(HttpCase):
         self.assertEqual(status, 400)
 
 
+class ImplicitCorrectionDetectionTests(unittest.TestCase):
+    """隐式纠正启发式（M1 用户故事 1）：只判断「像不像一次纠正」，不判属性。"""
+
+    def test_common_correction_phrases_are_detected(self):
+        cases = {
+            "别用列表": "别用列表",
+            "不要用列表了": "不要用列表了",
+            "以后不要用列表": "以后不要用列表",
+            "别用编号": "别用编号",
+            "别列清单": "别列清单",
+            "别分条": "别分条",
+            "不用列表": "不用列表",
+            "太长了": "太长了",
+            "太啰嗦了": "太啰嗦了",
+            "说短点": "说短点",
+            "简短一点": "简短一点",
+            "别这样": "别这样",
+            "语气太冲了": "语气太冲了",
+            "别叫我宝贝": "别叫我宝贝",
+            "别说这个": "别说这个",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(signals.detect_implicit_correction(text), expected)
+
+    def test_correction_is_extracted_from_a_longer_message(self):
+        # 纠正只占一句：返回命中的那个分句，不是整条消息（也不含后面的提问）。
+        self.assertEqual(
+            signals.detect_implicit_correction("别用列表。给我三个提高睡眠质量的建议。"),
+            "别用列表",
+        )
+        self.assertEqual(
+            signals.detect_implicit_correction("给我几个建议，不要太长，谢谢"),
+            "不要太长",
+        )
+        self.assertEqual(
+            signals.detect_implicit_correction("说的太啰嗦了，再给我三个建议"),
+            "说的太啰嗦了",
+        )
+
+    def test_correction_clause_is_truncated(self):
+        detected = signals.detect_implicit_correction("别用列表，" + "长" * 500)
+        self.assertIsNotNone(detected)
+        self.assertLessEqual(len(detected), signals.MAX_IMPLICIT_CORRECTION_CHARS)
+
+    def test_normal_messages_are_not_corrections(self):
+        negatives = [
+            "你好",
+            "给我三个提高睡眠质量的建议。",
+            "今天天气怎么样？",
+            "我喜欢你用列表的方式，很清楚。",
+            "上次说的旅行计划是什么？",
+            "不要忘记带钥匙。",
+            "这个列表不错。",
+            "不用麻烦了，谢谢。",
+            "帮我总结一下这篇文章。",
+            "第一、二条我没看懂，能解释一下吗？",
+            "",
+            "   ",
+            None,
+            123,
+        ]
+        for text in negatives:
+            with self.subTest(text=text):
+                self.assertIsNone(signals.detect_implicit_correction(text))
+
+
+class RecordImplicitSignalTests(StoreCase):
+    """隐式纠正写侧：只追加 learning 信号，facets 为空、待 A3 分类。"""
+
+    def test_with_previous_answer_records_locatable_implicit_signal(self):
+        self.seed_turns(response_id="resp-1")
+        result = signals.record_implicit_signal(
+            self.events,
+            self.store,
+            conversation_id=self.conversation_id,
+            text="别用列表",
+            response_index=1,
+        )
+        self.assertEqual(result["signal_type"], signals.IMPLICIT_SIGNAL_TYPE)
+        self.assertTrue(result["learning"])
+        self.assertTrue(result["needs_classification"])
+        self.assertTrue(result["implicit"])
+        event = self.events.get_event(result["event_id"])
+        self.assertEqual(event["type"], "signal")
+        self.assertEqual(event["conversation_id"], self.conversation_id)
+        self.assertEqual(event["response_id"], "resp-1")
+        payload = event["payload"]
+        self.assertEqual(payload["signal_type"], "implicit_correction")
+        self.assertEqual(payload["text"], "别用列表")
+        self.assertEqual(payload["facets"], [])
+        self.assertIs(payload["learning"], True)
+        self.assertIs(payload["needs_classification"], True)
+        self.assertIs(payload["implicit"], True)
+        self.assertEqual(payload["answer"]["response_index"], 1)
+        self.assertEqual(payload["answer"]["response_id"], "resp-1")
+        # 隐式信号不进 message 投影（只按 type="signal" 读侧可见）。
+        self.assertEqual(self.events.stats()["events"], 1)  # 只有这条 signal
+
+    def test_first_turn_without_previous_answer_still_records(self):
+        result = signals.record_implicit_signal(
+            self.events,
+            self.store,
+            conversation_id=self.conversation_id,
+            text="别用列表",
+        )
+        payload = self.events.get_event(result["event_id"])["payload"]
+        self.assertIsNone(payload["answer"])
+        self.assertFalse(self.events.timeline(self.conversation_id))  # 不改投影
+
+    def test_validation_errors(self):
+        with self.assertRaises(ValueError):
+            signals.record_implicit_signal(
+                self.events, self.store, conversation_id="", text="别用列表"
+            )
+        with self.assertRaises(ValueError):
+            signals.record_implicit_signal(
+                self.events, self.store, conversation_id=self.conversation_id, text="  "
+            )
+        with self.assertRaises(store.ChatNotFound):
+            signals.record_implicit_signal(
+                self.events, self.store, conversation_id=self.conversation_id, text="别用列表",
+                response_index=99,
+            )
+        self.assertEqual(self.events.list_events("signal"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

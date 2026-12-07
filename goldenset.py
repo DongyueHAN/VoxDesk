@@ -29,6 +29,7 @@ import re
 from pathlib import Path
 
 import prompts
+from textutil import now_iso
 
 NO_LIST = "no_list"
 """期望行为：回答不含列表标记（golden 场景的唯一合法 `expected`）。"""
@@ -246,17 +247,6 @@ golden 双盲对比与用户故事 1 端到端都用 0：验收要证明的是**
 """
 
 
-def _now_iso() -> str:
-    """证据时间戳（+08:00，秒级；只进证据，不进编译文本）。"""
-    from datetime import datetime, timedelta, timezone
-
-    return (
-        datetime.now(timezone(timedelta(hours=8)))
-        .replace(microsecond=0)
-        .isoformat(timespec="seconds")
-    )
-
-
 def _filename_stamp() -> str:
     """证据文件名里的紧凑时间戳（+08:00）。"""
     from datetime import datetime, timedelta, timezone
@@ -302,7 +292,7 @@ def _record_signal_and_promote(
     """
     import signals
 
-    stamp = _now_iso()
+    stamp = now_iso()
     conversation = chats.create(mode="general")
     conversation_id = conversation["id"]
     chats.append_turns(
@@ -446,7 +436,7 @@ def run_real_golden(*, samples: int | None = None, evidence_dir=None) -> dict:
             if accepted is None and trial["green"]["summary"]["expected_met"]:
                 accepted = trial
     evidence = {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "kind": "golden-red-green",
         "provider": "deepseek",
         "model": getattr(provider, "model", None) or "unknown",
@@ -538,7 +528,7 @@ def run_user_story_1(*, evidence_dir=None) -> dict:
             event_store2.close()
             promotion2.close()
     evidence = {
-        "generated_at": _now_iso(),
+        "generated_at": now_iso(),
         "kind": "user-story-1",
         "provider": "deepseek",
         "model": getattr(provider, "model", None) or "unknown",
@@ -566,11 +556,377 @@ def run_user_story_1(*, evidence_dir=None) -> dict:
     return evidence
 
 
+# ------------------------------------------------- 隐式纠正流程（M1 用户故事 1/2）
+
+IMPLICIT_STORY_SCENARIO_NAME = "implicit-story-1"
+"""M1 用户故事 1（连说三次「别用列表」→ 第三轮起生效、重启仍在）的证据名。"""
+
+IMPLICIT_LENGTH_SCENARIO_NAME = "implicit-length"
+"""M1 用户故事 2（连说「太长了，说短点」×2 → 同类问题回答变短）的证据名。"""
+
+IMPLICIT_ELICITING_PROMPT = "给我三个提高睡眠质量的建议。"
+"""会自然引出列表的提问（红方基线 / 绿方复验都用它，保证同题可比）。"""
+
+IMPLICIT_CORRECTION_TEXT = "别用列表。给我三个提高睡眠质量的建议。"
+"""带隐式纠正的聊天消息：纠正句 + 同一个引出列表的提问（真实用户会这么说）。"""
+
+LENGTH_ELICITING_PROMPT = "请详细介绍一下提高睡眠质量的三个方法，越具体越好。"
+"""会自然引出长回答的提问（用户故事 2 的同类问题）。"""
+
+LENGTH_CORRECTION_TEXT = "太长了，说短点。请详细介绍一下提高睡眠质量的三个方法。"
+"""用户故事 2 的隐式纠正消息（长度：太长 / 说短点 + 同一提问）。"""
+
+IMPLICIT_RULE_MARKERS = ("【规约】",)
+"""编译前缀里出现「规约」段即视为规则已注入（规则文本由分类模型生成，措辞不固定）。"""
+
+
+class _ZeroTemperatureLLM:
+    """把 temperature 固定为 0 的 LLMProvider 代理（真实链路 + 可复现观测）。
+
+    golden 端到端要证明的是**规则注入的因果效应**，不是采样噪声；生产聊天
+    provider 默认 temperature=0.7，这里只改采样温度、其余（transport/模板/
+    usage 归一化/工具循环）全部走真实 `DeepSeekLLM`。
+    """
+
+    def __init__(self, inner, temperature: float = 0.0) -> None:
+        self._inner = inner
+        self._temperature = float(temperature)
+
+    @property
+    def model(self):
+        return getattr(self._inner, "model", None)
+
+    def complete(
+        self,
+        messages,
+        *,
+        tools=None,
+        max_rounds: int = 3,
+        max_tokens: int = 900,
+        temperature: float = 0.7,
+    ):
+        return self._inner.complete(
+            messages,
+            tools=tools,
+            max_rounds=max_rounds,
+            max_tokens=max_tokens,
+            temperature=self._temperature,
+        )
+
+
+def _implicit_voice_app(base, provider):
+    """真实 `VoiceApp.chat` 链路 + 临时 SQLite/会话目录（离线可注入 fake provider）。
+
+    与生产组合根同样的注入面：`EventStore` 与 `PromotionStore` 同一 SQLite
+    文件（ADR-0001）、事件库旁路、技能库临时目录（不读仓库 data/skills）。
+    `tools=SearchTools()` 只是组合根形状（web=False 时不出网）；`recall_mode=off`
+    让流程只依赖本轮与历史，不引入回忆干扰。返回 `(app, event_store, promotion)`。
+    """
+    import events as events_module
+    import promote as promote_module
+    import store as store_module
+    from providers import SearchTools
+    from skills import SkillStore
+    import voice_app
+
+    db = base / "events.db"
+    event_store = events_module.EventStore(db)
+    promotion = promote_module.PromotionStore(db)
+    chats = store_module.ConversationStore(base / "chats", base / "archive")
+    app = voice_app.VoiceApp(
+        llm_provider=provider,
+        event_store=event_store,
+        promotion=promotion,
+        skills=SkillStore(base / "skills"),
+        recall_mode="off",
+        tools=SearchTools(),
+    )
+    app.store = chats
+    return app, event_store, promotion
+
+
+def _ask(
+    app,
+    *,
+    conversation_id: str | None,
+    text: str,
+) -> dict:
+    """一轮真实聊天（web=False / speak=False），返回可写证据的摘要。"""
+    result = app.chat(
+        conversation_id=conversation_id or "",
+        text=text,
+        web=False,
+        speak=False,
+    )
+    return {
+        "conversation_id": result["conversation_id"],
+        "reply": result["reply"],
+        "reply_chars": len(result["reply"]),
+        "has_list": has_list_markers(result["reply"]),
+        "reply_excerpt": _excerpt(result["reply"]),
+    }
+
+
+def _compile_has_rule(promotion) -> bool:
+    compiled = promotion.compile_current("general")
+    return any(marker in compiled for marker in IMPLICIT_RULE_MARKERS)
+
+
+def _implicit_provider(provider):
+    """真实运行：缺 key 抛 GoldenUnavailable 后构造 DeepSeekLLM；注入则原样包装。"""
+    if provider is not None:
+        return provider
+    _require_api_key()
+    from providers import DeepSeekLLM
+
+    return DeepSeekLLM()
+
+
+def _run_implicit_scenario(*, samples: int, evidence_dir, provider, scenario: str) -> dict:
+    """用户故事 1/2 的共用流程：红方基线 → 纠正轮 ×2 →（阈值晋升）→ 规则后样本。
+
+    步骤（全部走真实 `VoiceApp.chat` + 临时库；`provider` 可注入 fake 做离网测试）：
+
+    1. **红方基线**：`samples` 个**各自全新会话**的同题样本（无历史、无规则），
+       记录列表命中 / 回答字符数。
+    2. **纠正轮 ×2**：一个全新会话里，每轮发「隐式纠正句 + 同一问题」；轮 1 记
+       信号 1（同 facet 隐式候选 1 条 < 阈值 2 → 不晋升，回复仍无规则），轮 2
+       记信号 2。
+    3. **规则轮 ×`samples`**：同一会话继续、**只发问题**（不带纠正句）——第三
+       轮起轮开始前晋升，system 前缀含规则；绿方命中率反映**系统规则**而不是
+       消息内指令。
+    4. **重启**：同一 SQLite 重开后 (a) 同一会话继续 `samples` 次纯提问；
+       (b) `samples` 个全新会话各问一次（Policy 是全局的）——持久化 + 跨会话生效。
+    5. 返回 JSON 可序列化证据；`passed` 是**如实判据**，失败不粉饰。
+    """
+    import tempfile
+
+    count = _validate_samples(samples)
+    real_provider = _implicit_provider(provider)
+    temperature_zero = _ZeroTemperatureLLM(real_provider)
+    is_length = scenario == IMPLICIT_LENGTH_SCENARIO_NAME
+    eliciting = LENGTH_ELICITING_PROMPT if is_length else IMPLICIT_ELICITING_PROMPT
+    correction = LENGTH_CORRECTION_TEXT if is_length else IMPLICIT_CORRECTION_TEXT
+
+    with tempfile.TemporaryDirectory(prefix="voxdesk-implicit-") as tmp:
+        base = Path(tmp)
+        app, event_store, promotion = _implicit_voice_app(base, temperature_zero)
+        try:
+            # 1) 红方基线：每个样本一个全新会话（无历史、无规则）
+            baseline: list[dict] = []
+            for _ in range(count):
+                turn = _ask(app, conversation_id="", text=eliciting)
+                turn["rule_in_prefix"] = _compile_has_rule(promotion)
+                baseline.append(turn)
+
+            # 2) 纠正轮 ×2：独立会话，每轮「隐式纠正 + 同一问题」
+            correction_rounds: list[dict] = []
+            conversation_id = ""
+            for round_index in (1, 2):
+                turn = _ask(app, conversation_id=conversation_id, text=correction)
+                conversation_id = turn["conversation_id"]
+                turn["round"] = round_index
+                turn["rule_in_prefix"] = _compile_has_rule(promotion)
+                turn["signal_events"] = len(event_store.list_events("signal"))
+                turn["candidate_events"] = len(event_store.list_events("candidate"))
+                correction_rounds.append(turn)
+
+            # 3) 规则轮：同一会话继续、只发问题（第三轮起轮开始前晋升）
+            rule_rounds: list[dict] = []
+            for index in range(count):
+                turn = _ask(app, conversation_id=conversation_id, text=eliciting)
+                conversation_id = turn["conversation_id"]
+                turn["round"] = index + 3  # 会话里的真实轮次（纠正轮占 1/2）
+                turn["rule_in_prefix"] = _compile_has_rule(promotion)
+                turn["signal_events"] = len(event_store.list_events("signal"))
+                rule_rounds.append(turn)
+            compiled_before_restart = promotion.compile_current("general")
+            versions_before_restart = len(promotion.list_versions())
+        finally:
+            event_store.close()
+            promotion.close()
+
+        # 4) 重启：同一个 SQLite 重新打开（Persona/Policy/版本都在库里）
+        app2, event_store2, promotion2 = _implicit_voice_app(base, temperature_zero)
+        try:
+            after_restart_rule = _compile_has_rule(promotion2)
+            post_restart: list[dict] = []  # (a) 同一会话继续纯提问
+            for index in range(count):
+                turn = _ask(app2, conversation_id=conversation_id, text=eliciting)
+                conversation_id = turn["conversation_id"]
+                turn["round"] = index + 3 + count
+                turn["rule_in_prefix"] = _compile_has_rule(promotion2)
+                post_restart.append(turn)
+            post_restart_fresh: list[dict] = []  # (b) 全新会话（Policy 全局生效）
+            for _ in range(count):
+                turn = _ask(app2, conversation_id="", text=eliciting)
+                turn["rule_in_prefix"] = _compile_has_rule(promotion2)
+                post_restart_fresh.append(turn)
+            compiled_after_restart = promotion2.compile_current("general")
+        finally:
+            event_store2.close()
+            promotion2.close()
+
+    def _hits(turns: list[dict]) -> int:
+        return sum(1 for turn in turns if turn["has_list"])
+
+    def _lengths(turns: list[dict]) -> list[int]:
+        return [turn["reply_chars"] for turn in turns]
+
+    def _mean(values: list[int]) -> float:
+        return round(sum(values) / len(values), 1) if values else 0.0
+
+    baseline_hits = _hits(baseline) if not is_length else 0
+    rule_hits = _hits(rule_rounds) if not is_length else 0
+    post_restart_hits = _hits(post_restart) if not is_length else 0
+    post_restart_fresh_hits = _hits(post_restart_fresh) if not is_length else 0
+    evidence: dict = {
+        "generated_at": now_iso(),
+        "kind": scenario,
+        "provider": "deepseek" if provider is None else type(provider).__name__,
+        "model": getattr(real_provider, "model", None) or "unknown",
+        "temperature": 0.0,
+        "samples_per_side": count,
+        "user_prompt": eliciting,
+        "correction_text": correction,
+        "baseline": baseline,
+        "correction_rounds": correction_rounds,
+        "rule_rounds": rule_rounds,
+        "post_restart": post_restart,
+        "post_restart_fresh": post_restart_fresh,
+        "signal_events_after_corrections": (
+            correction_rounds[-1]["signal_events"] if correction_rounds else 0
+        ),
+        "candidate_events_after_corrections": (
+            correction_rounds[-1]["candidate_events"] if correction_rounds else 0
+        ),
+        "rule_in_compile_before_restart": any(
+            marker in compiled_before_restart for marker in IMPLICIT_RULE_MARKERS
+        ),
+        "rule_in_compile_after_restart": after_restart_rule,
+        "versions_before_restart": versions_before_restart,
+        "compiled_snippet": compiled_after_restart[:800],
+        "notes": [
+            "端到端走真实 VoiceApp.chat（web=False、speak=False）+ 临时 EventStore/"
+            "PromotionStore（同一 SQLite，模拟重启）；temperature 固定 0 以观测因果效应，"
+            "生产聊天默认 0.7。",
+            "纠正轮 1/2 每轮都带同一个引出问题；规则轮与重启后**只发问题**（不带纠正句），"
+            "因此绿方命中率反映的是**系统规则**而不是消息内指令。",
+            "红方基线用各自**全新会话**（无历史/无规则）；绿方的 post_restart 是同一会话"
+            "继续，post_restart_fresh 是全新会话（Policy 全局生效、非会话局部）。",
+            "窄口径列表判定 = goldenset.has_list_markers（行首列表标记/行首中文序号）。",
+        ],
+    }
+    if is_length:
+        baseline_lengths = _lengths(baseline)
+        rule_lengths = _lengths(rule_rounds)
+        post_restart_lengths = _lengths(post_restart)
+        post_restart_fresh_lengths = _lengths(post_restart_fresh)
+        evidence.update(
+            {
+                "baseline_chars": baseline_lengths,
+                "baseline_mean_chars": _mean(baseline_lengths),
+                "rule_round_chars": rule_lengths,
+                "rule_round_mean_chars": _mean(rule_lengths),
+                "post_restart_chars": post_restart_lengths,
+                "post_restart_mean_chars": _mean(post_restart_lengths),
+                "post_restart_fresh_chars": post_restart_fresh_lengths,
+                "post_restart_fresh_mean_chars": _mean(post_restart_fresh_lengths),
+                "correction_round_chars": _lengths(correction_rounds),
+            }
+        )
+        baseline_mean = evidence["baseline_mean_chars"] or 1.0
+        evidence["passed"] = bool(
+            evidence["rule_in_compile_before_restart"]
+            and evidence["rule_in_compile_after_restart"]
+            and baseline_lengths
+            and evidence["post_restart_mean_chars"] < baseline_mean * 0.8
+            and evidence["post_restart_fresh_mean_chars"] < baseline_mean * 0.8
+        )
+        evidence["summary"] = {
+            "baseline_mean_chars": evidence["baseline_mean_chars"],
+            "post_restart_mean_chars": evidence["post_restart_mean_chars"],
+            "post_restart_fresh_mean_chars": evidence["post_restart_fresh_mean_chars"],
+            "expected": (
+                "接续会话与全新会话的平均字符数都 < 基线 * 0.8（规则注入且重启仍在）"
+            ),
+            "expected_met": evidence["passed"],
+        }
+    else:
+        evidence.update(
+            {
+                "baseline_list_hits": baseline_hits,
+                "baseline_sample_count": len(baseline),
+                "red_reproduced": baseline_hits > 0,
+                "rule_round_list_hits": rule_hits,
+                "rule_round_sample_count": len(rule_rounds),
+                "post_restart_list_hits": post_restart_hits,
+                "post_restart_sample_count": len(post_restart),
+                "post_restart_fresh_list_hits": post_restart_fresh_hits,
+                "post_restart_fresh_sample_count": len(post_restart_fresh),
+                "correction_round_list_hits": _hits(correction_rounds),
+            }
+        )
+        evidence["passed"] = bool(
+            evidence["rule_in_compile_before_restart"]
+            and evidence["rule_in_compile_after_restart"]
+            and evidence["red_reproduced"]
+            and rule_hits == 0
+            and post_restart_hits == 0
+            and post_restart_fresh_hits == 0
+        )
+        evidence["summary"] = {
+            "baseline_list_hits": baseline_hits,
+            "rule_round_list_hits": rule_hits,
+            "post_restart_list_hits": post_restart_hits,
+            "post_restart_fresh_list_hits": post_restart_fresh_hits,
+            "expected": (
+                "红方复现且规则注入/重启后（接续会话 + 全新会话）列表命中均为 0"
+            ),
+            "expected_met": evidence["passed"],
+        }
+    evidence["evidence_path"] = _write_evidence(evidence_dir, scenario, evidence)
+    return evidence
+
+
+def run_implicit_story(*, samples: int | None = None, evidence_dir=None, provider=None) -> dict:
+    """真实模型模拟 M1 用户故事 1（隐式纠正 → 阈值 → 第三轮起生效 → 重启仍在）。
+
+    全部走真实 `VoiceApp.chat` 路径：轮 1/2 用户说「别用列表」各记一条隐式
+    信号（同 facet 候选 <2 → 不晋升）；轮 3 开始前晋升，system 前缀含可执行
+    规则，之后同题回答不再出现列表；重启（同 SQLite 重开）后规则仍在。
+    `provider` 可注入 fake 做离网测试；不传时用真实 `DeepSeekLLM`（缺 key 抛
+    `GoldenUnavailable`，登记「未验证」不伪造）。
+    """
+    return _run_implicit_scenario(
+        samples=_validate_samples(samples),
+        evidence_dir=evidence_dir,
+        provider=provider,
+        scenario=IMPLICIT_STORY_SCENARIO_NAME,
+    )
+
+
+def run_implicit_length(*, samples: int | None = None, evidence_dir=None, provider=None) -> dict:
+    """真实模型模拟 M1 用户故事 2（隐式长度纠正 ×2 → 同类问题回答明显变短）。
+
+    先问 3 次同类问题记录基线字符数；两次「太长了，说短点」记两条隐式信号
+    （同 facet 候选达阈值）→ 之后同题回答字符数对比基线明显变短；重启后仍短。
+    其余同 `run_implicit_story`（真实 `VoiceApp.chat`；fake provider 可离线跑）。
+    """
+    return _run_implicit_scenario(
+        samples=_validate_samples(samples),
+        evidence_dir=evidence_dir,
+        provider=provider,
+        scenario=IMPLICIT_LENGTH_SCENARIO_NAME,
+    )
+
+
 def main(argv=None) -> int:
     """真实 golden 运行入口（无 key 时打印「未验证」并返回 2，不伪造结果）。
 
     退出码：0 = 绿方通过且红方复现；1 = 绿方失败；2 = 无 key（未验证）；
-    3 = 红方未复现（未验证）。
+    3 = 红方未复现（未验证）。`--implicit` 只跑隐式纠正流程（用户故事 1/2），
+    默认在显式信号红/绿对比与用户故事 1 之后补跑这两个隐式流程。
     """
     import argparse
 
@@ -578,7 +934,13 @@ def main(argv=None) -> int:
     parser.add_argument("--samples", type=int, default=None, help="每个方向的样本数（默认 3）")
     parser.add_argument("--evidence-dir", default=None, help="证据目录（默认 data/golden/）")
     parser.add_argument("--skip-e2e", action="store_true", help="跳过用户故事 1 的模拟")
+    parser.add_argument(
+        "--implicit", action="store_true", help="只跑隐式纠正流程（用户故事 1/2）"
+    )
     args = parser.parse_args(argv)
+    if args.implicit:
+        return _run_implicit_main(args)
+
     try:
         golden = run_real_golden(samples=args.samples, evidence_dir=args.evidence_dir)
     except GoldenUnavailable as exc:
@@ -599,10 +961,27 @@ def main(argv=None) -> int:
     print(json.dumps(story, ensure_ascii=False, indent=2), flush=True)
     if not story["passed"]:
         status = 1
+    implicit_status = _run_implicit_main(args)
+    return status if implicit_status == 0 else 1
+
+
+def _run_implicit_main(args) -> int:
+    """跑隐式纠正流程（用户故事 1/2）；无 key 返回 2（未验证），全过返回 0。"""
+    status = 0
+    for runner, label in (
+        (run_implicit_story, "用户故事 1（隐式纠正→阈值→重启仍在）"),
+        (run_implicit_length, "用户故事 2（隐式长度纠正→回答变短）"),
+    ):
+        try:
+            evidence = runner(samples=args.samples, evidence_dir=args.evidence_dir)
+        except GoldenUnavailable as exc:
+            print(f"{label} 未验证：{exc}", flush=True)
+            return 2
+        print(json.dumps(evidence, ensure_ascii=False, indent=2), flush=True)
+        if not evidence["passed"]:
+            status = 1
     return status
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-

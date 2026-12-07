@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+import re
+
 from store import ChatNotFound
 
 # 事件类型沿用 A1 的开放字符串（events.py 的 `type` 列；A1 测试已用 "signal"）。
@@ -35,7 +37,63 @@ SIGNAL_TYPE = "signal"
 LEARNING_SIGNAL_TYPES = frozenset({"like", "dislike", "regenerate"})
 SIGNAL_TYPES = ("like", "dislike", "regenerate", "copy", "replay")
 
+IMPLICIT_SIGNAL_TYPE = "implicit_correction"
+"""聊天消息里启发式识别出的**隐式纠正**信号（M1 用户故事 1：连说三次「别用列表」）。
+
+与尾注白名单 `SIGNAL_TYPES` 分开：隐式信号**只能**由聊天路径的启发式识别写入，
+不开放给 `/api/signals`（尾注是用户显式操作）。写出的仍是 A2 的 `type="signal"`
+事件，payload 多一个 `implicit=True`，`learning=True` / `needs_classification=True`
+（facets 为空，属性由 A3 从文本猜）；隐式信号**不改变本轮回复**，只进候选池，
+等「同一 facet 的隐式信号 ≥2」（ADR-0002「阈值只用于隐式信号」）才晋升生效。
+"""
+
 MAX_TEXT_CHARS = 1000
+
+MAX_IMPLICIT_CORRECTION_CHARS = 200
+"""一条隐式纠正文本的截断长度（信号文本上限仍是 `MAX_TEXT_CHARS`）。"""
+
+_IMPLICIT_CLAUSE_SPLIT = re.compile(r"[。！？；!?;\n，,]+")
+"""把用户消息切成短句/分句：隐式纠正通常只占其中一句（如「别用列表」）。"""
+
+_IMPLICIT_PATTERNS = (
+    # 格式：列表 / 清单 / 编号 / 分条 / Markdown（「别用列表」「不用列表」「别列清单」…）
+    re.compile(
+        r"(?:别|不要|不用|不需要|不许|不准)(?:再|又)?"
+        r"(?:用|使用|列|给|写|整|搞|分|用这种|用那些)?(?:我)?(?:这种|那些)?"
+        r"(?:列表|清单|编号|分条|条目|markdown|表格)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:别|不要)(?:再)?(?:列|分)了?"),  # 短句「别列了」「别分了」
+    # 长度：「太长了」「太啰嗦」「说短点」「简短一点」「说重点」…
+    re.compile(
+        r"太长(?:了|啦)?|太啰嗦|太冗长|太繁琐|"
+        r"(?:回答|回复|说的|内容|文字|篇幅|你)(?:太|有点太|过于)(?:长|冗长|啰嗦|多)|"
+        r"(?:说|讲|回答|写)(?:得|的)?(?:短|简短|精炼|精简|简洁)(?:点|一点|些)?|"
+        r"简短(?:点|一点|些)?|精简(?:点|一点)?|短(?:点|一点|些)|"
+        r"少(?:说|写)(?:点|一点)|说重点|别(?:再)?那么长|不要(?:再)?那么长"
+    ),
+    # 语气 / 风格：「别这样」「不要这么说」「换个说法」「语气太冲」「自然一点」…
+    re.compile(
+        r"别这样|不要这样|别这么说|不要这样说|换个说法|换个语气|"
+        r"别用这种(?:语气|腔调)|不要用这种(?:语气|腔调)|语气(?:太|别|不要)|"
+        r"太(?:冲|正式|生硬|官方)了?|(?:自然|随意|口语|亲切|温柔)(?:一)?点|"
+        r"(?:别|不要)(?:这么|那么)(?:官方|生硬|正式|客气)"
+    ),
+    # 结构：「别分点」「不要用小标题」「别用序号」…
+    re.compile(r"(?:别|不要|不用)(?:再)?(?:分点|用小标题|用标题|分层|用序号)"),
+    # 边界 / 不该说的话：「别说这个」「别聊政治」「别叫我宝贝」「越界了」…
+    re.compile(r"(?:别|不要|不用|不许)(?:再)?(?:叫我|喊我|称我)"),
+    re.compile(
+        r"(?:别|不要)(?:再)?(?:提|说|聊|谈)(?:这个|这些|那个|那些|这类|这种)|"
+        r"越界|不该(?:说|提|聊|谈)|不应该(?:说|提|聊|谈)"
+    ),
+)
+"""隐式纠正的启发式模式表（按分句匹配；命中即返回该分句）。
+
+口径是**启发式**不是分类器：只负责「这句话像不像一次纠正」；表达了哪个属性
+由 A3 分类器从文本猜（`needs_classification=True`）。因此宁可宽一点——真正的
+facet 判断、阈值与晋升都在下游；误报最多多一条待分类信号，不会直接改规矩。
+"""
 
 # 属性维度：key 是稳定标识（写事件、A3 分类器输出），label 只用于展示。
 # 路由字段 target/kind 见 design §属性维度决定路由。
@@ -119,6 +177,30 @@ def _normalize_text(text: object) -> str:
     if len(normalized) > MAX_TEXT_CHARS:
         raise ValueError(f"信号文本超过 {MAX_TEXT_CHARS} 字")
     return normalized
+
+
+def detect_implicit_correction(text: object) -> str | None:
+    """从一条聊天消息里识别**隐式纠正**，返回纠正分句；没命中返回 None。
+
+    M1 用户故事 1 的入口：用户不一定点「不喜欢」，而是直接说「别用列表」
+    「太长了，说短点」。这是启发式（见 `_IMPLICIT_PATTERNS`），只判断「像不像
+    一次纠正」，**不判断属性**——facet 由 A3 分类器从文本猜，两条同 facet 的
+    隐式信号才达到晋升阈值（ADR-0002）。纯函数、零 IO，聊天路径在用户消息
+    落库后调用；返回值是命中的那个分句（截断到
+    `MAX_IMPLICIT_CORRECTION_CHARS`），不是整条消息。
+    """
+    if not isinstance(text, str):
+        return None
+    message = text.strip().replace("\x00", "")
+    if not message:
+        return None
+    for raw in _IMPLICIT_CLAUSE_SPLIT.split(message):
+        clause = raw.strip()
+        if not clause:
+            continue
+        if any(pattern.search(clause) for pattern in _IMPLICIT_PATTERNS):
+            return clause[:MAX_IMPLICIT_CORRECTION_CHARS]
+    return None
 
 
 def _load_conversation(store, conversation_id: str) -> dict:
@@ -269,4 +351,74 @@ def record_signal(
         "needs_classification": needs_classification,
         "answer": dict(answer),
         "facets": route_facets(normalized_facets),
+    }
+
+
+def record_implicit_signal(
+    event_store,
+    store,
+    *,
+    conversation_id: object,
+    text: object,
+    response_index: object = None,
+    response_id: object = None,
+    occurred_at: object = None,
+) -> dict:
+    """把一条聊天消息命中的隐式纠正追加为 `learning` 的 signal 事件（旁路）。
+
+    M1 用户故事 1：用户没有点尾注按钮，而是在聊天里直接说「别用列表」。
+    `text` 是 `detect_implicit_correction()` 返回的纠正分句；`response_index` /
+    `response_id` 指向前一条 assistant 回答（首轮没有上一条回答时可为 None，
+    事件照样记录——用户是在对下一次回答预先提要求）。
+
+    payload 比 A2 的显式信号多一个 `implicit=True`；facets 恒为空、由 A3 从
+    文本猜属性；事件**不改变本轮回复**。`store` 只用于解析回答定位（可选），
+    写入只落到事件库（只追加）。返回 additive 摘要，供测试/日志消费。
+    """
+    conversation_id = str(conversation_id or "").strip()
+    if not conversation_id:
+        raise ValueError("conversation_id 不能为空")
+    normalized_text = _normalize_text(text)
+    if not normalized_text:
+        raise ValueError("隐式纠正文本不能为空")
+    answer: dict | None = None
+    answer_response_id: str | None = None
+    if response_index is not None or response_id is not None:
+        index, message = resolve_answer(
+            store,
+            conversation_id,
+            response_index=response_index,
+            response_id=response_id,
+        )
+        answer = {
+            "response_index": index,
+            "response_id": message.get("response_id"),
+            "created_at": message.get("created_at"),
+        }
+        answer_response_id = answer["response_id"]
+    payload = {
+        "signal_type": IMPLICIT_SIGNAL_TYPE,
+        "facets": [],
+        "text": normalized_text,
+        "learning": True,
+        "needs_classification": True,
+        "implicit": True,
+        "answer": answer,
+    }
+    event_id = event_store.append_event(
+        SIGNAL_TYPE,
+        conversation_id=conversation_id,
+        response_id=answer_response_id,
+        occurred_at=occurred_at,
+        payload=payload,
+    )
+    return {
+        "event_id": event_id,
+        "signal_type": IMPLICIT_SIGNAL_TYPE,
+        "conversation_id": conversation_id,
+        "learning": True,
+        "needs_classification": True,
+        "implicit": True,
+        "text": normalized_text,
+        "answer": answer,
     }

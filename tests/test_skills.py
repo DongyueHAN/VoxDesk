@@ -707,12 +707,14 @@ class VoiceAppToolEndToEndTests(IndexInjectionCase):
         assistant = self.chats.get(result["conversation_id"])["messages"][1]
         self.assertEqual(assistant["tool_rounds"], 1)
 
-    def test_web_false_keeps_skill_tool_off_boundary(self) -> None:
-        # 边界（与 A6 相同，保持现状）：web=False 不传 tools → read_skill 也不可用。
+    def test_web_false_keeps_skill_tool_and_hides_web_tools(self) -> None:
+        # code-review 修复：web=False 只过滤联网工具，read_skill 是本地工具、
+        # 关掉联网后仍可用（A7 正文按需取用不依赖 web 开关）。
         transport = ScriptedTransport()
         app = self.make_tool_app(transport)
         app.chat(text="我要报销", web=False, speak=False)
-        self.assertIsNone(transport.calls[0]["tools"])
+        names = [tool["function"]["name"] for tool in transport.calls[0]["tools"]]
+        self.assertEqual(names, ["read_skill"])
 
 
 if __name__ == "__main__":

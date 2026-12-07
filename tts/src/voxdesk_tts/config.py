@@ -367,7 +367,13 @@ def _validate_keys(data: Mapping[str, Any], label: str) -> None:
 
 
 def _coerce_value(name: str, value: Any, default: Any) -> Any:
-    """按字段默认值类型强转（环境变量是字符串，JSON 也可能写错类型）。"""
+    """按字段默认值类型强转（环境变量是字符串，JSON 也可能写错类型）。
+
+    布尔解析是**启动期配置口径**：只认显式 true/false 形态，非法值抛 ValueError
+    （带字段名，fail-fast，不静默落回旧引擎）。与 `server._as_bool` 的 HTTP 宽进
+    口径**有意不统一**（那边未知值回落 default、不报错，保持既有 API 兼容）；
+    两个域错误策略不同，不强行共用。
+    """
     if value is None:
         if default is None:  # sapi_voice：None 表示系统默认音色
             return None

@@ -58,6 +58,11 @@ def _as_bool(value: object, default: bool) -> bool:
     JSON 布尔照用；字符串 ``true/false/0/1/yes/no`` 大小写不敏感；数字
     0/1 对应假/真；缺失（None）与未知值一律返回 ``default``——不抛 400，
     保持既有宽进兼容。
+
+    **与 `tts/config.py` 的 bool 解析有意不统一**：这里是 HTTP 入参的宽进口径
+    （未知值回落默认、不报错，保持既有 API 兼容），TTS 配置是启动期配置、坏值
+    必须 fail-fast（非法 bool 抛 ValueError 并带字段名）。两个域的错误策略不同，
+    共用一个解析器只会把启动期校验和 HTTP 兼容混在一起。
     """
     if value is None:
         return default
@@ -148,8 +153,10 @@ def app(
     用它的 `index_lines()` 让技能索引常驻编译前缀），并把它包进工具链
     `SkillsToolExecutor(RecallToolExecutor(SearchTools, event_store), skill_store)`
     ——`read_skill` 工具按需取正文；索引与正文共用同一 store，口径一致。
-    工具可用性边界同 A6：只有 `web=True` 时 `_answer` 才传 tools（recall 与
-    read_skill 都随 web 开关；M1 默认 web=true）。
+    工具可用性边界（code-review 修复）：组合根只表达**一条全量工具链**；
+    `voice_app._answer` 每轮按 web 开关取 `providers.filter_tools_for_web`
+    过滤视图——web=False 只隐藏联网工具（web_search/web_fetch），本地
+    recall/read_skill 恒在（M1 验收 3 / A7 要求关掉联网后本地能力仍可用）。
     """
     global APP
     if APP is None:
@@ -618,8 +625,16 @@ class Handler(BaseHTTPRequestHandler):
             trace = app().turns.get(str(body["turn_id"])).claim()
             body["text"] = trace["text"]
             body["source"] = "mic"
+        # 重新生成（C，design §事件与候选）：`regenerate_index` 是 store messages
+        # 里被顶掉的 assistant 下标；给定时**就地替换**、不追加 user。提问取自
+        # 该回答前一条 user 消息，所以 text 可空（前端仍会带上）。
+        regenerate_index = body.get("regenerate_index")
+        if regenerate_index is not None and (
+            isinstance(regenerate_index, bool) or not isinstance(regenerate_index, int)
+        ):
+            raise ValueError("regenerate_index 必须是整数")
         text = str(body.get("text") or "").strip()
-        if not text:
+        if not text and regenerate_index is None:
             self._json({"error": "text 为空"}, 400)
             return
         result = app().chat(
@@ -632,6 +647,7 @@ class Handler(BaseHTTPRequestHandler):
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
             track_playback=_as_bool(body.get("track_playback"), False),
+            regenerate_index=regenerate_index,
         )
         name = result.get("audio")
         if name:

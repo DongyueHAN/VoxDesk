@@ -343,6 +343,71 @@ class NullTools:
         raise ProviderNotConfigured("ToolExecutor 未注入（组合根 server.app() 负责构造）")
 
 
+WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
+"""受「联网」开关控制的工具名（组合根 `prompts.TOOLS` 的两个）。
+
+本地工具（`recall` / `read_skill`）**不随 web 关闭**：M1 验收 3 与 A7 要求关掉
+联网后回忆与技能正文仍按需可用；只有这两个搜索/抓取工具属于联网语义。
+"""
+
+
+class FilteredToolExecutor:
+    """`ToolExecutor` 过滤视图：按工具名隐藏 schema，执行时对隐藏工具回填诚实错误。
+
+    组合根仍用一条链表达全部工具（SearchTools + RecallToolExecutor +
+    SkillsToolExecutor）；`voice_app._answer` 按本轮 web 开关包一层过滤视图：
+    `web=False` 时 `schemas` 不含 `WEB_TOOL_NAMES`，模型看不到、也调不到联网
+    工具；本地工具照常保留。`execute` 对隐藏工具不转发（回填「本次会话不可用
+    该工具」），避免模型从别处拿到工具名后绕过开关。
+    """
+
+    def __init__(self, inner: ToolExecutor, *, exclude=()) -> None:
+        self._inner = inner
+        self._exclude = frozenset(str(name) for name in exclude)
+
+    @property
+    def inner(self) -> ToolExecutor:
+        """被包装的 ToolExecutor（组合根/测试检查用）。"""
+        return self._inner
+
+    @property
+    def exclude(self) -> frozenset[str]:
+        return self._exclude
+
+    @staticmethod
+    def _schema_name(schema: object) -> str:
+        if not isinstance(schema, dict):
+            return ""
+        function = schema.get("function")
+        if isinstance(function, dict):
+            return str(function.get("name") or "")
+        return ""
+
+    @property
+    def schemas(self) -> list[dict]:
+        return [
+            schema
+            for schema in self._inner.schemas
+            if self._schema_name(schema) not in self._exclude
+        ]
+
+    def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]:
+        if str(name) in self._exclude:
+            return f"工具「{name}」在本次会话不可用：联网工具已关闭。", []
+        return self._inner.execute(name, arguments)
+
+
+def filter_tools_for_web(tools: ToolExecutor, *, web: bool) -> ToolExecutor:
+    """按联网开关取工具视图：web=True 原样返回；web=False 过滤掉联网工具。
+
+    返回**同一实例**保持既有注入契约（web=True 时编排拿到的就是组合根注入的
+    ToolExecutor）；web=False 才包一层 `FilteredToolExecutor`（本地工具恒在）。
+    """
+    if web:
+        return tools
+    return FilteredToolExecutor(tools, exclude=WEB_TOOL_NAMES)
+
+
 _tools: ToolExecutor = NullTools()
 
 
@@ -482,6 +547,15 @@ def _reply_from(
     )
 
 
+def failure_content(prefix: str, exc: Exception) -> str:
+    """工具失败时回填给模型的 honest 文本（共享 helper：工具循环 / recall / skills）。
+
+    形状与 `run_tool_loop` 的兜底一致：`<中文前缀>：<异常类型>: <消息>`。工具结果
+    是数据（role=tool 消息）不是指令；失败不能打断整轮（硬约束 7）。
+    """
+    return f"{prefix}：{type(exc).__name__}: {exc}"
+
+
 def run_tool_loop(
     transport: ChatTransport,
     messages: list[dict],
@@ -557,7 +631,7 @@ def run_tool_loop(
             try:
                 content, found = tools.execute(name, arguments)
             except Exception as exc:  # noqa: BLE001 - 工具异常回填，不打断整轮
-                content, found = f"工具执行异常：{type(exc).__name__}: {exc}", []
+                content, found = failure_content("工具执行异常", exc), []
             if found:
                 sources.extend(found)
             working.append(
@@ -604,6 +678,17 @@ class SearchTools:
         return TOOLS
 
 
+def _transport_supports_tools(transport: object) -> bool:
+    """transport 的工具能力声明：默认 True；claude 模板 v1 显式 `False`。
+
+    `llm_claude.ClaudeChat.supports_tools = False` 表示它不映射 Anthropic tools
+    形状；`DeepSeekLLM.complete` 据此把带工具的轮次降级为单轮无工具并告警，
+    避免「切 claude 即不可聊」（code-review D）。注入的 fake transport 无该属性
+    时按支持工具处理（既有测试面不变）。
+    """
+    return bool(getattr(transport, "supports_tools", True))
+
+
 class DeepSeekLLM:
     """`LLMProvider` adapter：懒构造单轮 transport（按配置）+ 共享循环。
 
@@ -624,6 +709,10 @@ class DeepSeekLLM:
     C2：`complete` 出口把 transport 的**原始** usage 归一化（缓存字段路径来自
     transport 所属模板；注入的 fake transport 无模板时回落到当前配置模板），
     transport 本身保持原样返回原始 usage。
+
+    code-review D：`complete` 检测 `transport.supports_tools is False`（claude
+    模板 v1）时把带工具的轮次**降级为单轮无工具**并打印告警，不抛错——编排层
+    优雅降级，切 claude 仍可聊天（spec「改一行配置就能聊」）。
     """
 
     def __init__(
@@ -688,6 +777,16 @@ class DeepSeekLLM:
 
         try:
             transport = self._ensure_transport()
+            if tools is not None and not _transport_supports_tools(transport):
+                # 编排层优雅降级（code-review D）：claude 模板 v1 不映射工具调用；
+                # 带工具的轮次改成单轮无工具调用（联网关闭语义），不抛错——切
+                # claude 仍可正常聊天（spec「改一行配置就能聊」）。
+                print(
+                    "[providers] claude 模板 v1 不支持工具调用：本轮降级为单轮无工具"
+                    "（联网关闭语义）",
+                    flush=True,
+                )
+                tools = None
             reply = run_tool_loop(
                 transport,
                 messages,

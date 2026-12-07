@@ -3,6 +3,8 @@
 > **S0 已跑通**（2026-11-04）：机器能念中文，且能合成到 WAV 落盘。
 > **S1 已跑通**（2026-11-04）：分句 + 缓存 + 队列 + 打断，四项验收全过。
 > **S2 已跑通**（2026-11-05）：加 `PiperEngine`，**`service.py` 一行未改**。
+> **B2 已接入**（2026-12-08）：TTS 后端由配置选择（默认 `http` = GSV 参考音色）；
+> 真音色未验收——缺用户提供的参考音频 wav + 逐字稿。
 
 | 项 | 值 |
 | --- | --- |
@@ -198,12 +200,47 @@ uv run python scripts/bench_engines.py
 uv run pytest -q
 ```
 
+## 切换 TTS 后端（B2 配置）
+
+三个后端由**配置**选择，不改代码、不重装依赖：`http`（GPT-SoVITS v5 本地服务，默认）、
+`piper`、`sapi`。配置默认读仓根 `data/tts_config.json`（gitignored；不存在则用内置默认），
+键名就是 `voxdesk_tts.config.TTSConfig` 的字段名：
+
+```json
+{
+  "engine": "http",
+  "http_base_url": "http://127.0.0.1:9880",
+  "ref_audio_path": "D:/voices/我的参考音频.wav",
+  "prompt_text": "参考音频里逐字说出的那句话。",
+  "timeout": 120.0,
+  "piper_model": "D:/VoxDesk/tts/models/zh_CN-huayan-medium.onnx",
+  "sapi_voice": "Huihui"
+}
+```
+
+- `engine` ∈ `http` / `piper` / `sapi`；改完重启 `server.py` 即生效（票面验收：三后端切换）。
+- 优先级：显式参数 > 环境变量 > JSON > 内置默认。少量环境变量覆盖：
+  `VOXDESK_TTS_ENGINE`、`VOXDESK_TTS_HTTP_BASE_URL`、`VOXDESK_TTS_REF_AUDIO`、
+  `VOXDESK_TTS_PROMPT_TEXT`、`VOXDESK_TTS_TIMEOUT`。
+- 坏 JSON / 未知键 / 非法引擎值**直接报错**（不静默落回旧引擎）；`python -c` /
+  单测里可 `TTSConfig().describe()` 查看生效配置。
+- `http` 的权重钉死 v5（见 `docs/spec/tts-gsv.md`）：GPT `s1v3.ckpt`、SoVITS
+  `gsv-v5-pretrained/s2Gv5turbo.pth`（`gsv_version: v5dev` 时派生 `s2Gv5dev.pth`），
+  声码器由 GSV 按 version 自动取。托管 YAML 由 `TTSConfig.gsv_yaml_text()` 生成到
+  `data/gsv/tts_infer.yaml`——服务端启动会重写它，所以必须留在可写目录。
+- `http` 缺 `ref_audio_path` / `prompt_text` 时 `TTSConfig.engine_ready()` 为 False
+  （用户尚未提供参考音频的现状）：组合根不崩，预热失败降级留给 B3 托管票。
+
+> 真 GSV 合成未验证（2026-12-08）：缺用户提供的参考音频 wav + 逐字稿；HTTP 契约由
+> `tests/test_http_engine.py` 的假服务钉住，配置/权重路径由 `tests/test_tts_config.py` 钉住。
+
 ## 结构
 
 ```
 tts/
 ├─ src/voxdesk_tts/
 │  ├─ splitter.py   切句：句末断 → 合并短句 → 超长硬切（纯函数，最好测）
+│  ├─ config.py     TTSConfig：JSON/环境变量/默认值 + 三后端选择 + GSV 托管配置（B2）
 │  ├─ engine.py     TTSEngine 协议 + SapiEngine + PiperEngine + make_engine()
 │  ├─ player.py     WavPlayer：异步播放 + 10ms 轮询取消
 │  ├─ service.py    队列 + 缓存 + 换代（generation）+ 统计（S2 未改动）

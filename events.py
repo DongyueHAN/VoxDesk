@@ -6,7 +6,9 @@
 
 读侧是可从事件**整表重建**的投影：`timeline`（message 事件的会话/角色/
 文本/时间）+ `messages_fts`（全文索引）。`rebuild()` 先清空投影再按
-`events.id` 顺序重放，因此投影里不存任何无法从事件推导的信息。
+`events.id` 顺序重放，因此投影里不存任何无法从事件推导的信息。非 message
+事件（signal/candidate 等）不进投影，由 `list_events()` 按开放 `type` 读
+原始追加顺序（A3 分类器 / A4 晋升的入口）。
 
 时间语义（docs/spec/conditioning.md）：`occurred_at` = 事件**发生日**
 （message 取消息 `created_at`），不是写入时间；`event_date` 是它在
@@ -170,6 +172,16 @@ def _message_payload(
         payload.setdefault("model", None)
         payload.setdefault("llm_ms", None)
     return payload
+
+
+def _event_dict(row: sqlite3.Row) -> dict:
+    """DB 行 → 事件 dict（payload 解析为 dict；坏 JSON 退化为空 dict）。"""
+    event = dict(row)
+    try:
+        event["payload"] = json.loads(event["payload"] or "{}")
+    except (TypeError, json.JSONDecodeError):
+        event["payload"] = {}
+    return event
 
 
 class EventStore:
@@ -551,12 +563,43 @@ class EventStore:
             row = conn.execute("SELECT * FROM events WHERE id = ?", (int(event_id),)).fetchone()
         if row is None:
             return None
-        event = dict(row)
-        try:
-            event["payload"] = json.loads(event["payload"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            event["payload"] = {}
-        return event
+        return _event_dict(row)
+
+    def list_events(
+        self,
+        event_type: str | None = None,
+        *,
+        limit: int | None = None,
+    ) -> list[dict]:
+        """按事件类型读事件（payload 已解析），**按事件 id 升序**返回。
+
+        A3 分类器/A4 晋升的读侧入口：signal/candidate 这类非 message 事件不进
+        timeline 投影（`search_messages` 查不到），要按开放的事件 `type` 取原始
+        追加顺序就用这里。`event_type=None` 读全部类型；`limit` 只取**最早**
+        的若干条（limit≤0 返回空列表），便于调用方按批消费、防失控。
+
+        形状与 `get_event` 一致（id/type/conversation_id/response_id/
+        occurred_at/event_date/source/payload/external_key）。
+        """
+        params: list[object] = []
+        sql = "SELECT * FROM events"
+        if event_type is not None:
+            kind = str(event_type or "").strip()
+            if not kind:
+                raise ValueError("事件类型不能为空")
+            sql += " WHERE type = ?"
+            params.append(kind)
+        sql += " ORDER BY id"
+        if limit is not None:
+            remaining = max(0, int(limit))
+            if remaining == 0:
+                return []
+            sql += " LIMIT ?"
+            params.append(remaining)
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(sql, params).fetchall()
+        return [_event_dict(row) for row in rows]
 
     def stats(self) -> dict:
         """库与投影的计数（/api/health、启动日志、测试用）。"""

@@ -37,6 +37,15 @@
 `classify_signal` 是纯逻辑（可注入 fake llm）；`classify_and_record` /
 `classify_pending` 只把候选追加为 candidate 事件，幂等（同一 signal 已有候选
 事件时不重复写）。
+
+A4 交接面：
+
+- 读候选：`list_candidates(store)`（等价于 `store.list_events("candidate")` +
+  `Candidate.from_payload`），按事件 id 升序；
+- 会话边界批量分类：`classify_pending(store, snapshot={"persona": 文本,
+  "policy": [条目, ...]}, llm=None)`；`snapshot` 形状见 `render_snapshot()`；
+- 单条补分类：`classify_and_record(signal_event_id, store=...)`；
+- 本模块不晋升、不改 Persona/Policy；候选在晋升之前不参与任何输出。
 """
 
 from __future__ import annotations
@@ -55,6 +64,12 @@ EXPLICIT_CONFIDENCE = 0.9
 
 EXPLICIT_NEGATIVE_TYPES = frozenset({"dislike", "regenerate"})
 """带属性时可直接路由的显式否定类型；其他学习信号（喜欢）当前不产候选。"""
+
+DEFAULT_PENDING_LIMIT = 20
+"""`classify_pending` 单次最多处理的信号数（A4 边界调用防失控）。"""
+
+MAX_PENDING_LIMIT = 200
+"""`classify_pending` 的 limit 上限（传更大值会被钳到这里）。"""
 
 CANDIDATE_PAYLOAD_KEYS = (
     "facet",
@@ -571,3 +586,125 @@ def _parse_candidates(
         )
         seen.add(facet)
     return candidates
+
+
+# --------------------------------------------------------------- A4 交接：候选事件
+
+
+def list_candidates(
+    store,
+    *,
+    source_signal_event_id: int | None = None,
+) -> list[Candidate]:
+    """candidate 事件 → `Candidate` 列表（A4 晋升的读入口）；坏 payload 跳过告警。
+
+    读的是 A1 事件库的原始追加顺序（`EventStore.list_events`），不依赖
+    timeline 投影；`source_signal_event_id` 给定时只留该信号产出的候选。
+    """
+    wanted = None
+    if source_signal_event_id is not None:
+        wanted = int(source_signal_event_id)
+    candidates: list[Candidate] = []
+    for event in store.list_events(CANDIDATE_TYPE):
+        payload = event.get("payload") if isinstance(event, dict) else None
+        try:
+            candidate = Candidate.from_payload(payload)
+        except (TypeError, ValueError) as exc:
+            event_id = event.get("id") if isinstance(event, dict) else "?"
+            _warn(f"跳过坏候选事件 #{event_id}：{exc}")
+            continue
+        if wanted is not None and candidate.source_signal_event_id != wanted:
+            continue
+        candidates.append(candidate)
+    return candidates
+
+
+def _candidate_external_key(signal_event_id: int, candidate: Candidate) -> str:
+    """候选事件的稳定 external_key（同一 signal+facet 只写一次，防并发重复）。"""
+    return f"a3:candidate:{signal_event_id}:{candidate.facet}:{candidate.kind}"
+
+
+def classify_and_record(
+    signal_event_id: int,
+    *,
+    store,
+    snapshot: dict | None = None,
+    llm=None,
+) -> list[Candidate]:
+    """读一条 signal 事件 → 分类 → 把每条候选追加为 `type="candidate"` 事件。
+
+    幂等：同一 signal 已有 candidate 事件时**不重复分类、不重复写入**（A4 会在
+    会话边界反复调用）；返回**本次写入**的候选列表（已有候选/没有候选都返回
+    `[]`）。非 signal 事件、不存在的事件 id 返回 `[]` 且只打印告警——分类是
+    旁路，不阻塞会话边界。本函数不晋升、不改 Persona/Policy。
+    """
+    try:
+        event_id = int(signal_event_id)
+    except (TypeError, ValueError):
+        raise ValueError("signal_event_id 必须是整数") from None
+    event = store.get_event(event_id)
+    if event is None:
+        _warn(f"signal 事件不存在：#{event_id}")
+        return []
+    if event.get("type") != signals.SIGNAL_TYPE:
+        _warn(f"不是信号事件，跳过分类：#{event_id}（type={event.get('type')!r}）")
+        return []
+    if list_candidates(store, source_signal_event_id=event_id):
+        return []
+    written: list[Candidate] = []
+    for candidate in classify_signal(event, snapshot=snapshot, llm=llm):
+        store.append_event(
+            CANDIDATE_TYPE,
+            conversation_id=event.get("conversation_id") or "",
+            response_id=event.get("response_id"),
+            payload=candidate.to_payload(),
+            external_key=_candidate_external_key(event_id, candidate),
+        )
+        written.append(candidate)
+    return written
+
+
+def _pending_signal_events(store) -> list[dict]:
+    """`learning=True` 且尚无 candidate 事件的 signal 事件（按事件 id 升序）。"""
+    events = store.list_events(signals.SIGNAL_TYPE)
+    classified = {candidate.source_signal_event_id for candidate in list_candidates(store)}
+    pending: list[dict] = []
+    for event in events:
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        if not _is_learning(_signal_type(payload), payload):
+            continue
+        if event.get("id") in classified:
+            continue
+        pending.append(event)
+    return pending
+
+
+def classify_pending(
+    store,
+    *,
+    snapshot: dict | None = None,
+    llm=None,
+    limit: int = DEFAULT_PENDING_LIMIT,
+) -> list[Candidate]:
+    """扫描待分类的学习信号并分类（A4 在会话边界调用；`limit` 防失控）。
+
+    「待分类」= `learning=True` 且尚无 candidate 事件的 signal 事件；按事件
+    id 升序处理最多 `limit` 条（钳到 ≤`MAX_PENDING_LIMIT`，≤0 不做事）。显式
+    否定不调模型、直接产候选；无属性有文本的信号才走一次 LLM。没有候选的
+    纯负/「喜欢」信号会在下次边界被再次扫描（不调模型、无副作用）；模型坏
+    响应不留占位事件，留待下次重试。本函数**不触发晋升、不改 Persona/Policy**。
+    """
+    try:
+        requested = int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("limit 必须是整数") from None
+    effective = max(0, min(requested, MAX_PENDING_LIMIT))
+    if effective == 0:
+        return []
+    written: list[Candidate] = []
+    for event in _pending_signal_events(store)[:effective]:
+        written.extend(
+            classify_and_record(event["id"], store=store, snapshot=snapshot, llm=llm)
+        )
+    return written

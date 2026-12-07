@@ -510,5 +510,205 @@ class A2RecordedSignalTests(unittest.TestCase):
         self.assertTrue(event["payload"]["learning"])
 
 
+class PipelineCase(unittest.TestCase):
+    """临时事件库 + 临时会话存储；信号经 A2 真实写侧产出（不手搓事件）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.events = EventStore(base / "events.db")
+        self.addCleanup(self.events.close)
+        self.chats = store.ConversationStore(base / "chats", base / "archive")
+        conversation = self.chats.create(mode="general")
+        self.conversation_id = conversation["id"]
+        self.chats.append_turns(
+            self.conversation_id,
+            {"role": "user", "text": "给我一个列表", "source": "text", "created_at": STAMP},
+            {"role": "assistant", "text": "1. 第一点\n2. 第二点", "sources": [], "tool_rounds": 0,
+             "model": "fake-model", "llm_ms": 10, "created_at": STAMP},
+        )
+
+    def signal(self, **kwargs) -> dict:
+        kwargs.setdefault("signal_type", "dislike")
+        kwargs.setdefault("conversation_id", self.conversation_id)
+        kwargs.setdefault("response_index", 1)
+        return signals.record_signal(self.events, self.chats, **kwargs)
+
+    def candidate_events(self) -> list[dict]:
+        return self.events.list_events(classifier.CANDIDATE_TYPE)
+
+    @staticmethod
+    def format_llm(confidence: float = 0.86) -> FakeLLM:
+        return FakeLLM(
+            json.dumps(
+                [{"facet": "format", "suggested_text": "不要使用列表",
+                  "confidence": confidence}],
+                ensure_ascii=False,
+            )
+        )
+
+
+class RecordCandidateTests(PipelineCase):
+    """classify_and_record：候选只追加为 candidate 事件，幂等，可被 A4 读回。"""
+
+    def test_writes_candidate_events_with_the_stable_payload(self):
+        signal = self.signal(facets=["length"], text="太长了")
+        llm = FakeLLM()
+        written = classifier.classify_and_record(signal["event_id"], store=self.events, llm=llm)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(llm.call_count, 0)
+
+        events = self.candidate_events()
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["type"], classifier.CANDIDATE_TYPE)
+        self.assertEqual(event["conversation_id"], self.conversation_id)
+        self.assertEqual(event["payload"], written[0].to_payload())
+        self.assertEqual(event["payload"]["source_signal_event_id"], signal["event_id"])
+        self.assertEqual(event["payload"]["target"], "policy")
+
+    def test_is_idempotent_and_does_not_reclassify(self):
+        signal = self.signal(facets=["length"], text="太长了")
+        first = classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        self.assertEqual(len(first), 1)
+        second_llm = FakeLLM()
+        second = classifier.classify_and_record(signal["event_id"], store=self.events, llm=second_llm)
+        self.assertEqual(second, [])
+        self.assertEqual(second_llm.call_count, 0)
+        self.assertEqual(len(self.candidate_events()), 1)
+
+    def test_writes_one_candidate_event_per_facet(self):
+        signal = self.signal(facets=["length", "timbre"], text="短一点，声音别太尖")
+        written = classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        self.assertEqual([candidate.facet for candidate in written], ["length", "timbre"])
+        self.assertEqual([event["payload"]["facet"] for event in self.candidate_events()],
+                         ["length", "timbre"])
+
+    def test_unknown_signal_events_are_ignored(self):
+        self.assertEqual(classifier.classify_and_record(999, store=self.events), [])
+        message_event = self.events.append_event(
+            "message", conversation_id=self.conversation_id,
+            payload={"role": "user", "text": "不是信号"},
+        )
+        self.assertEqual(classifier.classify_and_record(message_event, store=self.events), [])
+        self.assertEqual(self.candidate_events(), [])
+
+    def test_a4_can_read_candidates_back_from_the_event_log(self):
+        signal = self.signal(facets=["format"], text="别用列表")
+        written = classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        loaded = classifier.list_candidates(self.events)
+        self.assertEqual(loaded, written)
+        self.assertEqual(
+            classifier.list_candidates(self.events, source_signal_event_id=signal["event_id"]),
+            written,
+        )
+        self.assertEqual(classifier.list_candidates(self.events, source_signal_event_id=999), [])
+
+    def test_candidate_events_stay_out_of_the_message_projection(self):
+        signal = self.signal(facets=["format"], text="别用列表")
+        classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        self.assertEqual(self.events.timeline(self.conversation_id), [])
+        self.assertEqual(self.events.search_messages("Policy"), [])
+
+    def test_corrupt_candidate_payload_is_skipped_not_fatal(self):
+        self.events.append_event(classifier.CANDIDATE_TYPE, payload={"bogus": True})
+        signal = self.signal(facets=["length"], text="太长了")
+        classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        loaded = classifier.list_candidates(self.events)
+        self.assertEqual([candidate.facet for candidate in loaded], ["length"])
+
+
+class PendingTests(PipelineCase):
+    """classify_pending：A4 在会话边界调用；只处理尚未有候选的学习信号。"""
+
+    def test_only_unclassified_learning_signals_are_processed(self):
+        text_signal = self.signal(facets=[], text="别用列表")
+        explicit_signal = self.signal(facets=["length"], text="太长了")
+        self.signal(signal_type="copy")  # 遥测：learning=False，不处理
+
+        llm = self.format_llm()
+        written = classifier.classify_pending(self.events, llm=llm)
+        self.assertEqual({candidate.source_signal_event_id for candidate in written},
+                         {text_signal["event_id"], explicit_signal["event_id"]})
+        self.assertEqual(llm.call_count, 1)  # 只有文本信号调模型
+        self.assertEqual(len(self.candidate_events()), 2)
+
+        # 第二次调用：已有候选的信号不再重复分类，也不重复调模型。
+        again = classifier.classify_pending(self.events, llm=llm)
+        self.assertEqual(again, [])
+        self.assertEqual(llm.call_count, 1)
+        self.assertEqual(len(self.candidate_events()), 2)
+
+    def test_limit_bounds_the_signals_processed_per_call(self):
+        signals_ = [self.signal(facets=[], text=f"第 {index} 条反馈") for index in range(3)]
+        llm = self.format_llm()
+        first = classifier.classify_pending(self.events, llm=llm, limit=2)
+        self.assertEqual([candidate.source_signal_event_id for candidate in first],
+                         [signals_[0]["event_id"], signals_[1]["event_id"]])
+        self.assertEqual(llm.call_count, 2)
+        second = classifier.classify_pending(self.events, llm=llm, limit=2)
+        self.assertEqual([candidate.source_signal_event_id for candidate in second],
+                         [signals_[2]["event_id"]])
+        self.assertEqual(llm.call_count, 3)
+
+    def test_zero_and_negative_limit_do_nothing(self):
+        self.signal(facets=[], text="别用列表")
+        llm = self.format_llm()
+        self.assertEqual(classifier.classify_pending(self.events, llm=llm, limit=0), [])
+        self.assertEqual(classifier.classify_pending(self.events, llm=llm, limit=-3), [])
+        self.assertEqual(llm.call_count, 0)
+
+    def test_signals_with_existing_candidates_are_skipped(self):
+        signal = self.signal(facets=["length"], text="太长了")
+        classifier.classify_and_record(signal["event_id"], store=self.events, llm=FakeLLM())
+        llm = self.format_llm()
+        self.assertEqual(classifier.classify_pending(self.events, llm=llm), [])
+        self.assertEqual(llm.call_count, 0)
+
+    def test_snapshot_is_passed_to_the_classification_call(self):
+        self.signal(facets=[], text="别用列表")
+        llm = self.format_llm()
+        classifier.classify_pending(
+            self.events, llm=llm,
+            snapshot={"persona": "你是小助手，说话温和。", "policy": ["回答保持简短"]},
+        )
+        system = llm.calls[0][0]["content"]
+        self.assertIn("你是小助手，说话温和。", system)
+        self.assertIn("回答保持简短", system)
+
+    def test_llm_failure_at_the_boundary_is_not_fatal(self):
+        signal = self.signal(facets=[], text="别用列表")
+        written = classifier.classify_pending(
+            self.events, llm=FakeLLM(error=RuntimeError("模型挂了"))
+        )
+        self.assertEqual(written, [])
+        self.assertEqual(self.events.get_event(signal["event_id"])["type"], "signal")
+        self.assertEqual(self.candidate_events(), [])
+
+    def test_end_to_end_text_only_dislike_becomes_a_policy_candidate_event(self):
+        # 票面验收原话：一条「别用列表」事件 → classify_pending → 目标 Policy 的候选。
+        signal = self.signal(facets=[], text="别用列表")
+        self.assertTrue(self.events.get_event(signal["event_id"])["payload"]["needs_classification"])
+
+        written = classifier.classify_pending(self.events, llm=self.format_llm())
+        self.assertEqual(len(written), 1)
+        events = self.candidate_events()
+        self.assertEqual(len(events), 1)
+        payload = events[0]["payload"]
+        self.assertEqual(payload["facet"], "format")
+        self.assertEqual(payload["target"], "policy")
+        self.assertEqual(payload["kind"], "policy_candidate")
+        self.assertTrue(payload["guessed"])
+        self.assertEqual(payload["source_signal_event_id"], signal["event_id"])
+        self.assertEqual(payload["signal_type"], "dislike")
+
+        # 信号事件本身不被改写；候选只追加、不进消息投影。
+        original = self.events.get_event(signal["event_id"])
+        self.assertEqual(original["payload"]["facets"], [])
+        self.assertEqual(self.events.timeline(self.conversation_id), [])
+        self.assertEqual(self.events.stats()["events"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

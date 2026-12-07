@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -189,6 +190,56 @@ class ConversationStore:
             data["updated_at"] = now_iso()
             self._write(data, archived=False)
             return data
+
+    def get_response(self, chat_id: str, response_id: str) -> dict:
+        with self._lock:
+            data = self._load(chat_id, archived=False)
+            for message in data["messages"]:
+                if message.get("role") == "assistant" and message.get("response_id") == response_id:
+                    return message
+            raise ChatNotFound("回复不存在或不属于此会话")
+
+    def mark_playback_interrupted(self, chat_id: str, response_id: str, turn_id: str, details: dict) -> dict:
+        """Idempotently mark exactly one stored assistant; never trim its text."""
+        try:
+            position = float(details.get("position_s", 0))
+            duration = details.get("duration_s")
+            duration = None if duration is None else float(duration)
+        except (TypeError, ValueError):
+            raise ValueError("播放进度无效") from None
+        if not math.isfinite(position) or position < 0 or (duration is not None and (not math.isfinite(duration) or duration < 0 or position > duration+1)):
+            raise ValueError("播放进度无效")
+        reason = details.get("reason")
+        if reason not in ("user_speech", "speech_before_playback"):
+            raise ValueError("未知插话原因")
+        timing = {}
+        for name in ("client_received_ms", "pause_issued_ms", "audio_onset_ms", "confirmed_audio_ms"):
+            value = details.get(name)
+            if value is not None:
+                try:
+                    value = float(value)
+                except (TypeError, ValueError):
+                    raise ValueError("插话时钟无效") from None
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("插话时钟无效")
+            timing[name] = value
+        with self._lock:
+            data = self._load(chat_id, archived=False)
+            message = next((m for m in data["messages"] if m.get("role") == "assistant" and m.get("response_id") == response_id), None)
+            if message is None:
+                raise ChatNotFound("回复不存在或不属于此会话")
+            previous = message.get("playback")
+            if previous and previous.get("status") == "interrupted":
+                if previous.get("interrupting_turn_id") != turn_id:
+                    raise ChatLimit("回复已被另一个话轮标记")
+                return previous
+            message["playback"] = dict(status="interrupted", response_id=response_id,
+                interrupting_turn_id=turn_id, position_s=position, duration_s=duration,
+                reason=reason, run_id=str(details.get("run_id") or "")[:80],
+                recorded_at=now_iso(), **timing)
+            data["updated_at"] = now_iso()
+            self._write(data, archived=False)
+            return message["playback"]
 
     def capacity_guard(self, chat_id: str, incoming_bytes: int = 24000) -> None:
         """在调用模型前做一次粗略容量检查，避免生成完才发现无法保存。"""

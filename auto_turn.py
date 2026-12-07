@@ -14,7 +14,9 @@ from providers import NullOnlineASR, OnlineASRProvider, OnlineASRSession, Provid
 
 from turn_policy import State
 
-VERSION = "voxdesk-auto-turn-v2-main-compat"
+VERSION = "voxdesk-auto-turn-v3-headphone"
+HEADPHONE_IDLE_MS = 180000
+UTTERANCE_MS = 30000
 REFERENCE = dict(policy_sha256="7a2c5e0cafea3165b55a9e738cde8d89b1ff4d0fc85e6cec85d782fdcadcbaab",
                  runtime_sha256="c5bb7c4a2fc92cf37f5aaffeece7302afbf91d8ae36b1e2dbeda07715914fed0")
 
@@ -26,16 +28,24 @@ class TurnError(ValueError):
 
 
 class Turn:
-    def __init__(self, kind, session: OnlineASRSession, vad, pool, scorer=None):
+    def __init__(self, kind, session: OnlineASRSession, vad, pool, scorer=None,
+                 *, capture_mode="single", playback_ref=None, clock=time.perf_counter):
         self.id = uuid.uuid4().hex
         self.policy = State(dict(kind="fixed", wait_ms=1376) if kind == "fixed1376" else dict(kind="trend"))
         self.kind, self.session, self.vad = kind, session, vad
         self.pool, self.scorer = pool, scorer
+        self.capture_mode = capture_mode
+        self.playback_ref = copy.deepcopy(playback_ref)
+        self.clock = clock
+        self.speech_started = None
+        self.voice_frames = 0
+        self.voice_onset_ms = None
+        self.events_dropped = 0
         self.condition = threading.Condition(threading.RLock())
         self.queue = deque()
         self.received = self.processed = self.jobs = 0
         self.origin = None
-        self.created = self.last_arrival = time.perf_counter()
+        self.created = self.last_arrival = self.clock()
         self.phase, self.error, self.claimed = "listening", None, False
         self.active = self.pending = None
         self.events = []
@@ -45,10 +55,36 @@ class Turn:
         self.thread.start()
 
     def elapsed(self):
-        return (time.perf_counter() - (self.origin or self.created)) * 1000
+        return (self.clock() - (self.origin if self.origin is not None else self.created)) * 1000
 
     def event(self, kind, **data):
         self.events.append(dict(type=kind, wall_ms=round(self.elapsed(), 3), **data))
+        if self.capture_mode == "headphone" and len(self.events) > 512:
+            self.events.pop(0)
+            self.events_dropped += 1
+
+    def budget_error(self, audio_ms):
+        if self.capture_mode != "headphone":
+            return None
+        if self.speech_started is None:
+            return "capture_idle_limit" if audio_ms >= HEADPHONE_IDLE_MS else None
+        return "capture_utterance_limit" if audio_ms-self.speech_started["audio_onset_ms"] >= UTTERANCE_MS else None
+
+    def observe_onset(self, audio_ms, voice):
+        if self.capture_mode != "headphone" or self.speech_started is not None:
+            return
+        if voice:
+            if self.voice_frames == 0:
+                self.voice_onset_ms = audio_ms-32
+            self.voice_frames += 1
+            if self.voice_frames >= 3:
+                self.speech_started = dict(event_id=self.id+":speech", turn_id=self.id,
+                    audio_onset_ms=self.voice_onset_ms, confirmed_audio_ms=audio_ms,
+                    confirmed_elapsed_ms=self.elapsed(), playback_ref=copy.deepcopy(self.playback_ref))
+                self.event("speech_started", **self.speech_started)
+        else:
+            self.voice_frames = 0
+            self.voice_onset_ms = None
 
     def _close(self, phase, error=None):
         if self.phase != "listening":
@@ -82,10 +118,11 @@ class Turn:
                 self._close("failed", "audio_sequence_gap_or_duplicate")
                 raise TurnError("音频帧序号不连续", 400)
             end_ms = (sequence + count - 1) * 32
-            if sent_ms < end_ms - 8 or sent_ms > 31000:
+            max_ms = HEADPHONE_IDLE_MS+UTTERANCE_MS+1000 if self.capture_mode == "headphone" else 31000
+            if sent_ms < end_ms - 8 or sent_ms > max_ms:
                 self._close("failed", "invalid_capture_clock")
                 raise TurnError("采集时钟无效", 400)
-            now = time.perf_counter()
+            now = self.clock()
             if self.origin is None:
                 self.origin = now - sent_ms/1000
             self.last_arrival = now
@@ -106,7 +143,9 @@ class Turn:
                         partial=self.policy.text, first=copy.deepcopy(self.policy.first), error=self.error,
                         audio_ms=self.processed*32, received_frames=self.received,
                         unprocessed_frames=self.received-self.processed, claimed=self.claimed,
-                        events=copy.deepcopy(self.events))
+                        events=copy.deepcopy(self.events), capture_mode=self.capture_mode,
+                        speech_started=copy.deepcopy(self.speech_started),
+                        playback_ref=copy.deepcopy(self.playback_ref), events_dropped=self.events_dropped)
 
     def claim(self):
         with self.condition:
@@ -117,6 +156,8 @@ class Turn:
                         server_monotonic_origin_seconds=self.origin,
                         reference=REFERENCE, scorer_runtime=getattr(self.scorer, "runtime", None),
                         input_runtime=self.runtime,
+                        capture_mode=self.capture_mode, speech_started=copy.deepcopy(self.speech_started),
+                        playback_ref=copy.deepcopy(self.playback_ref), events_dropped=self.events_dropped,
                         **copy.deepcopy(self.policy.first), events=copy.deepcopy(self.events))
 
     def _evaluate(self, job):
@@ -130,10 +171,11 @@ class Turn:
             while True:
                 with self.condition:
                     while not self.queue and self.phase == "listening":
-                        now = time.perf_counter()
-                        if ((self.origin is not None and (now-self.last_arrival > 3 or self.elapsed() > 30000))
+                        now = self.clock()
+                        limit = self.budget_error(self.elapsed()) if self.capture_mode == "headphone" else ("capture_timeout" if self.elapsed()>30000 else None)
+                        if ((self.origin is not None and (now-self.last_arrival > 3 or limit))
                                 or (self.origin is None and now-self.created > 60)):
-                            self._close("failed", "capture_timeout")
+                            self._close("failed", limit or "capture_timeout")
                             break
                         self.condition.wait(.05)
                     if self.phase != "listening":
@@ -143,21 +185,33 @@ class Turn:
                         self._close("failed", "overload_frame_age")
                         break
                 audio = np.frombuffer(raw, dtype="<i2").astype(np.float32)/32768.0
+                processing_start = self.clock()
                 prob = self.vad.prob(audio)
                 text = self.session.accept_frame(raw)
                 with self.condition:
                     if self.phase != "listening":
                         break
                     self.processed = index
+                    processing_ms = (self.clock()-processing_start)*1000
+                    if self.capture_mode == "headphone" and processing_ms >= 64:
+                        self.event("input_processing_spike", audio_ms=index*32, processing_ms=round(processing_ms, 3))
                     self.ring = np.concatenate((self.ring, audio))[-128000:]
+                    self.observe_onset(index*32, prob >= .5)
                     self.policy.observe(index*32, prob >= .5, text)
                     if self.elapsed()-index*32 > 256:
+                        self.event("processing_overload", audio_ms=index*32,
+                                   processing_age_ms=round(self.elapsed()-index*32, 3))
                         self._close("failed", "overload_processing_age")
+                        break
+                    budget_error = self.budget_error(index*32)
+                    if budget_error:
+                        self._close("failed", budget_error)
                         break
                     backlog = self.received > index
                     if backlog:
                         self.event("audio_backlog", audio_ms=index*32, frames=self.received-index)
-                    if not backlog:
+                    can_decide = self.capture_mode != "headphone" or self.speech_started is not None
+                    if not backlog and can_decide:
                         self.policy.fixed(self.elapsed())
                     if self.pending is not None and self.pending["epoch"] != self.policy.epoch:
                         self.event("pending_stale_discard", job_id=self.pending["job_id"])
@@ -169,7 +223,7 @@ class Turn:
                         status = "audio_backlog_discard" if backlog else self.policy.accept(result, consumed)
                         self.event("score_result", status=status, consumed_elapsed_ms=consumed,
                                    consumption_audio_ms=index*32, consumption_epoch=self.policy.epoch, **result)
-                    offset = self.policy.candidate()
+                    offset = self.policy.candidate() if can_decide else None
                     if offset is not None:
                         self.jobs += 1
                         job = dict(job_id=self.jobs, audio_cutoff_ms=index*32, epoch=self.policy.epoch,
@@ -198,7 +252,7 @@ class Turn:
                             first_packet_one_way_ms=None,
                         )
                         self._close("submitted")
-                    elif index >= 937:
+                    elif self.capture_mode != "headphone" and index >= 937:
                         self._close("failed", "capture_limit_30s")
         except Exception as exc:
             with self.condition:
@@ -230,9 +284,21 @@ class TurnManager:
         self.scorer = None
         self.turns = {}
 
-    def start(self, kind):
+    def start(self, kind, capture_mode="single", playback_ref=None):
         if kind not in ("fixed1376", "frozenB"):
             raise TurnError("未知自动话轮策略", 400)
+        if capture_mode not in ("single", "headphone"):
+            raise TurnError("未知收音模式", 400)
+        if capture_mode == "headphone":
+            # One bounded readiness wait, not retries or parallel recognizers.
+            deadline = time.perf_counter()+2
+            with self.lock:
+                previous = list(self.turns.values())
+            for old in previous:
+                if old.phase == "listening":
+                    raise TurnError("已有输入轮正在监听")
+                if old.thread.is_alive():
+                    old.thread.join(max(0, deadline-time.perf_counter()))
         with self.lock:
             for turn in self.turns.values():
                 if turn.phase == "listening" or turn.thread.is_alive():
@@ -254,7 +320,8 @@ class TurnManager:
                 session = opener()
             except ProviderNotConfigured as exc:
                 raise TurnError("当前 ASR 不支持在线话轮", 503) from exc
-            turn = Turn(kind, session, vad, self.pool, self.scorer)
+            turn = Turn(kind, session, vad, self.pool, self.scorer,
+                        capture_mode=capture_mode, playback_ref=playback_ref)
             from importlib.metadata import version
             turn.runtime = {name: version(name) for name in ("numpy", "onnxruntime", "sherpa-onnx")}
             # Bounded decision retention; the waveform ring is cleared on closure.

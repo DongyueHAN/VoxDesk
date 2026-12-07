@@ -1,6 +1,6 @@
 # 连续对话（2026-12-07）
 
-分支 `codex/continuous-dialogue`，基于兼容分支 `0c19c3f`；前一个单轮自动话轮 PR 尚未推送/合并，本分支按依赖顺序审查。实现决策见实现ADR-0014。
+分支 `codex/continuous-dialogue`，基于兼容分支 `0c19c3f`，提交 `60b67e5`。两分支已推送到 `DongyueHAN/VoxDesk`，尚未合并，本分支按依赖顺序审查。实现决策见实现ADR-0014。后续可选耳机模式独立说明见 [HEADPHONE_BARGE_IN.md](HEADPHONE_BARGE_IN.md)，不改变本页原半双工流程。
 
 点“开始连续对话”，循环监听→首次自动提交→等待回答→本轮播完→下一轮监听。固定1376与冻结B均保留，F2和“开始一轮”仍可独立使用。朗读关闭时文字回复成功即可续听；播报中关闭朗读会跳过剩余声音。每轮调用原单轮接口，新turn_id、新ASR/VAD/策略状态，首轮成功后沿用同一conversation_id。
 
@@ -37,4 +37,4 @@ node tests/browser_continuous.cjs
 
 测试服务8814使用脚本回复；测试完成后已关闭。当前人工试用服务为 **http://127.0.0.1:8816/**，使用既有真实DeepSeek配置，通过忽略目录`.scratch/continuous-dialogue/start_continuous.py`复用原模型/环境；与原8800/8812分离。人工步骤：打开8816，选择策略，点击开始，连续完成三轮并确认声音结束后才重新亮起采集；试关闭朗读、停止/Escape及恢复。冻结B另试一次。用户方便后反馈，当前保持人工待测。
 
-PR标题：`feat: add continuous half-duplex dialogue with playback-aware rearm`。基线为`0c19c3f`，只审查连续控制器、播放完成隔离、必要UI挂接和验证；未推送、发布或合并。真实网络超时后服务端是否已完成仍不可知，不自动重发旧轮；真实设备、权限及声音听感待用户验收。
+PR标题：`feat: add continuous half-duplex dialogue with playback-aware rearm`。基线为`0c19c3f`，只审查连续控制器、播放完成隔离、必要UI挂接和验证；已推送，未发布或合并。真实网络超时后服务端是否已完成仍不可知，不自动重发旧轮；真实设备、权限及声音听感待用户验收。

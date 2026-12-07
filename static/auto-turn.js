@@ -26,6 +26,8 @@ class AutoTurnCapture {
   release(s) {
     clearInterval(s.poll);
     clearTimeout(s.limit);
+    clearTimeout(s.readyTimer);
+    s.resolvePrepared?.(false);
     if (s.worklet) s.worklet.port.onmessage = null;
     for (const node of [s.worklet, s.source, s.mute]) {
       try { if (node) node.disconnect(); } catch { /* already disconnected */ }
@@ -43,11 +45,12 @@ class AutoTurnCapture {
     this.update(message);
     this.options.onCancel?.(message);
   }
-  async start(policy) {
+  async start(policy, { captureMode = "single", playbackRef = null, preservePlayback = false } = {}) {
     if (this.active || !this.options.canStart()) return false;
-    const s = { queue: [], sequence: 1, received: 0, sending: false, polling: false };
+    const s = { queue: [], sequence: 1, received: 0, sending: false, polling: false, captureMode };
+    if (captureMode === "headphone") s.prepared = new Promise(resolve => { s.resolvePrepared = resolve; });
     this.current = s;
-    this.options.stopAudio();
+    if (!preservePlayback) this.options.stopAudio();
     this.update("准备模型和麦克风…");
     try {
       s.ctx = new AudioContext();
@@ -55,7 +58,7 @@ class AutoTurnCapture {
       if (!s.ctx.audioWorklet) throw new Error("浏览器不支持 AudioWorklet");
       await s.ctx.audioWorklet.addModule("/turn-worklet.js");
       if (this.current !== s) return false;
-      const data = await this.json("start", { policy });
+      const data = await this.json("start", { policy, capture_mode: captureMode, playback_ref: playbackRef });
       s.id = data.turn_id;
       if (this.current !== s) { await this.json("cancel", { turn_id: s.id }); return false; }
       s.stream = await navigator.mediaDevices.getUserMedia({
@@ -78,7 +81,7 @@ class AutoTurnCapture {
       s.stream.getAudioTracks()[0].addEventListener("ended", () => {
         if (this.current === s) this.cancel("麦克风已断开");
       });
-      s.limit = setTimeout(() => { if (this.current === s) this.cancel("已达到 30 秒上限，请重新开始"); }, 30000);
+      s.limit = setTimeout(() => { if (this.current === s) this.cancel("监听或话语已达时长上限，请重新开始"); }, captureMode === "headphone" ? 211000 : 30000);
       s.poll = setInterval(async () => {
         if (this.current !== s || s.polling) return;
         s.polling = true;
@@ -87,7 +90,15 @@ class AutoTurnCapture {
         finally { s.polling = false; }
       }, 64);
       this.update("正在听…说完后会自动发送，本轮可取消");
-      return true;
+      this.options.onReady?.(s.id, captureMode);
+      if (s.prepared) {
+        s.readyTimer = setTimeout(() => s.resolvePrepared(false), 3000);
+        const prepared = await s.prepared;
+        clearTimeout(s.readyTimer);
+        if (this.current !== s) return false;
+        if (!prepared) throw new Error("收音准备超时，请重试");
+      }
+      return { turnId: s.id, captureMode };
     } catch (err) {
       if (this.current === s) this.cancel(`无法开始：${err.message}`);
       return false;
@@ -122,6 +133,15 @@ class AutoTurnCapture {
   }
   observe(s, data) {
     if (this.current !== s) return;
+    if (data.audio_ms >= 32) s.resolvePrepared?.(true);
+    if (data.speech_started && !s.speechNotified && ["listening", "submitted"].includes(data.phase)) {
+      s.speechNotified = true;
+      clearTimeout(s.limit);
+      const remaining = Math.max(1, 30000-(data.audio_ms-data.speech_started.audio_onset_ms));
+      s.limit = setTimeout(() => { if (this.current === s) this.cancel("本次话语已达时长上限"); }, remaining);
+      this.options.onSpeech?.({ turnId: s.id, event: data.speech_started,
+        playbackRef: data.playback_ref, clientReceivedMs: performance.now() });
+    }
     if (data.phase === "submitted") {
       this.current = null;
       this.release(s); // Stop actual tracks before chat/TTS.

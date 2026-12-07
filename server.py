@@ -144,6 +144,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path == "/api/playback/interrupted":
+                body = self._read_json()
+                if app().turns is None:
+                    raise TurnError("自动话轮未配置", 503)
+                turn = app().turns.get(str(body.get("turn_id") or ""))
+                ref = turn.playback_ref
+                if turn.capture_mode != "headphone" or turn.speech_started is None or not ref or ref.get("conversation_id") != body.get("conversation_id") or ref.get("response_id") != body.get("response_id"):
+                    raise TurnError("插话与回复的关联无效", 409)
+                result = app().store.mark_playback_interrupted(ref["conversation_id"], ref["response_id"], turn.id, body)
+                self._json({"ok": True, "response_id": ref["response_id"], "playback": result})
+                return
             if path.startswith("/api/turn/"):
                 self._turn_post(path)
                 return
@@ -233,7 +244,13 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = self._read_json()
             if path == "/api/turn/start":
-                result = turns.start(str(body.get("policy") or "fixed1376"))
+                capture_mode = str(body.get("capture_mode") or "single")
+                ref = body.get("playback_ref")
+                if ref is not None:
+                    if capture_mode != "headphone" or not isinstance(ref, dict) or set(ref) != {"conversation_id", "response_id"}:
+                        raise TurnError("播放关联格式无效", 400)
+                    app().store.get_response(str(ref["conversation_id"]), str(ref["response_id"]))
+                result = turns.start(str(body.get("policy") or "fixed1376"), capture_mode, ref)
             elif path in ("/api/turn/status", "/api/turn/cancel"):
                 turn = turns.get(str(body.get("turn_id") or ""))
                 result = turn.cancel() if path.endswith("cancel") else turn.snapshot()
@@ -276,6 +293,7 @@ class Handler(BaseHTTPRequestHandler):
             source=str(body.get("source") or "text"),
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
+            track_playback=bool(body.get("track_playback", False)),
         )
         name = result.get("audio")
         if name:

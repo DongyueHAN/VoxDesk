@@ -1,5 +1,7 @@
 # 架构（当前 Web 版 + 合并后的切片）
 
+> 2026-12-07 耳机增量：显式入口在回答返回后先建立在线输入，确认至少一个PCM帧被处理才播放；VAD开口停播与结束提交独立，同一stream跨自然结束/插话，生成中仍无输入。助手可选response_id，playback中断原子写入精确旧回复，新请求前确认写入；上下文保留原文并附事实说明。独立监听/话语预算、代次隔离见 [HEADPHONE_BARGE_IN.md](HEADPHONE_BARGE_IN.md)（实现ADR-0015）；HTTP契约见 [API.md](API.md)。下文“播放无采集”仅指原半双工模式。
+
 > 2026-12-07 连续对话增量：浏览器控制器等待本轮独立audio播放完成后才调用下一轮单轮输入；回复/播放期间无采集，代次隔离停止后的迟到事件。设计及测试见 [CONTINUOUS_DIALOGUE.md](CONTINUOUS_DIALOGUE.md)（实现ADR-0014）。后端接口、Provider及存储沿用。
 
 > 2026-12-06 增量：单轮自动输入的数据流、线程与冻结 B 工程差异见 [AUTO_TURN.md](AUTO_TURN.md)（实现 ADR-0013），HTTP 契约以 [API.md](API.md) 为准。旧 F2/F3 保持；`server.app()` 注入 TurnManager、在线 ASR Provider 和 VAD/评分器 factory。Sherpa adapter 维护每轮 stream 和同步/在线共用锁；VoiceApp 沿用七步聊天编排，经 `_persist` 保存动作追踪。

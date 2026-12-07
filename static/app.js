@@ -314,6 +314,7 @@ function addMeta(container, msg) {
 function messageElement(role, text, msg = {}) {
   const wrap = document.createElement("div");
   wrap.className = `msg ${role}`;
+  if (msg.response_id) wrap.dataset.responseId = msg.response_id;
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   if (role === "user") {
@@ -324,6 +325,7 @@ function messageElement(role, text, msg = {}) {
   }
   wrap.appendChild(bubble);
   addMeta(wrap, { role, ...msg });
+  if (msg.playback?.status === "interrupted") addInterruptedBadge(wrap);
 
   if (role === "assistant") {
     const tools = document.createElement("div");
@@ -346,6 +348,14 @@ function messageElement(role, text, msg = {}) {
     wrap.appendChild(tools);
   }
   return wrap;
+}
+
+function addInterruptedBadge(row) {
+  if (row.querySelector(".interrupted-badge")) return;
+  const badge = document.createElement("div");
+  badge.className = "interrupted-badge";
+  badge.textContent = "播报已被插话打断";
+  row.appendChild(badge);
 }
 
 function addUser(text, source = "text", asrMs = 0) {
@@ -536,6 +546,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
         source,
         asr_ms: asrMs || 0,
         turn_id: turnId,
+        track_playback: Boolean(context?.headphone),
       }),
     });
     thinking.remove();
@@ -557,6 +568,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
       tts_ms: data.tts_ms,
       first_token_ms: data.first_token_ms,
       audio: data.audio || null,
+      response_id: data.response_id,
       emotion: data.emotion || "neutral",
       created_at: new Date().toISOString(),
     };
@@ -564,7 +576,13 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
     setEmote(emoteFromEmotion(data.emotion));
     if (data.tts_error) toast(`文字已保存；朗读失败：${data.tts_error}`, true);
     let playback = null;
-    if (context && speakRequested && state.ttsOn) {
+    let startPlayback = null;
+    if (context?.headphone) {
+      if (speakRequested && state.ttsOn) {
+        if (data.tts_error || !data.audio) throw new Error(data.tts_error || "本轮没有可播放的声音");
+        startPlayback = () => state.ttsOn ? roundPlayback.play(data.audio, { responseId: data.response_id }) : null;
+      }
+    } else if (context && speakRequested && state.ttsOn) {
       if (data.tts_error || !data.audio) throw new Error(data.tts_error || "本轮没有可播放的声音，请点击恢复");
       playback = roundPlayback.play(data.audio);
     } else if (data.audio && state.ttsOn) playAudio(data.audio);
@@ -572,7 +590,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
     if (context && !context.isCurrent()) return { cancelled: true };
     const end = Math.round(performance.now() - t0);
     $("connState").textContent = `联网工具 · ${data.web ? "已用" : "关"} · 端到端 ${end}ms`;
-    return { ok: true, conversationId: data.conversation_id, playback };
+    return { ok: true, conversationId: data.conversation_id, playback, startPlayback, responseId: data.response_id };
   } catch (err) {
     thinking.remove();
     if (context && !context.isCurrent()) return { cancelled: true };
@@ -853,6 +871,7 @@ function bind() {
     if (continuous.active) continuous.stop(); else autoTurn.cancel();
   });
   $("continuousStart").addEventListener("click", () => continuous.start($("autoTurnPolicy").value));
+  $("headphoneStart").addEventListener("click", () => continuous.start($("autoTurnPolicy").value, "headphone"));
   $("continuousResume").addEventListener("click", () => continuous.resume());
   $("continuousStop").addEventListener("click", () => continuous.stop());
   $("newChat").addEventListener("click", newChat);
@@ -974,27 +993,42 @@ function syncDialogueUI() {
   $("autoTurnPolicy").disabled = continuous.engaged || autoTurn.active;
   $("continuousStart").hidden = active || paused;
   $("continuousStart").disabled = !available;
+  $("headphoneStart").hidden = active || paused;
+  $("headphoneStart").disabled = !available;
   $("continuousResume").hidden = !paused;
   $("continuousResume").disabled = !available;
   $("continuousStop").hidden = !continuous.engaged;
   $("continuousStatus").hidden = !continuous.engaged;
-  $("continuousStatus").textContent = `连续对话 · 第 ${continuous.rounds} 轮 · ${continuous.message || ""}`;
+  $("continuousStatus").textContent = `${continuous.mode === "headphone" ? "耳机插话" : "连续对话"} · 第 ${continuous.rounds} 轮 · ${continuous.message || ""}`;
 }
 
 const roundPlayback = new RoundPlayback({ onActivity: (active) => { $("stopTTS").hidden = !active; } });
 const continuous = new ContinuousDialogue({
   canStart: () => state.ready && !state.busy && !state.readOnly && !autoTurn.active && !recorder.stream && $("voicePanel").hidden && !document.hidden,
   conversationId: () => state.currentId,
-  listen: (policy) => autoTurn.start(policy),
+  listen: (policy, options) => autoTurn.start(policy, options),
   cancelListening: () => autoTurn.cancel(),
   stopPlayback: stopAudio,
+  interruptPlayback: (responseId) => roundPlayback.interrupt(responseId),
+  playbackEnabled: () => state.ttsOn,
+  markInterruption: async (details) => {
+    const result = await api("/api/playback/interrupted", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(details), signal: AbortSignal.timeout(10000),
+    });
+    const row = [...LOG.children].find(node => node.dataset.responseId === result.response_id);
+    if (row) addInterruptedBadge(row);
+    return result;
+  },
   submit: (text, turnId, context) => submit(text, "mic", 0, turnId, context),
   onState: syncDialogueUI,
 });
 const autoTurn = new AutoTurnCapture({
-  canStart: () => state.ready && !state.busy && !state.readOnly && !recorder.stream && $("voicePanel").hidden && (!continuous.active || continuous.phase === "listening"),
+  canStart: () => state.ready && !state.busy && !state.readOnly && !recorder.stream && $("voicePanel").hidden && (!continuous.active || continuous.phase === "listening" || (continuous.mode === "headphone" && continuous.phase === "preparing")),
   onActivity: syncDialogueUI,
   onCancel: (message) => { if (continuous.active) continuous.pause(message); },
+  onReady: (turnId) => continuous.inputReady(turnId),
+  onSpeech: (event) => continuous.speechStarted(event),
   stopAudio,
   submit: (text, turnId) => continuous.active ? continuous.acceptTurn(text, turnId) : submit(text, "mic", 0, turnId),
 });

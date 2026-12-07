@@ -192,6 +192,7 @@ class VoiceApp:
         source: str = "text",
         asr_ms: float | None = None,
         turn_trace: dict | None = None,
+        track_playback: bool = False,
     ) -> dict:
         text = str(text or "").strip()
         if not text:
@@ -216,12 +217,14 @@ class VoiceApp:
             raise
 
         emotion, emotion_ms = self._express(reply.text, mode=mode)
+        response_id = uuid.uuid4().hex if track_playback else None
         self._persist(
             conversation_id,
             text=text,
             source=source,
             asr_ms=asr_ms,
             turn_trace=turn_trace,
+            response_id=response_id,
             reply=reply,
             llm_ms=llm_ms,
             emotion=emotion,
@@ -239,6 +242,7 @@ class VoiceApp:
             tts_error=tts_error,
             web=web,
             mode=mode,
+            response_id=response_id,
         )
 
     # ------------------------------------------------- chat 的 7 个私有步骤
@@ -318,6 +322,7 @@ class VoiceApp:
         emotion: str,
         speak: bool,
         turn_trace: dict | None = None,
+        response_id: str | None = None,
     ) -> None:
         """把本轮 user/assistant 两条消息原子追加进会话存储。"""
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -342,6 +347,8 @@ class VoiceApp:
         }
         if turn_trace is not None:
             user_msg["auto_turn"] = turn_trace
+        if response_id is not None:
+            assistant_msg["response_id"] = response_id
         self.store.append_turns(conversation_id, user_msg, assistant_msg)
 
     def _speak(self, text: str, *, speak: bool) -> tuple[str | None, float, str | None]:
@@ -367,9 +374,10 @@ class VoiceApp:
         tts_error: str | None,
         web: bool,
         mode: str,
+        response_id: str | None = None,
     ) -> dict:
         """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。"""
-        return {
+        result = {
             "conversation_id": conversation_id,
             "reply": reply.text,
             "sources": reply.sources,
@@ -385,6 +393,9 @@ class VoiceApp:
             "web": bool(web),
             "mode": mode,
         }
+        if response_id is not None:
+            result["response_id"] = response_id
+        return result
 
     def _classify_emotion(self, text: str) -> str:
         """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。
@@ -416,6 +427,8 @@ class VoiceApp:
         budget = HISTORY_CHARS
         for msg in reversed(usable):
             content = str(msg.get("text") or "")
+            if msg.get("role") == "assistant" and (msg.get("playback") or {}).get("status") == "interrupted":
+                content += "\n[此回复的语音播报被用户插话中断，实际听到的位置未知。]"
             if len(content) > budget:
                 break
             selected.append({"role": msg["role"], "content": content})

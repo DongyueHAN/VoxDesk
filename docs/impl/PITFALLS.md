@@ -97,6 +97,15 @@
 | 54 | `/api/health` `tts_loaded=true` 但模型根本没加载（缺模型/warmup 失败也报 true） | `status()` 用 `self._tts is not None` 判"已构造"，而 `make_engine(warmup=False)` 构造不加载——构造 ≠ 常驻 | `tts_loaded` 读引擎可选 `loaded` 属性（Piper=`_voice is not None`、SAPI 构造即就绪），与 `asr_loaded` 对称、duck-typed 不进 Protocol；构造器/模块 setter 注入都生效（code-review 修复，LoadedStatusTests 5 项钉死） | Web |
 | 55 | 联网"现在几点"预算用尽（3 轮）后强制无工具末轮，模型把 DSML 工具调用标记写进 content，回复泄漏原始标记 | **既有缺陷，非 seam 回归**：base `complete_with_tools` 与 seam `run_tool_loop` 差分环行为证实一致；DeepSeek 在被强制无工具时仍可能输出 DSML 标记 | 本轮不修，转 `REQ-F-114`/`DEC-011` 工具调用扩展工作（OS 时间工具 + 经 `ToolExecutor` 注册更多工具，见 `docs/system/docs/02-requirements.md` §1.3 与 `11-decisions.md` §1） | Web |
 
+## 耳机插话（2026-12-07）
+
+| # | 现象 | 原因 | 对策 | 来源 |
+| --- | --- | --- | --- | --- |
+| 56 | 停播后丢首字，或自然播完又开一条流 | VAD触发后才收音/重放预录片段；ended负责重开 | 播报前确认在线PCM准备完成，同一stream贯穿监听和完整插话；ended仅改状态 | 耳机功能分支 |
+| 57 | 长回答播报或等待超过30s后输入失效 | 把被动监听与用户话语共用原30s上限 | headphone独立180s监听/开口后30s话语预算；旧single上限保持，断流/过载仍终止 | 耳机功能分支 |
+| 58 | 打断后的旧ended或旧请求让新轮重开/停止 | 只用busy或共享audio | run/operation/input-turn/response四层身份；唯一提交；interrupted为正常完成，停止先使run失效 | 耳机功能分支 |
+| 59 | 模型以为用户已听完全部回答 | 历史只存完整文字，无播报事实 | 精确response_id原子标记；原文不裁剪，只补“实际听到的位置未知”；新聊天等待标记确认 | 耳机功能分支 |
+
 ## 快速自检顺序
 
 出现"没反应"时按这个顺序查，多数问题能定位：

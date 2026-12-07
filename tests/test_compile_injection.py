@@ -208,8 +208,10 @@ class MessageLayoutTests(CompileInjectionCase):
         self.assertIn("联网工具已关闭", messages[1]["content"])
         self.assertEqual(messages[2], {"role": "user", "content": "你好"})
         self.assertEqual(len(messages), 3)
-        # code-review 修复：web=False 传的是工具过滤视图（本地工具恒在），不是 None。
-        self.assertIsInstance(self.llm.calls[0]["tools"], providers.FilteredToolExecutor)
+        # 该用例未注入工具 seam（NullTools）：web=False 没有本地工具可挂，退化为
+        # 单轮 tools=None；注入工具时 web=False 的工具过滤视图见
+        # test_chat_orchestration.ToolBoundaryTests。
+        self.assertIsNone(self.llm.calls[0]["tools"])
 
     def test_web_true_keeps_prefix_then_history_then_current_user(self) -> None:
         conversation_id = self.conversation_with_turns()
@@ -273,8 +275,10 @@ class FullChainBehaviourTests(CompileInjectionCase):
         self.assertEqual(result["emotion"], "neutral")
         self.assertEqual(result["emotion_ms"], 0.0)
         self.assertEqual(len(self.llm.calls), 1)
-        # code-review 修复：web=False 传的是工具过滤视图（本地工具恒在），不是 None。
-        self.assertIsInstance(self.llm.calls[0]["tools"], providers.FilteredToolExecutor)
+        # 该用例未注入工具 seam（NullTools）：web=False 没有本地工具可挂，退化为
+        # 单轮 tools=None；注入工具时 web=False 的工具过滤视图见
+        # test_chat_orchestration.ToolBoundaryTests。
+        self.assertIsNone(self.llm.calls[0]["tools"])
 
     def test_companion_mode_still_classifies_emotion_through_same_seam(self) -> None:
         self.llm.script = [Reply(text="回答"), Reply(text="positive")]

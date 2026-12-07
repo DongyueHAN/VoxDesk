@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 import events  # noqa: E402
 import paths  # noqa: E402
+import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError  # noqa: E402
@@ -237,6 +238,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chat":
                 self._chat_post()
                 return
+            if path == "/api/signals":
+                self._signals_post()
+                return
             if path == "/api/ocr":
                 import ocr as _ocr
                 self._json({"error": "not_implemented", **_ocr.contract()}, 501)
@@ -380,6 +384,27 @@ class Handler(BaseHTTPRequestHandler):
                 result["timbre"] = None
                 result["timbre_error"] = f"{type(exc).__name__}: {exc}"
         self._json(result)
+
+    def _signals_post(self) -> None:
+        """尾注信号（A2）：校验后写成 A1 `signal` 事件，响应 additive。
+
+        输入形状：{signal_type, conversation_id, response_index|response_id,
+        facets?, text?}。校验错误 400（ValueError），会话/回答定位失败 404
+        （StoreError 的 ChatNotFound）——沿用既有路由的 400/404 契约。
+        事件库经 `app().events()` 取组合根注入的实例，不新建全局连接。
+        """
+        body = self._read_json()
+        result = signals.record_signal(
+            app().events(),
+            app().store,
+            signal_type=body.get("signal_type"),
+            conversation_id=body.get("conversation_id"),
+            facets=body.get("facets", ()),
+            text=body.get("text", ""),
+            response_index=body.get("response_index"),
+            response_id=body.get("response_id"),
+        )
+        self._json({"ok": True, **result})
 
     def _timbre_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)

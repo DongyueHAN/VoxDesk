@@ -197,7 +197,7 @@ class SwitchTests(unittest.TestCase):
 
         wrapper = FallbackTTSEngine(BareEngine(), FakeEngine("sapi"))
         self.assertFalse(wrapper.loaded)  # 无 loaded 能力 → False（duck-typed 默认）
-        self.assertEqual(wrapper.engine_name, "fallback")  # 无 name 能力 → 位置默认
+        self.assertEqual(wrapper.engine_name, "primary")  # 无 name 能力 → 位置默认
 
 
 class VoiceAppStatusTests(unittest.TestCase):

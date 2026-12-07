@@ -464,6 +464,12 @@ class NoCandidateTests(unittest.TestCase):
         self.assertEqual(classifier.classify_signal(signal_event(signal_type="like"), llm=llm), [])
         self.assertEqual(llm.call_count, 0)
 
+    def test_malformed_flag_without_text_does_not_call_the_llm(self):
+        llm = FakeLLM()
+        event = signal_event(facets=[], text="", needs_classification=True)
+        self.assertEqual(classifier.classify_signal(event, llm=llm), [])
+        self.assertEqual(llm.call_count, 0)
+
 
 class A2RecordedSignalTests(unittest.TestCase):
     """用 A2 真实写侧产出的事件（不是手搓形状）验证端到端契约。"""

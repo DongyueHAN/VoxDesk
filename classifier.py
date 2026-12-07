@@ -440,8 +440,8 @@ def classify_signal(
             for facet in facets
         ]
 
-    # 无属性有文本 → LLM 猜属性（纯负信号直接没有候选）。
-    if _needs_classification(payload, learning=True, facets=facets, text=text):
+    # 无属性有文本 → LLM 猜属性（纯负信号、坏事件都不触发模型调用）。
+    if text and _needs_classification(payload, learning=True, facets=facets, text=text):
         return _classify_text(
             signal,
             text=text,

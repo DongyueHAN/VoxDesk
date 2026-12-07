@@ -37,6 +37,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
+import events  # noqa: E402
 import llm as llm_module  # noqa: E402
 import prompts  # noqa: E402
 import providers  # noqa: E402
@@ -399,13 +400,17 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.tools = FakeTools()
         self._patch = mock.patch.object(voice_app.paths, "OUT_DIR", self.out)
         self._patch.start()
+        # A1：事件库是聊天旁路，注入临时库 → 既有用例也不碰仓库 data/。
+        self.event_store = events.EventStore(base / "events.db")
         self.app = voice_app.VoiceApp(
-            tts_engine=FakeTTS(), asr_provider=FakeASR(), llm_provider=self.llm, tools=self.tools
+            tts_engine=FakeTTS(), asr_provider=FakeASR(), llm_provider=self.llm,
+            tools=self.tools, event_store=self.event_store,
         )
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
 
     def tearDown(self) -> None:
         self._patch.stop()
+        self.event_store.close()
         self._tmp.cleanup()
 
     def chat(self, **kw):
@@ -517,16 +522,23 @@ class CompositionRootTests(unittest.TestCase):
     def test_app_injects_deepseek_llm_and_search_tools_without_eager_transport(self) -> None:
         import server
 
-        with mock.patch.object(server, "APP", None), mock.patch.object(
-            server, "make_engine", return_value=FakeTTS()
-        ), mock.patch.object(server, "SherpaASR", return_value=FakeASR()):
-            app = server.app()
-            self.assertIsInstance(app.llm(), DeepSeekLLM)
-            self.assertIsInstance(app.tools(), SearchTools)
-            self.assertIsNone(app.llm().model)  # transport 未构造
-            status = app.status()
-            self.assertTrue(status["ok"])
-            self.assertIsNone(status["model"])
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "make_engine", return_value=FakeTTS()
+            ), mock.patch.object(server, "SherpaASR", return_value=FakeASR()), mock.patch.object(
+                voice_app.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                voice_app.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(voice_app.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+                self.assertIsInstance(app.llm(), DeepSeekLLM)
+                self.assertIsInstance(app.tools(), SearchTools)
+                self.assertIsNone(app.llm().model)  # transport 未构造
+                status = app.status()
+                self.assertTrue(status["ok"])
+                self.assertIsNone(status["model"])
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
     def test_missing_key_app_and_health_ok_failure_only_at_chat(self) -> None:
         import server
@@ -539,7 +551,11 @@ class CompositionRootTests(unittest.TestCase):
                 llm_module, "ENV_FILES", NO_ENV_FILES
             ), mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
                 voice_app.paths, "OUT_DIR", base / "out"
-            ):
+            ), mock.patch.object(
+                voice_app.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                voice_app.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(voice_app.paths, "ARCHIVE_DIR", base / "archive"):
                 os.environ.pop(llm_module.KEY_ENV, None)
                 app = server.app()  # 缺 key：组合根不 raise
                 app.store = store.ConversationStore(base / "chats", base / "archive")
@@ -550,6 +566,7 @@ class CompositionRootTests(unittest.TestCase):
                 with self.assertRaises(LLMError):
                     app.chat(text="你好", web=False, speak=False)  # 失败只在首次对话
                 self.assertEqual(list(app.store.active_dir.glob("*.json")), [])  # rollback
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 
 if __name__ == "__main__":

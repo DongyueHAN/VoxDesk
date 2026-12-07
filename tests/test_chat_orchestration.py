@@ -33,6 +33,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
         sys.path.insert(0, candidate)
 
 import avatar  # noqa: E402
+import events  # noqa: E402
 import prompts  # noqa: E402
 import providers  # noqa: E402
 import store  # noqa: E402
@@ -204,11 +205,14 @@ class OrchestrationCase(unittest.TestCase):
         for p in self._patches:
             p.start()
         os.environ.pop("VOXDESK_AVATAR_DEBUG", None)
+        # A1：事件库是聊天旁路，注入临时库 → 既有用例也不碰仓库 data/。
+        self.event_store = events.EventStore(base / "events.db")
         self.app = voice_app.VoiceApp(
             tts_engine=self.tts,
             asr_provider=self.asr,
             llm_provider=self.llm,
             tools=self.tools,
+            event_store=self.event_store,
         )
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
         self.frames: list = []
@@ -216,6 +220,7 @@ class OrchestrationCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         avatar.set_sink(avatar.NullAvatar())
+        self.event_store.close()
         for p in reversed(self._patches):
             p.stop()
         self._tmp.cleanup()
@@ -520,7 +525,7 @@ class ContractTests(OrchestrationCase):
         original = providers.get_llm()
         try:
             providers.set_llm(scripted)
-            app = voice_app.VoiceApp()  # 构造器不注入 → 走模块 getter
+            app = voice_app.VoiceApp(event_store=self.event_store)  # 构造器不注入 → 走模块 getter
             app.store = self.app.store
             result = app.chat(text="你好", web=False, speak=False)
             self.assertEqual(result["reply"], "模块注入回答")

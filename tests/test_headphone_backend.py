@@ -16,6 +16,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 from auto_turn import Turn, HEADPHONE_IDLE_MS, UTTERANCE_MS
+from events import EventStore
 from providers import Reply
 from store import ConversationStore, ChatNotFound, ChatLimit
 from voice_app import VoiceApp
@@ -95,11 +96,12 @@ class HistoryFixture(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();base=Path(self.temp.name)
         self.store=ConversationStore(base/'chats',base/'archive')
+        self.event_store=EventStore(base/'events.db')  # A1：事件旁路用临时库
         class LLM:
             def __init__(self):self.messages=[]
             def complete(self,messages,**kwargs):self.messages=messages;return Reply(text='完整的旧回答',model='fake')
-        self.llm=LLM();self.app=VoiceApp(llm_provider=self.llm);self.app.store=self.store
-    def tearDown(self):self.temp.cleanup()
+        self.llm=LLM();self.app=VoiceApp(llm_provider=self.llm,event_store=self.event_store);self.app.store=self.store
+    def tearDown(self):self.event_store.close();self.temp.cleanup()
 
 class HistoryTests(HistoryFixture):
     def test_optional_id_exact_target_atomic_idempotent_and_context_annotation(self):

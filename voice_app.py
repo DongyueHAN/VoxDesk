@@ -23,6 +23,7 @@ import providers
 
 paths.install_sys_path()
 
+from events import EventStore  # noqa: E402
 from llm import get_api_key  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
@@ -64,6 +65,7 @@ class VoiceApp:
         llm_provider: LLMProvider | None = None,
         tools: ToolExecutor | None = None,
         turn_manager: TurnManager | None = None,
+        event_store: EventStore | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -82,6 +84,9 @@ class VoiceApp:
         调用即 fail-fast `ProviderNotConfigured`；编排不自建任何具体模型。
         可选 turn_manager 由组合根注入（实现 ADR-0013）；未注入不影响
         原同步聊天/ASR。在线识别模型和锁仍归 adapter，不在编排层创建。
+        可选 event_store（A1）由组合根注入；未注入时首次落事件才懒创建默认
+        `EventStore()`（构造/import 不建库建表）。事件是旁路：写失败只告警，
+        不影响聊天与 JSON 会话历史。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -89,6 +94,7 @@ class VoiceApp:
         self._llm_provider: LLMProvider | None = llm_provider
         self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
+        self._event_store: EventStore | None = event_store
         self._tts_lock = threading.Lock()
         self.turns = turn_manager
 
@@ -158,6 +164,17 @@ class VoiceApp:
         if self._tools is not None:
             return self._tools
         return providers.get_tools()
+
+    def events(self) -> EventStore:
+        """事件日志（A1）：组合根注入的事件库；未注入时首次使用才懒创建。
+
+        **构造/import 不建库建表**：默认 `EventStore()` 只记住路径，首次
+        追加/检索才打开 SQLite。事件是聊天的旁路，调用方（`_persist`）必须
+        兜住它的异常。
+        """
+        if self._event_store is None:
+            self._event_store = EventStore()
+        return self._event_store
 
     # ------------------------------------------------------------------ ASR
 
@@ -358,6 +375,32 @@ class VoiceApp:
         if response_id is not None:
             assistant_msg["response_id"] = response_id
         self.store.append_turns(conversation_id, user_msg, assistant_msg)
+        self._append_message_events(conversation_id, user_msg, assistant_msg)
+
+    def _append_message_events(
+        self, conversation_id: str, user_msg: dict, assistant_msg: dict
+    ) -> None:
+        """把本轮 user/assistant 追加为 message 事件（A1；旁路，失败只告警）。
+
+        JSON 会话历史（`store.append_turns`）是主记录，事件供投影/Recall；
+        事件库坏了不能让聊天失败，所以这里兜住全部异常，只打印警告。
+        """
+        try:
+            event_store = self.events()
+        except Exception as exc:  # noqa: BLE001 - 事件是旁路
+            print(
+                f"[voice_app] 事件库初始化失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            return
+        for message in (user_msg, assistant_msg):
+            try:
+                event_store.append_message(conversation_id, message, source="live")
+            except Exception as exc:  # noqa: BLE001 - 事件是旁路
+                print(
+                    f"[voice_app] 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
 
     def _speak(self, text: str, *, speak: bool) -> tuple[str | None, float, str | None]:
         """可选 TTS：失败不丢文字，错误进 tts_error。返回 (wav 名, 耗时 ms, 错误)。"""

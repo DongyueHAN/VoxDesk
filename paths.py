@@ -25,6 +25,7 @@ CHATS_DIR = DATA_DIR / "chats"
 ARCHIVE_DIR = DATA_DIR / "archive"
 KB_INDEX_DIR = DATA_DIR / "kb"
 MEMORY_DIR = DATA_DIR / "memory"
+EVENTS_DB = DATA_DIR / "events.db"
 OUT_DIR = ROOT / "out"
 
 ENV_FILES = [ROOT / ".env", Path(r"D:\VoxDesk\demo\.env")]

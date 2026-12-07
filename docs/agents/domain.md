@@ -3,7 +3,7 @@
 | 类别 | 位置 | 说明 |
 | --- | --- | --- |
 | GLOSSARY | [GLOSSARY.md](../../GLOSSARY.md) | 唯一术语表：产品语言 + 工程词 |
-| ADR | [docs/adr/](../adr/) | 唯一活线：0001 单文件 SQLite CQRS、0002 会话边界学习；续号 0003 |
+| ADR | [docs/adr/](../adr/) | 唯一活线：0001 单文件 SQLite CQRS、0002 会话边界学习、0003 事件库旁路与旧 JSON 共存、0004 隐式信号与判断器边界；续号 0005 |
 | 票板 | [docs/tickets.md](../tickets.md) | `.scratch/` 仅本地脚手架，不入库 |
 
 **治理**：

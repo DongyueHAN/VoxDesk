@@ -2,6 +2,24 @@
 
 规则：只追加，历史不改写；时间一律 Asia/Shanghai（ISO 8601）。代码版本线见根 `CHANGELOG.md`（w0.x），两条线不合并。
 
+## [v3.2.0] - 2026-12-08T02:40+08:00
+
+**M1 实现落地（MINOR）**：15 票（A1–A7、B1–B3、C1–C2、S1–S3）按任务图逐票实现并合入集成分支 `m1-integration`，票板状态全部 `proposed → done`；代码评审（Standards/Spec 双轴）后的收尾修复（`8a166fa`）合入。本次新增 ADR-0003、ADR-0004 记录实现期形成的新决策；spec 正文与既有 ADR 结论不改。
+
+| 类型 | 变更点 | 关联 ID |
+| --- | --- | --- |
+| docs/adr | 新增 0003：单文件 SQLite 事件库承载 CQRS 写侧与投影，旧 JSON 会话保留为迁移源与展示存储；事件追加失败不阻断对话、不做自动对账 | ADR-0003 |
+| docs/adr | 新增 0004：对话文本的纠正语句记为隐式信号；同一 facet ≥2 次独立信号后，在下一轮开始前作为「判断器认定」边界晋升；规则文本必须是可执行祈使句 | ADR-0004 |
+| docs/tickets | 15 票 `proposed → done`，登记逐票合入提交、验收证据、已知偏差、未验证项与后续候选 | A1–A7、B1–B3、C1–C2、S1–S3 |
+
+校验：全量测试 804 passed / 4 skipped / 290 subtests（两遍一致）；`node --check static/app.js` 通过。最终端到端验收（2026-12-08，真实 DeepSeek + 真实 Web 服务 + 真机 GSV + headless Chrome）：
+- 学习回路：连说「别用列表」→ 轮 3 起前缀出现新 Policy、回复无列表；无纠正短语的纯提问仍无列表（证明来自编译前缀）；新进程同库重启后规则仍在。长度纠正：基线 1248.7 → 733.3 字符（0.587）。
+- Recall：问「我上次说过要交什么」→ 回答含「周报」，`tool_rounds=1`。
+- 真实 `server.py`：1124ms 就绪，`/api/health` 显示降级（SAPI/GSV disabled），真实 DeepSeek 一轮对话 200；退出无残留。
+- 真机 GSV v5：外部服务 22.95s 就绪、48kHz/mono/16bit 合法 WAV；关掉后降级链路 + 文字不丢。
+- UI（fixture + CDP）：六按钮/属性纠正弹窗/额度两态/就地重新生成（刷新后不重复）/降级提示。
+未验证：用户真实参考音频与音色（未提供）、真 SAPI 出声（本机音频驱动不可用，仅验降级链路）、openai/qwen/glm/claude 真实厂商（无 key）、强杀 TerminateProcess 的 GSV 孤儿（Windows 已知限制）、GSV supervisor 在本会话沙箱内的 spawn（沙箱伪影，B3 实现期真机已验证 26.2s 就绪）。细节与逐项证据见 `docs/tickets.md`。
+
 ## [v3.1.0] - 2026-12-07T23:59+08:00
 
 **开源记忆系统调研采纳（MINOR）**：13 个开源记忆/上下文/蒸馏项目对照调研（证据与勘误在 `.scratch/oss-memory-survey-20261207/`，gitignored）后，scoped grill 7 问全票通过：采纳三项不改既有决策的强化 + 一处载体事实修正。向量检索（含 sqlite-vec 路线）/自动进化/Correction 即时生效停放 v2，未开新 ADR；外部验证不引证进 ADR/spec。

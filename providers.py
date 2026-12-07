@@ -429,16 +429,36 @@ def dedupe_sources(sources: list[dict]) -> list[dict]:
     return out
 
 
+def _clean_final_text(reply: ChatReply) -> str:
+    """用户可见答复文本：删掉 DeepSeek DSML 工具调用标记（S3 / PITFALLS #55）。
+
+    标记从不是用户可读文本；无标记时原样返回（普通回答逐字不变）。清洗后
+    可能为空，由调用处的既有空文本契约抛 `LLMError`，不静默返回空回答。
+
+    只用于**返回给用户的最终回答**；工具轮里回填给模型的 assistant content
+    不在这里处理（循环语义/工具执行不变）。
+    """
+    from llm import sanitize_dsml  # noqa: PLC0415 - 只在出口用，port 导入保持轻
+
+    return sanitize_dsml(reply.text)
+
+
 def _reply_from(
-    reply: ChatReply, *, sources: list[dict], rounds: int, start: float
+    reply: ChatReply,
+    *,
+    sources: list[dict],
+    rounds: int,
+    start: float,
+    text: str | None = None,
 ) -> Reply:
     """单轮 `ChatReply` → frozen `Reply`（循环三个出口共用，7 字段只写一处）。
 
-    `llm_ms` 是调用方视角墙钟（从 `start` 起算，含全部工具轮）；
+    `text` 显式覆盖 `reply.text`（S3：出口的 DSML 清洗结果）；缺省透传
+    transport。`llm_ms` 是调用方视角墙钟（从 `start` 起算，含全部工具轮）；
     `first_token_ms` 透传 transport（非流式恒 None）。
     """
     return Reply(
-        text=reply.text,
+        text=reply.text if text is None else text,
         sources=sources,
         tool_rounds=rounds,
         model=reply.model,
@@ -467,7 +487,8 @@ def run_tool_loop(
     - 工具结果是数据（role=tool 消息），不是指令；
     - 工具内容截断 `TOOL_CONTENT_CHARS`=12000；
     - 轮次用尽 → 强制无工具末轮收尾；
-    - 空文本 → `LLMError`（transport 错误由 adapter 翻译）。
+    - 最终回答清掉 DeepSeek DSML 标记（S3）；清洗后空文本 → `LLMError`
+      （transport 错误由 adapter 翻译）。
 
     `tools=None` → 单轮调用（web=False / emotion 分类），不进循环。
     """
@@ -478,9 +499,10 @@ def run_tool_loop(
         reply = transport.chat(
             working, tools=None, max_tokens=max_tokens, temperature=temperature
         )
-        if not reply.text:
+        text = _clean_final_text(reply)
+        if not text:
             raise LLMError("模型没有返回文本")
-        return _reply_from(reply, sources=[], rounds=0, start=start)
+        return _reply_from(reply, sources=[], rounds=0, start=start, text=text)
 
     schemas = tools.schemas
     sources: list[dict] = []
@@ -492,10 +514,15 @@ def run_tool_loop(
             working, tools=schemas, max_tokens=max_tokens, temperature=temperature
         )
         if not reply.tool_calls:
-            if not reply.text:
+            text = _clean_final_text(reply)
+            if not text:
                 raise LLMError("模型没有返回文本")
             return _reply_from(
-                reply, sources=dedupe_sources(sources), rounds=rounds, start=start
+                reply,
+                sources=dedupe_sources(sources),
+                rounds=rounds,
+                start=start,
+                text=text,
             )
 
         working.append(
@@ -528,12 +555,15 @@ def run_tool_loop(
             )
         rounds += 1
 
-    # 工具轮次用尽：强制模型在没有工具的情况下给出最终回答
+    # 工具轮次用尽：强制模型在没有工具的情况下给出最终回答。
+    # DeepSeek 在此形状下仍可能把内部工具调用标记（DSML）写进 content；
+    # 标记不是用户可读文本（PITFALLS #55 / S3），清洗后再交给空文本契约。
     final = transport.chat(working, tools=None, max_tokens=max_tokens, temperature=temperature)
-    if not final.text:
+    final_text = _clean_final_text(final)
+    if not final_text:
         raise LLMError("工具调用后模型仍未返回文本")
     return _reply_from(
-        final, sources=dedupe_sources(sources), rounds=rounds, start=start
+        final, sources=dedupe_sources(sources), rounds=rounds, start=start, text=final_text
     )
 
 

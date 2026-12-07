@@ -209,15 +209,24 @@ class NullAndModuleSetterTests(unittest.TestCase):
 
 
 class CompositionRootTests(unittest.TestCase):
-    """组合根契约：构造 adapter 不加载模型（保持原懒加载时序）。"""
+    """组合根契约：构造 adapter 不加载模型；引擎由配置选择（B2 契约变更）。
 
-    def test_app_injects_engine_constructed_without_eager_load(self) -> None:
+    B2 前这里钉死 `make_engine("piper", model=PIPER_MODEL, warmup=False)`；
+    现在引擎选择来自 `TTSConfig`（默认 http=GSV 参考音色），组合根把整份配置
+    交给 `make_engine`，仍保持 warmup=False 的"构造不加载模型"时序。
+    """
+
+    def test_app_constructs_engine_from_config(self) -> None:
         import server
+        from voxdesk_tts import TTSConfig
 
         fake = FakeTTS()
+        cfg = TTSConfig(engine="http")
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "load_config", return_value=cfg
+            ), mock.patch.object(
                 server, "make_engine", return_value=fake
             ) as factory, mock.patch.object(
                 server.paths, "EVENTS_DB", base / "events.db"
@@ -225,9 +234,7 @@ class CompositionRootTests(unittest.TestCase):
                 server.paths, "CHATS_DIR", base / "chats"
             ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
                 app = server.app()
-                factory.assert_called_once_with(
-                    "piper", model=server.paths.PIPER_MODEL, warmup=False
-                )
+                factory.assert_called_once_with(cfg.engine, config=cfg, warmup=False)
                 self.assertIs(app.tts(), fake)
                 app.events().close()  # A1：组合根注入的事件库（临时路径）
 

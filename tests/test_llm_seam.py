@@ -66,6 +66,7 @@ RESPONSE_KEYS = {
     "first_token_ms",
     "tool_rounds",
     "model",
+    "usage",
     "emotion",
     "emotion_ms",
     "web",
@@ -452,6 +453,7 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertEqual(result["sources"], sources)
         self.assertEqual(result["tool_rounds"], 2)
         self.assertEqual(result["model"], "m-1")
+        self.assertEqual(result["usage"], {"total_tokens": 7})  # C2：响应带归一化 usage
         self.assertEqual(result["first_token_ms"], 42.0)
         self.assertIsInstance(result["llm_ms"], int)
         self.assertIs(result["web"], True)

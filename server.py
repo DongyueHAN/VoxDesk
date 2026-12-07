@@ -31,7 +31,7 @@ from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E40
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
-from voxdesk_tts import make_engine  # noqa: E402
+from voxdesk_tts import load_config, make_engine  # noqa: E402
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
@@ -77,8 +77,10 @@ def app() -> voice_app.VoiceApp:
     经 seam 注入编排；voice_app 不再 import/构造任何具体模型类，未注入
     只会落到 Null（fail-fast ProviderNotConfigured）。换模型只动这里。
 
-    TTS：make_engine(warmup=False) 构造不加载模型，加载发生在 main() 的
-    warmup() 首次 synth；引擎非线程安全，串行化由 voice_app 的 _tts_lock 负责。
+    TTS（B2）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
+    可配 piper/sapi；见 `voxdesk_tts.config`）。make_engine(warmup=False) 构造
+    不加载模型，加载发生在 main() 的 warmup() 首次 synth；引擎非线程安全，
+    串行化由 voice_app 的 _tts_lock 负责。托管/健康探测/降级是 B3 的活。
     ASR（ticket 03）：SherpaASR 构造同样不加载模型——底层 StreamingASR 在
     首次 transcribe/load() 才懒构造（保持原懒加载时序）；缺模型时
     app()/health 不报错（asr_loaded=False），加载失败只在 warmup/首次识别。
@@ -110,7 +112,8 @@ def app() -> voice_app.VoiceApp:
                 f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
-        engine = make_engine("piper", model=paths.PIPER_MODEL, warmup=False)
+        config = load_config(paths.TTS_CONFIG)
+        engine = make_engine(config.engine, config=config, warmup=False)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         tools = SearchTools()

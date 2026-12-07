@@ -9,6 +9,12 @@
 - 活跃到 30 条：不自动删除，新建返回 409，由前端提示归档/删除。
 - 归档到 100 条：新归档发生时自动删除最旧归档。
 - 活跃会话永不被自动删除。
+
+消息字段：本模块只追加/读写 `dict`，不解释业务字段；assistant 消息可带
+可选 `usage`（归一化 tokens：`{prompt_tokens, completion_tokens,
+total_tokens, cache_hit_tokens?}`，字段缺失不产出该键；见
+docs/spec/llm-providers.md 与 docs/design/user-signals.md「额度显示」），
+无 usage 时消息里没有该字段。JSON 透传，不改结构。
 """
 
 from __future__ import annotations

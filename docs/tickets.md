@@ -1,6 +1,6 @@
 # 票板
 
-三条线并行开发，各自的 worktree：`memory-line`（A 线）、`tts-line`（B 线）、`llm-line`（C 线）。每张票一个干净窗口，交付前必须 **197 条既有测试保持绿**。
+三条线并行开发，各自的 worktree：`memory-line`（A 线）、`tts-line`（B 线）、`llm-line`（C 线）。每张票一个干净窗口，交付前必须**既有测试保持绿**。
 
 ## M1 里程碑验收
 
@@ -18,11 +18,13 @@
 | A6 | 回忆工具 | A | A1 | `prompts.py` 工具声明、新 recall 模块 |
 | A7 | 技能库 | A | A5 | 新 skills 模块、`prompts.py` 索引 |
 | B1 | HttpEngine 适配器 | B | — | 新 `tts/.../http_engine.py`、`tts/.../__init__.py`、`tests/test_tts_seam.py` |
-| B2 | 引擎选择与配置 | B | B1 | 新 config 模块、`server.py:40` |
+| B2 | 引擎选择与配置 | B | B1 | 新 config 模块、`server.py` 引擎构造行 |
 | B3 | 托管与降级 | B | B2 | 新 supervisor 模块、`server.py main()`、`voice_app.warmup` |
 | C1 | 模板注册与密钥解析 | C | — | `llm.py` 工厂区、新 templates 数据、`providers.py` 工厂 |
 | C2 | usage 归一化与落库 | C | C1 | `llm.py` 响应解析、`voice_app.py` 落库字段、`store.py` 字段 |
-| G1 | 注释门脚本 | 共享 | — | 新 `scripts/check_comments.py`、质量门入口 |
+| S1 | 路径穿越与 bool 强转修复 | S | — | `server.py` 静态路由与参数解析 |
+| S2 | SSRF 校验补全 | S | — | `search.py` fetch 校验 |
+| S3 | DSML 标记泄漏健壮性 | S | — | `providers.py` 工具循环、`llm.py` 响应解析 |
 
 ## A 线
 
@@ -44,7 +46,7 @@
 
 **B1 HttpEngine 适配器**：实现 `synth(text, out_path)`，调用 `POST /tts` 取回 wav；采样率由引擎自报，同步放宽 22050 的断言。验收：假 HTTP 服务下产出有效 wav，且调用方未 import 具体引擎。
 
-**B2 引擎选择与配置**：`make_engine` 增 `http` 分支与配置项（地址、参考音频、提示文本、超时），权重钉死 v5 三个绝对路径（见 spec），`server.py:40` 从配置读，SAPI 与 Piper 保留。验收：改配置即可在三后端间切换。
+**B2 引擎选择与配置**：`make_engine` 增 `http` 分支与配置项（地址、参考音频、提示文本、超时），权重钉死 v5 三个绝对路径（见 spec），`server.py` 引擎构造行从配置读，SAPI 与 Piper 保留。验收：改配置即可在三后端间切换。
 
 **B3 托管与降级**：主程序拉起独立运行时、健康检查、崩溃重启、退出清理；预热失败不阻塞启动并回落 SAPI。验收：把外部服务关掉，Web 仍能启动并完成一轮对话。
 
@@ -54,9 +56,15 @@
 
 **C2 usage 归一化与落库**：响应 usage 归一化为 tokens 三键加可选 `cache_hit_tokens`，字段缺失不产出该键；归一化结果落进会话消息字段。验收：带缓存字段的假响应落库后可读到 `cache_hit_tokens`，不带的读不到；A2 的额度按钮据此显隐。
 
-## 共享门
+## S 安全票
 
-**G1 注释门脚本**：确定性检查源码不含注释（Python 的 COMMENT token 与 docstring，js/css/html/ps1 的注释 token），接进质量门。不阻塞开发，但**阻塞第一次跨历史合并**：合并结果必须过门。纪律与实测结局见 `docs/design/comment-free-merges.md`。
+登记来源：旧 `docs/impl/API.md` §8 与 `SECURITY.md` §4 的实测缺口（2026-12-07 审计；原件已随本次规范化删除，证据见 git 历史基线 `4f8c632`）。全部 `proposed`，不阻塞 A/B/C 线。
+
+**S1 路径穿越与 bool 强转修复（高优先）**：`/static/*` 路径穿越实测可利用，能经 HTTP 读到 `.env` 与 `data/`；查询参数 `bool("false")` 判真。验收：穿越请求被拒且读不到静态目录外文件；`"false"` 解析为假。触碰 `server.py` 路由分发区，与 A 线碰撞，后开工的线 rebase。
+
+**S2 SSRF 校验补全**：`web_fetch` 现有校验仅 scheme/@/长度；须补五条——解析后校验全部 A/AAAA 记录、禁私网/回环/链路本地、重定向重新校验、限响应体与超时、只允许公网 http/https。验收：五条各有反例测试（私网 IP、重定向到私网、DNS rebinding 形状）。
+
+**S3 DSML 标记泄漏健壮性**：3 轮工具预算耗尽强制无工具末轮时，DeepSeek 输出的 DSML 标记泄漏进 content（旧 PITFALLS #55 登记的已知缺陷）。验收：预算耗尽形状下 content 不再出现标记。触碰 `providers.py` 循环区，与 C 线碰撞，后开工的线 rebase。
 
 ## 碰撞面
 

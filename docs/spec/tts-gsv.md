@@ -2,7 +2,7 @@
 
 ## 问题
 
-音色只有内置的 SAPI 与 Piper 两种，且 Piper 的模型文件在仓里不存在。目标是把音色换成 GPT-SoVITS v5（`D:\Models\GPT-SoVITS-v5-20261006`），同时不破坏现有的引擎接口——调用方一行都不用改。
+音色只有内置的 SAPI 与 Piper 两种。目标是把音色换成 GPT-SoVITS v5（`D:\Models\GPT-SoVITS-v5-20261006`），同时不破坏现有的引擎接口——调用方一行都不用改。
 
 GPT-SoVITS 自带一个 CPython 3.12 + torch 的独立运行时，与本仓的 3.11 环境不通，因此只能以本地 HTTP 服务的方式接入（`api_v2.py`，默认端口 9880）。
 

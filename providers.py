@@ -8,6 +8,9 @@ adapter。内部 seam = 单轮 transport（`ChatTransport`，OpenAI-compatible�
 （ticket 02），不在这里重复定义。
 ticket 05（contract）：expand 期兼容 adapter（`LegacyChatLLM`/`CallableTools`）
 已删；编排（`voice_app`）只依赖本模块的抽象，不再 import 具体模型类。
+C1（模板注册）：`DeepSeekLLM` 的缺省 transport 改为按配置构造
+（`llm.build_transport()`，`VOXDESK_LLM_TEMPLATE` 默认 deepseek）；类名/
+构造参数/`transport_factory` 注入保持不变（组合根与既有测试依赖）。
 
 范式仿 `avatar.py`（AvatarSink）：Protocol + Null 默认 + get/set 注入点。
 组合根 `server.app()` 是**唯一构造点**（构造器注入，ticket 02 先例）；模块级
@@ -348,7 +351,8 @@ class ChatTransport(Protocol):
 
     返回 `llm.ChatReply`（text/tool_calls/total_ms/model/usage）。
     循环不在这里——共享实现 `run_tool_loop` 是唯一循环；具体 adapter
-    （DeepSeek 现在、Ollama 未来）只实现本接口，换模型不重写循环。
+    （OpenAI 兼容族 `llm.OpenAIChat` / Anthropic `llm_claude.ClaudeChat`）
+    只实现本接口，换模型不重写循环。
     """
 
     def chat(
@@ -591,18 +595,21 @@ class SearchTools:
 
 
 class DeepSeekLLM:
-    """`LLMProvider` adapter：懒构造 DeepSeek transport + 共享循环。
+    """`LLMProvider` adapter：懒构造单轮 transport（按配置）+ 共享循环。
 
     本 adapter **只做 transport 接线与错误翻译**，循环在 `run_tool_loop`
-    （写一次）；换 Ollama 只需新的 transport adapter（未来）。
+    （写一次）；换厂商只改模板配置（C1），不重写循环。
 
-    **懒构造时序与原 `voice_app.llm()` 懒工厂一致**：`DeepSeekChat.__init__`
-    缺 API key 会 raise，所以构造本 adapter 不构造 transport；首次
-    `complete()` 才懒构造。缺 key 时 `server.app()`/`/api/health` 不报错
-    （api_key=false），失败只发生在首次对话（LLMError 包 DeepSeekError）。
+    **懒构造时序与原 `voice_app.llm()` 懒工厂一致**：缺省 transport 构造
+    （`llm.build_transport()`）在缺 API key / 配置错误时会 raise，所以构造本
+    adapter 不构造 transport；首次 `complete()` 才懒构造。缺 key 时
+    `server.app()`/`/api/health` 不报错（api_key=false），失败只发生在首次
+    对话（LLMError 包 DeepSeekError）。
 
-    `transport_factory` 可注入（测试用）；缺省时懒 import 具体
-    `DeepSeekChat`，port 模块不在 import 期拉起具体客户端。
+    `transport_factory` 可注入（测试用）；缺省时懒 import `llm.build_transport`
+    按配置构造（`VOXDESK_LLM_TEMPLATE`，默认 deepseek；claude 走独立
+    adapter），port 模块不在 import 期拉起具体客户端。类名保留 `DeepSeekLLM`
+    是既有组合根/测试契约（transport 已不限于 DeepSeek）。
     """
 
     def __init__(
@@ -633,9 +640,9 @@ class DeepSeekLLM:
             if self._transport_factory is not None:
                 self._transport = self._transport_factory()
             else:
-                from llm import DeepSeekChat  # noqa: PLC0415 - 懒 import，缺 key 只在首次 complete
+                from llm import build_transport  # noqa: PLC0415 - 懒 import，缺 key 只在首次 complete
 
-                self._transport = DeepSeekChat(**self._chat_kwargs)
+                self._transport = build_transport(**self._chat_kwargs)
         return self._transport
 
     def complete(

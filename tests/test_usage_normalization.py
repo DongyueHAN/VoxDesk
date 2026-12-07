@@ -22,7 +22,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -33,7 +37,10 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
 
 import llm  # noqa: E402
 import llm_templates  # noqa: E402
+import providers  # noqa: E402
+import store  # noqa: E402
 import usage  # noqa: E402
+import voice_app  # noqa: E402
 from llm import ChatReply  # noqa: E402
 from providers import DeepSeekLLM, Reply  # noqa: E402
 
@@ -264,6 +271,207 @@ class ProviderUsageNormalizationTests(unittest.TestCase):
         ).complete([{"role": "user", "content": "hi"}])
         with self.assertRaises(dataclasses.FrozenInstanceError):
             reply.usage = None
+
+
+# ============================================================== 落库与响应字段
+
+
+class ScriptedLLM:
+    """LLMProvider fake：canned `Reply`，记录 complete 调用（落库测试用）。"""
+
+    def __init__(self, reply: Reply | None = None) -> None:
+        self.reply = reply if reply is not None else Reply(text="默认回答", model="fake-model")
+        self.calls: list[dict] = []
+
+    def complete(self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7):
+        self.calls.append({"messages": messages, "tools": tools})
+        return self.reply
+
+
+class UsagePersistenceTests(unittest.TestCase):
+    """`VoiceApp.chat`：响应总带 usage 键；assistant 消息仅在有 usage 时落该字段。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.llm = ScriptedLLM()
+        self.app = voice_app.VoiceApp(llm_provider=self.llm)
+        self.app.store = store.ConversationStore(base / "chats", base / "archive")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def chat(self, **kw):
+        kw.setdefault("web", False)
+        kw.setdefault("speak", False)
+        kw.setdefault("text", "你好")
+        return self.app.chat(**kw)
+
+    def test_response_always_has_usage_key_even_without_usage(self) -> None:
+        # 契约增量（与 A2 约定）：/api/chat 响应**总是**带 usage，值可为 null。
+        result = self.chat()
+        self.assertIn("usage", result)
+        self.assertIsNone(result["usage"])
+
+    def test_assistant_usage_with_cache_hit_persisted_and_readable(self) -> None:
+        raw = {**NORMALIZED_THREE, "cache_hit_tokens": 2}
+        self.llm.reply = Reply(text="回答", model="fake-model", usage=raw)
+        result = self.chat()
+        self.assertEqual(result["usage"], raw)
+        stored = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertEqual(stored["usage"], raw)
+        self.assertEqual(stored["usage"]["cache_hit_tokens"], 2)
+        # JSON 落盘后再读（store.get 每次重新读文件）：确认不是内存对象。
+        path = self.app.store.active_dir / f"{result['conversation_id']}.json"
+        on_disk = json.loads(path.read_text(encoding="utf-8"))["messages"][1]
+        self.assertEqual(on_disk["usage"]["cache_hit_tokens"], 2)
+
+    def test_assistant_usage_without_cache_field_has_no_cache_key(self) -> None:
+        self.llm.reply = Reply(text="回答", usage=NORMALIZED_THREE)
+        result = self.chat()
+        stored = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertEqual(stored["usage"], NORMALIZED_THREE)
+        self.assertNotIn("cache_hit_tokens", stored["usage"])
+        self.assertEqual(result["usage"], NORMALIZED_THREE)
+        self.assertNotIn("cache_hit_tokens", result["usage"])
+
+    def test_assistant_without_usage_has_no_usage_field(self) -> None:
+        result = self.chat()
+        assistant = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertNotIn("usage", assistant)  # 字段缺失就不产出（不补零）
+        self.assertIsNone(result["usage"])
+
+
+# ------------------------------------------------------ 假厂商端到端（验收路径）
+
+ALL_ENV_KEYS = [
+    llm_templates.TEMPLATE_ENV,
+    "DEEPSEEK_MODEL",
+    "DEEPSEEK_BASE_URL",
+    *(template.key_env for template in llm_templates.TEMPLATES),
+]
+
+FAKE_CHAT_RESPONSE = {
+    "id": "chatcmpl-fake",
+    "model": "fake-openai-model",
+    "choices": [
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "你好！"},
+            "finish_reason": "stop",
+        }
+    ],
+    "usage": {**NORMALIZED_THREE, "prompt_cache_hit_tokens": 2},
+}
+
+
+@contextmanager
+def clean_llm_env(**env):
+    """屏蔽真实 .env 兜底与宿主环境：只保留显式注入的变量（key/端点/模板）。"""
+    with mock.patch.object(llm, "ENV_FILES", NO_ENV_FILES), mock.patch.dict(
+        os.environ, env, clear=False
+    ):
+        for key in ALL_ENV_KEYS:
+            if key not in env:
+                os.environ.pop(key, None)
+        yield
+
+
+class FakeVendorServer:
+    """本地假厂商（stdlib http.server，端口 0）：记录 POST，返回预设 JSON。"""
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.response: dict = FAKE_CHAT_RESPONSE
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                outer.requests.append({"path": self.path, "body": raw})
+                payload = json.dumps(outer.response).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args) -> None:  # pragma: no cover - 静默
+                pass
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_port}"
+
+    def last_request(self) -> dict:
+        return self.requests[-1]
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+class FakeVendorUsageEndToEndTests(unittest.TestCase):
+    """验收：假厂商响应带缓存字段 → provider 归一化 → 落库可读；不带的读不到。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = FakeVendorServer()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.close()
+
+    def setUp(self) -> None:
+        self.server.requests.clear()
+        self.server.response = FAKE_CHAT_RESPONSE
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.app = voice_app.VoiceApp()
+        self.app.store = store.ConversationStore(base / "chats", base / "archive")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _chat_with_default_provider(self) -> dict:
+        with clean_llm_env(
+            DEEPSEEK_API_KEY="ds-test-key", DEEPSEEK_BASE_URL=self.server.base_url
+        ):
+            self.app._llm_provider = providers.DeepSeekLLM()
+            return self.app.chat(text="你好", web=False, speak=False)
+
+    def test_fake_vendor_cached_usage_normalized_and_persisted(self) -> None:
+        result = self._chat_with_default_provider()
+        self.assertEqual(result["reply"], "你好！")
+        self.assertEqual(result["model"], "fake-openai-model")
+        assistant = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertEqual(
+            assistant["usage"],
+            {**NORMALIZED_THREE, "cache_hit_tokens": 2},
+        )
+        self.assertEqual(assistant["usage"]["cache_hit_tokens"], 2)
+        self.assertEqual(result["usage"], assistant["usage"])
+        # 假厂商确实收到真请求（DeepSeek 默认端点被 base_url 覆盖）。
+        request_body = json.loads(self.server.last_request()["body"].decode("utf-8"))
+        self.assertEqual(request_body["model"], "deepseek-flash")
+
+    def test_fake_vendor_usage_without_cache_field_persists_no_cache_key(self) -> None:
+        self.server.response = {
+            "model": "fake-openai-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "你好！"}}],
+            "usage": dict(NORMALIZED_THREE),
+        }
+        result = self._chat_with_default_provider()
+        assistant = self.app.store.get(result["conversation_id"])["messages"][1]
+        self.assertEqual(assistant["usage"], NORMALIZED_THREE)
+        self.assertNotIn("cache_hit_tokens", assistant["usage"])
+        self.assertNotIn("cache_hit_tokens", result["usage"])
 
 
 if __name__ == "__main__":

@@ -57,6 +57,7 @@ RESPONSE_KEYS = {
     "first_token_ms",
     "tool_rounds",
     "model",
+    "usage",
     "emotion",
     "emotion_ms",
     "web",
@@ -244,6 +245,7 @@ class ResponseShapeTests(OrchestrationCase):
         self.assertIsNone(result["first_token_ms"])
         self.assertEqual(result["tool_rounds"], 0)
         self.assertEqual(result["model"], "fake-model")
+        self.assertEqual(result["usage"], {"total_tokens": 5})  # C2：归一化 usage 透出
         self.assertEqual(result["emotion"], "neutral")
         self.assertEqual(result["emotion_ms"], 0.0)
         self.assertIs(result["web"], False)

@@ -324,7 +324,13 @@ class VoiceApp:
         turn_trace: dict | None = None,
         response_id: str | None = None,
     ) -> None:
-        """把本轮 user/assistant 两条消息原子追加进会话存储。"""
+        """把本轮 user/assistant 两条消息原子追加进会话存储。
+
+        assistant 消息带本轮归一化 `usage`（C2）：**仅当 LLM 返回了 usage 时**
+        才落该字段（无 usage 不落键、不补零）；transport 原始 usage 已由
+        `providers.DeepSeekLLM.complete` 归一化为 tokens 三键 + 可选
+        `cache_hit_tokens`，存储层只做 JSON 透传。
+        """
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         user_msg = {
             "role": "user",
@@ -345,6 +351,8 @@ class VoiceApp:
             "emotion": emotion,
             "created_at": stamp,
         }
+        if reply.usage is not None:
+            assistant_msg["usage"] = reply.usage
         if turn_trace is not None:
             user_msg["auto_turn"] = turn_trace
         if response_id is not None:
@@ -376,7 +384,12 @@ class VoiceApp:
         mode: str,
         response_id: str | None = None,
     ) -> dict:
-        """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。"""
+        """拼 /api/chat 响应 dict（字段契约见 docs/impl/API.md）。
+
+        C2 起**总是**带 `usage` 键（值可为 null）：有归一化 usage 时是
+        `{prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens?}`
+        （缺失键不产出），无 usage 时为 None。A2 额度按钮据此显隐。
+        """
         result = {
             "conversation_id": conversation_id,
             "reply": reply.text,
@@ -388,6 +401,7 @@ class VoiceApp:
             "first_token_ms": reply.first_token_ms,
             "tool_rounds": reply.tool_rounds,
             "model": reply.model,
+            "usage": reply.usage,
             "emotion": emotion,
             "emotion_ms": round(emotion_ms, 1),
             "web": bool(web),

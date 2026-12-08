@@ -1,6 +1,6 @@
 # 票板
 
-三条线并行开发，按票任务图逐票实现并合入集成分支；每张票一个干净窗口，交付前必须**既有测试保持绿**。M1（A/B/C/S 15 票）已完成；M2（D/F 线，受控演示）为当前待开工批次。
+三条线并行开发，按票任务图逐票实现并合入集成分支；每张票一个干净窗口，交付前必须**既有测试保持绿**。M1（A/B/C/S 15 票）与 M2（D1–D3、F1–F3 6 票，受控演示）均已完成并合入 `main`（v3.4.0）。
 
 ## M1 里程碑验收
 
@@ -105,7 +105,11 @@
 
 ## 状态
 
-2026-12-08：全部 15 票已实现并合入 `main`，状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。同日 v3.3.0 完成变更记录治理（ADR-0005：单一 CHANGELOG、v 线续号）。**M2 的 D1–D3 / F1–F3 已立票（proposed），本轮不实现**；`static/voice.html` 旧页已随 v3.3.0 退役（302 到主应用）。
+2026-12-08：M1 全部 15 票已实现并合入 `main`，状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。同日 v3.3.0 完成变更记录治理（ADR-0005：单一 CHANGELOG、v 线续号）。
+
+2026-12-08（v3.4.0）：M2 六票 D1–D3 / F1–F3（受控演示）实现并合入 `main`，状态 `proposed → done`。双轴代码评审提出的问题由收尾修复处理（见下「M2 票状态」）；未裁决项按 ADR-0006 取定默认值。
+
+### M1 票状态
 
 | 票 | 状态 | 合入提交 | 验收证据摘要 |
 |---|---|---|---|
@@ -129,6 +133,21 @@
 
 最终端到端验收（2026-12-08，证据原件在会话临时目录，不入库）：M1 五条验收逐项 PASS——三次「别用列表」第三轮起生效，新进程同库重启后仍在；「太长」纠正后同类回答 1248.7 → 733.3 字符；问「上次说过要交什么」→ 工具被调用（`tool_rounds=1`）并答对；真实 `server.py` 1124ms 就绪，降级 SAPI 下真实 DeepSeek 对话可用；真机 GSV v5 22.95s 就绪、48kHz WAV，关掉后降级链路可用且文字不丢；UI（fixture + CDP）六按钮/属性纠正/额度两态/就地重新生成/降级提示通过。限制与未验证项见下。
 
+### M2 票状态（受控演示，v3.4.0）
+
+| 票 | 状态 | 合入提交 | 验收证据摘要 |
+|---|---|---|---|
+| D1 | done | `5aab55c` | `data/deploy.json` 口令会话（HttpOnly/SameSite/Lax、12h TTL、伪/过期 Cookie 401）、未登录 `/api/*` 401、默认关闭零变化、坏配置启动 fail-fast；`tests/test_deploy_auth.py` |
+| D2 | done | `a072075` | 免费池按 usage 计 token、超限 402（预算/已用/重置时间）、BYOK 放行不扣池、仅 DeepSeek、key 不进响应/stdout/磁盘；`tests/test_deploy_quota.py`、`tests/test_byok.py` |
+| D3 | done | `dacd6be` | 单 IP 固定窗口 429 + `Retry-After`、窗口恢复、JSONL 审计严格 7 字段（无正文/key）与 5 MiB 滚动；`tests/test_deploy_ratelimit.py`、`tests/test_deploy_audit.py` |
+| F1 | done | `a0f78e0` | 登录遮罩（错口令/过期重登/原请求重试）、演示状态 chip（额度/限流剩余/今日被限流与 BYOK 次数）、402 BYOK 弹窗（模板不支持时不给输入）与自动重试、429 倒计时；key 只在页面内存（localStorage/sessionStorage/URL 扫描为空）。CDP 32 checks |
+| F2 | done | `e8ba4f6` | 「版本与规约」面板：当前 Persona/Policy 开关、版本历史、回退到上一版/指定版本、版本详情（消费 `GET /api/versions/<id>`）；CDP 18 checks |
+| F3 | done | `b7ef5dc` | 侧栏常驻状态行（TTS/ASR 三态）+ 服务状态面板（GSV state/pid/port/restarts/last_error、LLM、存储）；CDP 18 checks |
+
+M2 收尾修复（代码评审双轴）：`62a69fd` BYOK 请求内所有模型调用共用同一用户 key provider；`09c12fb` 补 US4「今日被限流次数 / BYOK 使用次数」计数；`ccd08f8` 示例配置空口令 fail-fast、请求期配置异常 500、删死字段；`88f0fdc` 注释指向 spec、合并 Middle Man、审计去死参数；`b843bbb` 前端常驻状态行/版本详情/BYOK 与限流计数/文案纠正。
+
+最终端到端验收（2026-12-08 v3.4.0）：全量测试 **940 passed / 4 skipped / 369 subtests**（`pytest tests audio/tests tts/tests -q -p no:cacheprovider`，v3.3.1 基线 812/4/290）；三套 headless Chrome CDP（fixture 后端）F1 32 / F2 18 / F3 18 checks 全绿、0 JS 异常；`node --check static/app.js` 与既有 node 测试全绿；演示模式关闭时既有端点行为逐字不变（`tests/test_deploy_auth.py` 锁定）。
+
 ### 已知偏差（实现按票面取舍，设计文档中另有更远目标）
 
 - **A2 重新生成**：前端就地替换显示 + 存储层 `replace_turns` 就地替换（收尾修复实现）；Recall 的只追加事件流里旧/新 assistant 文本都保留（只追加原则的代价）。
@@ -137,6 +156,12 @@
 - **A6/A7 工具边界**：`web=False` 时联网工具隐藏，但 `recall`/`read_skill` 仍可用（收尾修复）；工具循环 v1 仅保证 OpenAI 兼容族，claude 模板自动降级单轮无工具（不阻塞对话）。
 - **B3 默认配置**：用户参考音频/逐字稿未提供时，默认 http 引擎初始即降级 SAPI；GSV 仅在引擎就绪时托管拉起。
 - **S2 fake-ip 例外**：本机 FlClash fake-ip DNS（198.18.0.0/15）下严格拒绝会让 `web_fetch` 全挂；经 lead 批准，仅对「非字面量域名且全部解析地址都在 198.18.0.0/15」放行（字面量私网、混入私网仍拒绝），限制写进代码注释。
+- **M2 额度口径**：免费池只计**最后一次**模型调用的 usage（工具循环中间轮、情绪分类与隐式/晋升分类不计）；这是保持 C2 usage 契约不变的取舍，精确计费需先改 C2/Reply 口径（ADR-0006）。
+- **M2 BYOK 前端驻留**：BYOK key 保存在**页面内存**、用于本页之后的每次请求（刷新/退出演示即清空），不写 localStorage/sessionStorage/URL；服务端 adapter 仍只在单请求生命周期内使用并丢弃（ADR-0006）。
+- **M2 内存态**：会话/限流/额度都是单进程内存、重启清零；审计为单进程追加写、滚动保留一份 `.1`，不防多进程并发。
+- **M2 失败策略**：`data/deploy.json` 存在但坏 / 口令空 → 启动期 `DeployConfigError`（fail-fast），不是静默关闭；只有文件不存在才关闭演示模式。
+- **M2 常驻状态行口径**：「常驻」= 侧栏紧凑状态行（打开页面拉一次 `/api/health`、可点刷新），详情在面板；不做秒级轮询，避免把 demo 的 `/api/health` 打成风暴。
+- **M2 验收边界**：前端三套 CDP 均基于 fixture 后端，未在真实桌面 Hands-on 复验（与 M1 一致）。
 
 ### 未验证项（验收时如实登记）
 
@@ -144,7 +169,10 @@
 - 真 SAPI 降级（本机无音频驱动；降级链路以 fake fallback + 真 HttpEngine 失败验证）。
 - openai / qwen / glm / claude 真实厂商调用（无对应 key；假 HTTP 钉请求形状）。
 - 强杀 TerminateProcess 时的 GSV 孤儿（atexit 不执行，Windows 已知限制）。
+- 真实访客 DeepSeek BYOK（无真实访客 key；以假 HTTP 断言 `Authorization` 与请求形状，并扫描 key 不落响应/日志/磁盘）。
+- 公网/反向代理部署（spec 明确 out of scope）：真实客户端 IP、HTTPS 与 Cookie `Secure`、备案/内容审查均未验证；当前限流取 `client_address[0]`，不信任 `X-Forwarded-For`。
+- 真实流量下的跨日配额与审计滚动（仅假时钟 + 小阈值滚动验证）。
 
-### 后续候选（M1 之外，未开票）
+### 后续候选（M1/M2 之外，未开票）
 
-候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重、TTS/技能/recall 配置 UI、部署配额持久化、其它厂商 BYOK（待条款核实）。
+候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重、TTS/技能/recall 配置 UI、部署配额持久化、审计保留期可配/多进程安全、其他厂商 BYOK（待条款核实）、公网生产形态（账号/备案/内容审查）、部署编排/容器化。

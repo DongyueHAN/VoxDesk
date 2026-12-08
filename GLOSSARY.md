@@ -72,6 +72,27 @@ _Avoid_: secret、token、API 字符串
 一组固定输入及其期望行为，用来验证 **Persona** 与 **Policy** 是否真的改变了输出。
 _Avoid_: 测试集、评测集、回归集
 
+**受控演示**:
+把本机服务临时分享给他人试用的一层薄边界：演示口令会话、单 IP 限流、部署者 key 的全局日 **免费额度**、超额 **BYOK**、**审计**；它不是公网生产形态，不做账号体系与内容审查。
+_Avoid_: 公网部署、上线、SaaS
+_Avoid_: demo mode、演示环境
+
+**演示口令**:
+部署者写在 `data/deploy.json` 里的访问口令，访客用它换一个 HttpOnly 会话 Cookie；口令不落前端存储，由部署者线下分发。
+_Avoid_: 密码、admin 密码、token
+
+**免费额度**:
+受控演示里由部署者 key 承担的每日 token 预算（默认 20 万，日界 00:00 Asia/Shanghai，单进程内存计数）；用尽后请求返回 402，提示改用 **BYOK**。
+_Avoid_: 配额、quota、限额
+
+**BYOK**:
+Bring Your Own Key：访客自带 **Key**，随单次聊天请求经服务器中转给厂商，用后即弃、不落盘、不缓存、不进日志；v1 只接受 DeepSeek。
+_Avoid_: 自带密钥、用户 key、自带账号
+
+**审计**:
+受控演示的一行一请求 JSONL 记录，字段白名单为时间 / IP / **Template** / 模型 / usage / 是否 **BYOK** / 耗时；不含正文与 **Key**。
+_Avoid_: 日志、access log、埋点
+
 ## Engineering
 
 **ASR**:

@@ -73,6 +73,28 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 
 感谢原 VoxDesk 项目与上述开源作者。
 
+## 克隆后启动（与作者本机体验一致）
+
+随仓带：代码、原创角色立绘 `static/avatar/original/portrait.png`、清亮音色参考音频
+`static/voice-previews/qwen-clear.wav`、启动与自举脚本。
+不随仓带（自举补齐）：venv、Qwen3-TTS Base 8bit 权重（约 1.9G）、ASR/VAD 模型、**密钥**。
+
+```sh
+git clone -b feat/companion-call-clear-voice https://github.com/DongyueHAN/VoxDesk.git
+cd VoxDesk
+sh scripts/bootstrap_clone.sh --check
+sh scripts/bootstrap_clone.sh
+```
+
+- 启动后开 http://127.0.0.1:18834/ ，在网页「API 密钥」填自己的 DeepSeek key；
+  key 只落本地 `data/.env.web-deepseek`（gitignore），不进仓库。
+- 端口：18834 网页 / 18835 通话 WS / 18836 清亮 TTS；可用
+  `VOXDESK_HTTP_PORT` / `VOXDESK_CALL_PORT` / `VOXDESK_QWEN_PORT` 改。
+- 18836 已有健康清亮服务时直接复用：不重复加载权重，也不会在本进程退出时把它带走。
+- 非 Apple Silicon：MLX 不可用。macOS 可 `VOXDESK_TTS=say` 回落系统嗓音；
+  Windows 走默认 SAPI/Piper 链。音色与清亮版不同，其余体验一致。
+- 权重默认走 hf-mirror（`HF_ENDPOINT` 可改）；ASR/VAD 走 sherpa-onnx 官方 release。
+
 ## 许可
 
 - 本仓库采用 **GPL-3.0**，依据是依赖链（2026-12-07 核实）：`piper-tts>=1.8.0` 解析到

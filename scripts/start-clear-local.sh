@@ -29,16 +29,22 @@ export VOXDESK_LLM="${VOXDESK_LLM:-echo}"
 export VOXDESK_TTS=qwen-clear
 export VOXDESK_QWEN_PORT="$vox_tts_port"
 
-"$vox_qwen_python" -u scripts/qwen_clear_tts.py --model "$vox_model" \
-    --reference "$vox_reference" --port "$vox_tts_port" &
-vox_tts_pid=$!
-trap 'kill "$vox_tts_pid" 2>/dev/null || true' EXIT
+# 已有健康的清亮服务就复用（别克隆/别终端共享同一个 TTS），不重复加载 1.9G 权重，
+# 也不把别人的服务挂在自己的 EXIT trap 上（父 shell 退出不会带走它）。
+if curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$vox_tts_port/health" 2>/dev/null | grep -q '"voice":"clear"'; then
+    vox_tts_pid=""
+else
+    "$vox_qwen_python" -u scripts/qwen_clear_tts.py --model "$vox_model" \
+        --reference "$vox_reference" --port "$vox_tts_port" &
+    vox_tts_pid=$!
+    trap 'kill "$vox_tts_pid" 2>/dev/null || true' EXIT
+fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 vox_remaining=90
 while ! curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$vox_tts_port/health" >/dev/null 2>&1; do
-    if ! kill -0 "$vox_tts_pid" 2>/dev/null || [ "$vox_remaining" -le 0 ]; then
+    if { [ -n "$vox_tts_pid" ] && ! kill -0 "$vox_tts_pid" 2>/dev/null; } || [ "$vox_remaining" -le 0 ]; then
         echo "清亮音色服务未能启动。" >&2
         exit 1
     fi

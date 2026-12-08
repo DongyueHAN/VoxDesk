@@ -4,6 +4,12 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.5.2] - 2026-12-09
+
+- 原创角色立绘 `static/avatar/original/portrait.png` 回库（v3.5.1 误按同人素材移除；实为原创角色，克隆者应看到同一形象）。
+- 新增 `scripts/bootstrap_clone.sh`（`--check` 只检不装）：克隆后补齐不入库的 app venv、MLX venv（`scripts/qwen-clear-requirements.txt`）、Qwen3-TTS Base 8bit 权重（hf-mirror 默认）、ASR/VAD 模型，再启动清亮版；密钥仍不入库（网页「API 密钥」或环境变量）。
+- `start-clear-local.sh` 复用已健康的清亮 TTS：不重复加载权重、不把共享服务挂在本进程 EXIT trap 上（修父 shell 退出带走 TTS 导致通话没声音）。
+
 ## [v3.5.1] - 2026-12-08
 
 - 菲比立绘 `static/avatar/original/portrait.png` 移出版本库（公开仓版权风险），仅留本地；`.gitignore` 忽略 `static/avatar/original/`。缺图时 puppet-head 回落 Live2D（call.js onerror→probeLive2D）。

@@ -1,0 +1,4 @@
+# 清亮音色（Qwen3-TTS Base, MLX）运行环境。仅 Apple Silicon 需要。
+# 与 scripts/bootstrap_clone.sh 配套；版本对齐已验证的本机环境（python 3.14）。
+mlx-audio==0.6.10
+numpy==2.5.5

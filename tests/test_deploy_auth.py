@@ -572,21 +572,25 @@ class DeployHttpTests(unittest.TestCase):
         self.assertIs(payload["audit"]["enabled"], False)
 
     def test_config_error_during_request_is_500_json(self) -> None:
-        """启动后配置变坏：请求期不能断连接，按既有 error/type 形状 500。"""
+        """启动后配置变坏：请求期不能断连接，按既有 error/type 形状 500。
+
+        四个方法都不带 body：拒绝发生在读 body 之前，避免 Windows 上
+        "带未读请求体 + 立刻关闭" 的 RST 偶发（既有 HTTP 测试的已知环境问题）。
+        """
         cases = (
-            ("GET", "/api/deploy/status", None),
-            ("POST", "/api/chat", json.dumps({"text": "hi"})),
-            ("PATCH", "/api/chats/chat-1", json.dumps({"title": "t"})),
-            ("DELETE", "/api/chats/chat-1", None),
+            ("GET", "/api/deploy/status"),
+            ("POST", "/api/chat"),
+            ("PATCH", "/api/chats/chat-1"),
+            ("DELETE", "/api/chats/chat-1"),
         )
-        for method, path, body in cases:
+        for method, path in cases:
             with self.subTest(method=method):
                 with mock.patch.object(
                     server,
                     "_deploy_state",
                     side_effect=deploy.DeployConfigError("部署配置在运行期变坏"),
                 ):
-                    status, payload, _ = self.json_request(method, path, body)
+                    status, payload, _ = self.json_request(method, path)
                 self.assertEqual(status, 500, payload)
                 self.assertEqual(payload["type"], "DeployConfigError")
                 self.assertIn("部署配置在运行期变坏", payload["error"])

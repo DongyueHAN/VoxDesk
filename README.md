@@ -93,6 +93,9 @@ sh scripts/bootstrap_clone.sh
 - 18836 已有健康清亮服务时直接复用：不重复加载权重，也不会在本进程退出时把它带走。
 - 非 Apple Silicon：MLX 不可用。macOS 可 `VOXDESK_TTS=say` 回落系统嗓音；
   Windows 走默认 SAPI/Piper 链。音色与清亮版不同，其余体验一致。
+- 想听清亮音色的非 mac 用户：浏览器直接连一台已起服务的 mac（局域网/内网穿透）即可，
+  听端不限设备。让**克隆的服务**远程连 mac 的 TTS 需要 `VOXDESK_QWEN_HOST`
+  （现写死 127.0.0.1，仅 port 可配）——2026-12-09 用户拍板「先不动，登记限制」，未实装。
 - 权重默认走 hf-mirror（`HF_ENDPOINT` 可改）；ASR/VAD 走 sherpa-onnx 官方 release。
 
 ## 许可

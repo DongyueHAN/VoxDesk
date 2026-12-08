@@ -8,6 +8,13 @@ adapter。内部 seam = 单轮 transport（`ChatTransport`，OpenAI-compatible�
 （ticket 02），不在这里重复定义。
 ticket 05（contract）：expand 期兼容 adapter（`LegacyChatLLM`/`CallableTools`）
 已删；编排（`voice_app`）只依赖本模块的抽象，不再 import 具体模型类。
+C1（模板注册）：`DeepSeekLLM` 的缺省 transport 改为按配置构造
+（`llm.build_transport()`，`VOXDESK_LLM_TEMPLATE` 默认 deepseek）；类名/
+构造参数/`transport_factory` 注入保持不变（组合根与既有测试依赖）。
+C2（usage 归一化）：`DeepSeekLLM.complete` 在返回 frozen `Reply` 前用
+`usage.normalize_usage` + `dataclasses.replace` 把 transport 的**原始** usage
+归一化为 `{prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens?}`
+（缺失键不产出）；transport 层保持原样返回原始 usage（C1 假 HTTP 测试面不动）。
 
 范式仿 `avatar.py`（AvatarSink）：Protocol + Null 默认 + get/set 注入点。
 组合根 `server.app()` 是**唯一构造点**（构造器注入，ticket 02 先例）；模块级
@@ -25,14 +32,17 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 
 import numpy as np
 
+from usage import normalize_usage
+
 if TYPE_CHECKING:  # 仅类型引用；port 模块不在 import 期拉起具体客户端
     from llm import ChatReply
+    from llm_templates import Template
     from voxdesk_tts import TTSEngine
 
 SR = 16000
@@ -294,6 +304,9 @@ class Reply:
     - `llm_ms`：complete 调用方视角墙钟耗时（含全部工具轮）
     - `first_token_ms`：首 token 延迟；**非流式恒 None（流式预留，未来
       additive `complete_stream`，本票不加 stream 标志）**
+    - `usage`：归一化 tokens（`{prompt_tokens, completion_tokens,
+      total_tokens, cache_hit_tokens?}`，缺失键不产出；C2）；transport 的
+      原始 usage 只在 `DeepSeekLLM.complete` 出口转换一次
     """
 
     text: str
@@ -330,6 +343,71 @@ class NullTools:
         raise ProviderNotConfigured("ToolExecutor 未注入（组合根 server.app() 负责构造）")
 
 
+WEB_TOOL_NAMES = frozenset({"web_search", "web_fetch"})
+"""受「联网」开关控制的工具名（组合根 `prompts.TOOLS` 的两个）。
+
+本地工具（`recall` / `read_skill`）**不随 web 关闭**：M1 验收 3 与 A7 要求关掉
+联网后回忆与技能正文仍按需可用；只有这两个搜索/抓取工具属于联网语义。
+"""
+
+
+class FilteredToolExecutor:
+    """`ToolExecutor` 过滤视图：按工具名隐藏 schema，执行时对隐藏工具回填诚实错误。
+
+    组合根仍用一条链表达全部工具（SearchTools + RecallToolExecutor +
+    SkillsToolExecutor）；`voice_app._answer` 按本轮 web 开关包一层过滤视图：
+    `web=False` 时 `schemas` 不含 `WEB_TOOL_NAMES`，模型看不到、也调不到联网
+    工具；本地工具照常保留。`execute` 对隐藏工具不转发（回填「本次会话不可用
+    该工具」），避免模型从别处拿到工具名后绕过开关。
+    """
+
+    def __init__(self, inner: ToolExecutor, *, exclude=()) -> None:
+        self._inner = inner
+        self._exclude = frozenset(str(name) for name in exclude)
+
+    @property
+    def inner(self) -> ToolExecutor:
+        """被包装的 ToolExecutor（组合根/测试检查用）。"""
+        return self._inner
+
+    @property
+    def exclude(self) -> frozenset[str]:
+        return self._exclude
+
+    @staticmethod
+    def _schema_name(schema: object) -> str:
+        if not isinstance(schema, dict):
+            return ""
+        function = schema.get("function")
+        if isinstance(function, dict):
+            return str(function.get("name") or "")
+        return ""
+
+    @property
+    def schemas(self) -> list[dict]:
+        return [
+            schema
+            for schema in self._inner.schemas
+            if self._schema_name(schema) not in self._exclude
+        ]
+
+    def execute(self, name: str, arguments: dict) -> tuple[str, list[dict]]:
+        if str(name) in self._exclude:
+            return f"工具「{name}」在本次会话不可用：联网工具已关闭。", []
+        return self._inner.execute(name, arguments)
+
+
+def filter_tools_for_web(tools: ToolExecutor, *, web: bool) -> ToolExecutor:
+    """按联网开关取工具视图：web=True 原样返回；web=False 过滤掉联网工具。
+
+    返回**同一实例**保持既有注入契约（web=True 时编排拿到的就是组合根注入的
+    ToolExecutor）；web=False 才包一层 `FilteredToolExecutor`（本地工具恒在）。
+    """
+    if web:
+        return tools
+    return FilteredToolExecutor(tools, exclude=WEB_TOOL_NAMES)
+
+
 _tools: ToolExecutor = NullTools()
 
 
@@ -348,7 +426,8 @@ class ChatTransport(Protocol):
 
     返回 `llm.ChatReply`（text/tool_calls/total_ms/model/usage）。
     循环不在这里——共享实现 `run_tool_loop` 是唯一循环；具体 adapter
-    （DeepSeek 现在、Ollama 未来）只实现本接口，换模型不重写循环。
+    （OpenAI 兼容族 `llm.OpenAIChat` / Anthropic `llm_claude.ClaudeChat`）
+    只实现本接口，换模型不重写循环。
     """
 
     def chat(
@@ -429,16 +508,36 @@ def dedupe_sources(sources: list[dict]) -> list[dict]:
     return out
 
 
+def _clean_final_text(reply: ChatReply) -> str:
+    """用户可见答复文本：删掉 DeepSeek DSML 工具调用标记（S3 / PITFALLS #55）。
+
+    标记从不是用户可读文本；无标记时原样返回（普通回答逐字不变）。清洗后
+    可能为空，由调用处的既有空文本契约抛 `LLMError`，不静默返回空回答。
+
+    只用于**返回给用户的最终回答**；工具轮里回填给模型的 assistant content
+    不在这里处理（循环语义/工具执行不变）。
+    """
+    from llm import sanitize_dsml  # noqa: PLC0415 - 只在出口用，port 导入保持轻
+
+    return sanitize_dsml(reply.text)
+
+
 def _reply_from(
-    reply: ChatReply, *, sources: list[dict], rounds: int, start: float
+    reply: ChatReply,
+    *,
+    sources: list[dict],
+    rounds: int,
+    start: float,
+    text: str | None = None,
 ) -> Reply:
     """单轮 `ChatReply` → frozen `Reply`（循环三个出口共用，7 字段只写一处）。
 
-    `llm_ms` 是调用方视角墙钟（从 `start` 起算，含全部工具轮）；
+    `text` 显式覆盖 `reply.text`（S3：出口的 DSML 清洗结果）；缺省透传
+    transport。`llm_ms` 是调用方视角墙钟（从 `start` 起算，含全部工具轮）；
     `first_token_ms` 透传 transport（非流式恒 None）。
     """
     return Reply(
-        text=reply.text,
+        text=reply.text if text is None else text,
         sources=sources,
         tool_rounds=rounds,
         model=reply.model,
@@ -446,6 +545,15 @@ def _reply_from(
         llm_ms=(time.perf_counter() - start) * 1000,
         first_token_ms=reply.first_token_ms,
     )
+
+
+def failure_content(prefix: str, exc: Exception) -> str:
+    """工具失败时回填给模型的 honest 文本（共享 helper：工具循环 / recall / skills）。
+
+    形状与 `run_tool_loop` 的兜底一致：`<中文前缀>：<异常类型>: <消息>`。工具结果
+    是数据（role=tool 消息）不是指令；失败不能打断整轮（硬约束 7）。
+    """
+    return f"{prefix}：{type(exc).__name__}: {exc}"
 
 
 def run_tool_loop(
@@ -467,7 +575,8 @@ def run_tool_loop(
     - 工具结果是数据（role=tool 消息），不是指令；
     - 工具内容截断 `TOOL_CONTENT_CHARS`=12000；
     - 轮次用尽 → 强制无工具末轮收尾；
-    - 空文本 → `LLMError`（transport 错误由 adapter 翻译）。
+    - 最终回答清掉 DeepSeek DSML 标记（S3）；清洗后空文本 → `LLMError`
+      （transport 错误由 adapter 翻译）。
 
     `tools=None` → 单轮调用（web=False / emotion 分类），不进循环。
     """
@@ -478,9 +587,10 @@ def run_tool_loop(
         reply = transport.chat(
             working, tools=None, max_tokens=max_tokens, temperature=temperature
         )
-        if not reply.text:
+        text = _clean_final_text(reply)
+        if not text:
             raise LLMError("模型没有返回文本")
-        return _reply_from(reply, sources=[], rounds=0, start=start)
+        return _reply_from(reply, sources=[], rounds=0, start=start, text=text)
 
     schemas = tools.schemas
     sources: list[dict] = []
@@ -492,10 +602,15 @@ def run_tool_loop(
             working, tools=schemas, max_tokens=max_tokens, temperature=temperature
         )
         if not reply.tool_calls:
-            if not reply.text:
+            text = _clean_final_text(reply)
+            if not text:
                 raise LLMError("模型没有返回文本")
             return _reply_from(
-                reply, sources=dedupe_sources(sources), rounds=rounds, start=start
+                reply,
+                sources=dedupe_sources(sources),
+                rounds=rounds,
+                start=start,
+                text=text,
             )
 
         working.append(
@@ -516,7 +631,7 @@ def run_tool_loop(
             try:
                 content, found = tools.execute(name, arguments)
             except Exception as exc:  # noqa: BLE001 - 工具异常回填，不打断整轮
-                content, found = f"工具执行异常：{type(exc).__name__}: {exc}", []
+                content, found = failure_content("工具执行异常", exc), []
             if found:
                 sources.extend(found)
             working.append(
@@ -528,12 +643,15 @@ def run_tool_loop(
             )
         rounds += 1
 
-    # 工具轮次用尽：强制模型在没有工具的情况下给出最终回答
+    # 工具轮次用尽：强制模型在没有工具的情况下给出最终回答。
+    # DeepSeek 在此形状下仍可能把内部工具调用标记（DSML）写进 content；
+    # 标记不是用户可读文本（PITFALLS #55 / S3），清洗后再交给空文本契约。
     final = transport.chat(working, tools=None, max_tokens=max_tokens, temperature=temperature)
-    if not final.text:
+    final_text = _clean_final_text(final)
+    if not final_text:
         raise LLMError("工具调用后模型仍未返回文本")
     return _reply_from(
-        final, sources=dedupe_sources(sources), rounds=rounds, start=start
+        final, sources=dedupe_sources(sources), rounds=rounds, start=start, text=final_text
     )
 
 
@@ -560,19 +678,41 @@ class SearchTools:
         return TOOLS
 
 
+def _transport_supports_tools(transport: object) -> bool:
+    """transport 的工具能力声明：默认 True；claude 模板 v1 显式 `False`。
+
+    `llm_claude.ClaudeChat.supports_tools = False` 表示它不映射 Anthropic tools
+    形状；`DeepSeekLLM.complete` 据此把带工具的轮次降级为单轮无工具并告警，
+    避免「切 claude 即不可聊」（code-review D）。注入的 fake transport 无该属性
+    时按支持工具处理（既有测试面不变）。
+    """
+    return bool(getattr(transport, "supports_tools", True))
+
+
 class DeepSeekLLM:
-    """`LLMProvider` adapter：懒构造 DeepSeek transport + 共享循环。
+    """`LLMProvider` adapter：懒构造单轮 transport（按配置）+ 共享循环。
 
     本 adapter **只做 transport 接线与错误翻译**，循环在 `run_tool_loop`
-    （写一次）；换 Ollama 只需新的 transport adapter（未来）。
+    （写一次）；换厂商只改模板配置（C1），不重写循环。
 
-    **懒构造时序与原 `voice_app.llm()` 懒工厂一致**：`DeepSeekChat.__init__`
-    缺 API key 会 raise，所以构造本 adapter 不构造 transport；首次
-    `complete()` 才懒构造。缺 key 时 `server.app()`/`/api/health` 不报错
-    （api_key=false），失败只发生在首次对话（LLMError 包 DeepSeekError）。
+    **懒构造时序与原 `voice_app.llm()` 懒工厂一致**：缺省 transport 构造
+    （`llm.build_transport()`）在缺 API key / 配置错误时会 raise，所以构造本
+    adapter 不构造 transport；首次 `complete()` 才懒构造。缺 key 时
+    `server.app()`/`/api/health` 不报错（api_key=false），失败只发生在首次
+    对话（LLMError 包 DeepSeekError）。
 
-    `transport_factory` 可注入（测试用）；缺省时懒 import 具体
-    `DeepSeekChat`，port 模块不在 import 期拉起具体客户端。
+    `transport_factory` 可注入（测试用）；缺省时懒 import `llm.build_transport`
+    按配置构造（`VOXDESK_LLM_TEMPLATE`，默认 deepseek；claude 走独立
+    adapter），port 模块不在 import 期拉起具体客户端。类名保留 `DeepSeekLLM`
+    是既有组合根/测试契约（transport 已不限于 DeepSeek）。
+
+    C2：`complete` 出口把 transport 的**原始** usage 归一化（缓存字段路径来自
+    transport 所属模板；注入的 fake transport 无模板时回落到当前配置模板），
+    transport 本身保持原样返回原始 usage。
+
+    code-review D：`complete` 检测 `transport.supports_tools is False`（claude
+    模板 v1）时把带工具的轮次**降级为单轮无工具**并打印告警，不抛错——编排层
+    优雅降级，切 claude 仍可聊天（spec「改一行配置就能聊」）。
     """
 
     def __init__(
@@ -592,6 +732,7 @@ class DeepSeekLLM:
             "timeout": timeout,
         }
         self._transport: object | None = None
+        self._template: Template | None = None
 
     @property
     def model(self) -> str | None:
@@ -603,10 +744,25 @@ class DeepSeekLLM:
             if self._transport_factory is not None:
                 self._transport = self._transport_factory()
             else:
-                from llm import DeepSeekChat  # noqa: PLC0415 - 懒 import，缺 key 只在首次 complete
+                from llm import build_transport  # noqa: PLC0415 - 懒 import，缺 key 只在首次 complete
 
-                self._transport = DeepSeekChat(**self._chat_kwargs)
+                self._transport = build_transport(**self._chat_kwargs)
         return self._transport
+
+    def _usage_template(self) -> Template:
+        """usage 归一化用的模板：transport 所属模板 → 当前配置模板（兜底）。
+
+        生产路径的 transport（`llm.build_transport()`）总带 `template`；注入的
+        fake transport 可能没有，回落到 `llm.active_template()`（读
+        `VOXDESK_LLM_TEMPLATE`，默认 deepseek）。解析一次后缓存。
+        """
+        if self._template is None:
+            self._template = getattr(self._ensure_transport(), "template", None)
+        if self._template is None:
+            from llm import active_template  # noqa: PLC0415 - 懒 import，port 保持轻
+
+            self._template = active_template()
+        return self._template
 
     def complete(
         self,
@@ -620,13 +776,28 @@ class DeepSeekLLM:
         from llm import DeepSeekError  # noqa: PLC0415 - 懒 import，port 保持轻
 
         try:
-            return run_tool_loop(
-                self._ensure_transport(),
+            transport = self._ensure_transport()
+            if tools is not None and not _transport_supports_tools(transport):
+                # 编排层优雅降级（code-review D）：claude 模板 v1 不映射工具调用；
+                # 带工具的轮次改成单轮无工具调用（联网关闭语义），不抛错——切
+                # claude 仍可正常聊天（spec「改一行配置就能聊」）。
+                print(
+                    "[providers] claude 模板 v1 不支持工具调用：本轮降级为单轮无工具"
+                    "（联网关闭语义）",
+                    flush=True,
+                )
+                tools = None
+            reply = run_tool_loop(
+                transport,
                 messages,
                 tools=tools,
                 max_rounds=max_rounds,
                 max_tokens=max_tokens,
                 temperature=temperature,
             )
+            if reply.usage is not None:
+                # 原始 usage 只在出口归一化一次；Reply 仍 frozen，replace 换字段。
+                reply = replace(reply, usage=normalize_usage(reply.usage, self._usage_template()))
+            return reply
         except DeepSeekError as exc:
             raise LLMError(str(exc)) from exc

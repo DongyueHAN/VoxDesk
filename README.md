@@ -40,13 +40,15 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 | 0 | [GLOSSARY.md](GLOSSARY.md) | 唯一术语表：产品语言 + 工程词 |
 | 1 | [docs/adr/0001-single-file-sqlite-cqrs.md](docs/adr/0001-single-file-sqlite-cqrs.md) | 存储决策：单文件 SQLite 承载 CQRS |
 | 2 | [docs/adr/0002-learning-at-session-boundaries.md](docs/adr/0002-learning-at-session-boundaries.md) | 学习决策：会话边界晋升 |
-| 3 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
-| 4 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
-| 5 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
-| 6 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
-| 7 | [docs/tickets.md](docs/tickets.md) | 票板：A/B/C 三线 + S 安全票、阻塞边、碰撞面 |
-| 8 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | 规范版本线 vX.Y.Z（含旧文档区历史，原样） |
-| 9 | [CHANGELOG.md](CHANGELOG.md) | 代码版本线 w0.x |
+| 3 | [docs/adr/0003-event-log-beside-legacy-json.md](docs/adr/0003-event-log-beside-legacy-json.md) | 存储实现：事件库旁路与旧 JSON 会话共存 |
+| 4 | [docs/adr/0004-implicit-signals-and-judge-boundary.md](docs/adr/0004-implicit-signals-and-judge-boundary.md) | 学习实现：隐式纠正信号与判断器边界 |
+| 5 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
+| 6 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
+| 7 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
+| 8 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
+| 9 | [docs/tickets.md](docs/tickets.md) | 票板：A/B/C 三线 + S 安全票、阻塞边、碰撞面 |
+| 10 | [docs/CHANGELOG.md](docs/CHANGELOG.md) | 规范版本线 vX.Y.Z（含旧文档区历史，原样） |
+| 11 | [CHANGELOG.md](CHANGELOG.md) | 代码版本线 w0.x |
 
 > 治理硬规定与文档取舍原则见 [AGENTS.md](AGENTS.md)；术语 / ADR 消费规则见 [docs/agents/domain.md](docs/agents/domain.md)；票板与脚手架分工见 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)。
 

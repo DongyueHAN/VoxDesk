@@ -1,6 +1,6 @@
 # 票板
 
-三条线并行开发，各自的 worktree：`memory-line`（A 线）、`tts-line`（B 线）、`llm-line`（C 线）。每张票一个干净窗口，交付前必须**既有测试保持绿**。
+三条线并行开发，按票任务图逐票实现并合入集成分支 `m1-integration`；每张票一个干净窗口，交付前必须**既有测试保持绿**。
 
 ## M1 里程碑验收
 
@@ -77,4 +77,46 @@
 
 ## 状态
 
-全部 `proposed`，等待批准后开工。A5 对 A4 是**软依赖**：可以先用人工预置的 `current` 数据把编译与注入跑通，不必等晋升机制完成。
+2026-12-08：全部 15 票已实现并合入集成分支 `m1-integration`（基于 `main` @ `0a809e0`），状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。
+
+| 票 | 状态 | 合入提交 | 验收证据摘要 |
+|---|---|---|---|
+| A1 | done | `30711bd` | 事件库/投影/中文检索/幂等回填；`tests/test_events.py` |
+| A2 | done | `a497acb` | 六按钮/属性多选/额度显隐；headless Chrome CDP 12/12 检查 + 事件落库 |
+| A3 | done | `127b46d` | 显式路由 + LLM 猜属性；真实 DeepSeek「别用列表」产 Policy 候选 |
+| A4 | done | `9212023` | 边界晋升/快照 diff/单条停用/用户回滚；`tests/test_promote.py` |
+| A5 | done | `7a97af8` | 编译进 system 稳定前缀 + mode→Persona；真实 DeepSeek golden 红绿双盲 |
+| A6 | done | `9cd3064` | recall 工具 + 每轮注入开关；真实 DeepSeek 工具调用答对 |
+| A7 | done | `28eae00` | 技能索引常驻 + read_skill 正文；真实 DeepSeek 取正文复述要点 |
+| B1 | done | `f3b67bb` | HttpEngine 假 HTTP 契约/原子落盘/缓存键；采样率自报（`test_tts_seam.py` 断言按用户批准放宽） |
+| B2 | done | `3441536` | 三后端配置切换/权重钉死 v5/组合根从配置读 |
+| B3 | done | `27b6134` | GSV 托管/健康检查/崩溃重启/退出清理/预热失败回落；真机 GSV 26.2s 就绪、48kHz WAV、退出无残留 |
+| C1 | done | `6f48144` | 五模板请求形状（假 HTTP）、DeepSeek 默认 payload 逐字不变、claude 独立 adapter |
+| C2 | done | `53d6402` | usage 归一化/缓存字段可选/落库/响应；假厂商端到端 |
+| S1 | done | `13bc17c` | 路径穿越反例（`..`/编码/反斜杠/绝对路径/junction）+ `_as_bool` |
+| S2 | done | `d02908a` | 五条 SSRF 校验反例（DNS 全量/私网/重定向/DNS rebinding/响应体上限）；重定向链校验默认接入 |
+| S3 | done | `2e4b28b` | 预算耗尽强制末轮 DSML 清洗 + 真机复现形态测试 |
+
+收尾修复：`8a166fa`（代码评审修复，含隐式纠正信号与判断器边界，见 ADR-0004）。
+
+最终端到端验收（2026-12-08，证据原件在会话临时目录，不入库）：M1 五条验收逐项 PASS——三次「别用列表」第三轮起生效，新进程同库重启后仍在；「太长」纠正后同类回答 1248.7 → 733.3 字符；问「上次说过要交什么」→ 工具被调用（`tool_rounds=1`）并答对；真实 `server.py` 1124ms 就绪，降级 SAPI 下真实 DeepSeek 对话可用；真机 GSV v5 22.95s 就绪、48kHz WAV，关掉后降级链路可用且文字不丢；UI（fixture + CDP）六按钮/属性纠正/额度两态/就地重新生成/降级提示通过。限制与未验证项见下。
+
+### 已知偏差（实现按票面取舍，设计文档中另有更远目标）
+
+- **A2 重新生成**：前端就地替换显示 + 存储层 `replace_turns` 就地替换（收尾修复实现）；Recall 的只追加事件流里旧/新 assistant 文本都保留（只追加原则的代价）。
+- **A3/A4 隐式纠正**：对话文本里的纠正语句经启发式识别为隐式信号，分类器猜属性，同 facet ≥2 次后在下一轮开始前晋升（ADR-0004）；候选确认 UI 未做。
+- **A4 路由**：`tts_config`（音色/语速）与 `fact_record`（内容错误）候选**不自动**改运行配置/写事实记录，按 `not_auto_applied` 记入版本 diff；自动落地留后续票。`regenerate`/隐式规则的近似文本去重按精确文本，可能产生近似重复 Policy。
+- **A6/A7 工具边界**：`web=False` 时联网工具隐藏，但 `recall`/`read_skill` 仍可用（收尾修复）；工具循环 v1 仅保证 OpenAI 兼容族，claude 模板自动降级单轮无工具（不阻塞对话）。
+- **B3 默认配置**：用户参考音频/逐字稿未提供时，默认 http 引擎初始即降级 SAPI；GSV 仅在引擎就绪时托管拉起。
+- **S2 fake-ip 例外**：本机 FlClash fake-ip DNS（198.18.0.0/15）下严格拒绝会让 `web_fetch` 全挂；经 lead 批准，仅对「非字面量域名且全部解析地址都在 198.18.0.0/15」放行（字面量私网、混入私网仍拒绝），限制写进代码注释。
+
+### 未验证项（验收时如实登记）
+
+- 用户真实参考音频与真实音色（用户未提供 wav + 逐字稿）；真 TTS 验证用临时合成参考音频。
+- 真 SAPI 降级（本机无音频驱动；降级链路以 fake fallback + 真 HttpEngine 失败验证）。
+- openai / qwen / glm / claude 真实厂商调用（无对应 key；假 HTTP 钉请求形状）。
+- 强杀 TerminateProcess 时的 GSV 孤儿（atexit 不执行，Windows 已知限制）。
+
+### 后续候选（M1 之外，未开票）
+
+候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重。

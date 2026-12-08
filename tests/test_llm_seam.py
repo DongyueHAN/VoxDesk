@@ -37,6 +37,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
 
+import events  # noqa: E402
 import llm as llm_module  # noqa: E402
 import prompts  # noqa: E402
 import providers  # noqa: E402
@@ -52,7 +53,9 @@ from providers import (  # noqa: E402
     SearchTools,
     run_tool_loop,
 )
+from recall import RecallToolExecutor  # noqa: E402
 from search import DeepSeekSearch  # noqa: E402
+from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 
 RESPONSE_KEYS = {
     "conversation_id",
@@ -65,6 +68,7 @@ RESPONSE_KEYS = {
     "first_token_ms",
     "tool_rounds",
     "model",
+    "usage",
     "emotion",
     "emotion_ms",
     "web",
@@ -398,13 +402,17 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.tools = FakeTools()
         self._patch = mock.patch.object(voice_app.paths, "OUT_DIR", self.out)
         self._patch.start()
+        # A1：事件库是聊天旁路，注入临时库 → 既有用例也不碰仓库 data/。
+        self.event_store = events.EventStore(base / "events.db")
         self.app = voice_app.VoiceApp(
-            tts_engine=FakeTTS(), asr_provider=FakeASR(), llm_provider=self.llm, tools=self.tools
+            tts_engine=FakeTTS(), asr_provider=FakeASR(), llm_provider=self.llm,
+            tools=self.tools, event_store=self.event_store,
         )
         self.app.store = store.ConversationStore(base / "chats", base / "archive")
 
     def tearDown(self) -> None:
         self._patch.stop()
+        self.event_store.close()
         self._tmp.cleanup()
 
     def chat(self, **kw):
@@ -420,10 +428,14 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertEqual(call["max_rounds"], 3)
         self.assertEqual(call["messages"][-1], {"role": "user", "content": "你好"})
 
-    def test_web_false_tools_none_single_shot(self) -> None:
+    def test_web_false_filters_web_tools_and_keeps_local_view(self) -> None:
+        # code-review 修复：web=False 只过滤联网工具，本地工具（recall/read_skill）
+        # 恒在；本 fake 只有 web_search，所以过滤后 schemas 为空（本地工具由其他
+        # 组合器提供）。共享循环入口不变（max_tokens/temperature 仍是回答调用）。
         self.chat(web=False)
         call = self.llm.calls[0]
-        self.assertIsNone(call["tools"])
+        self.assertIsInstance(call["tools"], providers.FilteredToolExecutor)
+        self.assertEqual(call["tools"].schemas, [])
         self.assertEqual(call["max_tokens"], 900)
         self.assertEqual(call["temperature"], 0.7)
         self.assertIn("联网工具已关闭", call["messages"][1]["content"])
@@ -447,6 +459,7 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertEqual(result["sources"], sources)
         self.assertEqual(result["tool_rounds"], 2)
         self.assertEqual(result["model"], "m-1")
+        self.assertEqual(result["usage"], {"total_tokens": 7})  # C2：响应带归一化 usage
         self.assertEqual(result["first_token_ms"], 42.0)
         self.assertIsInstance(result["llm_ms"], int)
         self.assertIs(result["web"], True)
@@ -515,16 +528,35 @@ class CompositionRootTests(unittest.TestCase):
     def test_app_injects_deepseek_llm_and_search_tools_without_eager_transport(self) -> None:
         import server
 
-        with mock.patch.object(server, "APP", None), mock.patch.object(
-            server, "make_engine", return_value=FakeTTS()
-        ), mock.patch.object(server, "SherpaASR", return_value=FakeASR()):
-            app = server.app()
-            self.assertIsInstance(app.llm(), DeepSeekLLM)
-            self.assertIsInstance(app.tools(), SearchTools)
-            self.assertIsNone(app.llm().model)  # transport 未构造
-            status = app.status()
-            self.assertTrue(status["ok"])
-            self.assertIsNone(status["model"])
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "make_engine", return_value=FakeTTS()
+            ), mock.patch.object(server, "SherpaASR", return_value=FakeASR()), mock.patch.object(
+                voice_app.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                voice_app.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(
+                voice_app.paths, "ARCHIVE_DIR", base / "archive"
+            ), mock.patch.object(
+                voice_app.paths, "SKILLS_DIR", base / "skills"
+            ):
+                app = server.app()
+                self.assertIsInstance(app.llm(), DeepSeekLLM)
+                # A6/A7 契约变更：tool 集合 = web 工具 + recall（默认
+                # VOXDESK_RECALL_MODE=tool）+ read_skill；组合根用
+                # SkillsToolExecutor 包 RecallToolExecutor 包 SearchTools，
+                # VoiceApp 仍原样透传注入的 executor。
+                self.assertIsInstance(app.tools(), SkillsToolExecutor)
+                self.assertIsInstance(app.tools().inner, RecallToolExecutor)
+                self.assertIsInstance(app.tools().inner.inner, SearchTools)
+                self.assertIsInstance(app.skills(), SkillStore)
+                self.assertIs(app.tools().skills, app.skills())
+                self.assertIsNone(app.llm().model)  # transport 未构造
+                status = app.status()
+                self.assertTrue(status["ok"])
+                self.assertIsNone(status["model"])
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
     def test_missing_key_app_and_health_ok_failure_only_at_chat(self) -> None:
         import server
@@ -537,6 +569,14 @@ class CompositionRootTests(unittest.TestCase):
                 llm_module, "ENV_FILES", NO_ENV_FILES
             ), mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
                 voice_app.paths, "OUT_DIR", base / "out"
+            ), mock.patch.object(
+                voice_app.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                voice_app.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(
+                voice_app.paths, "ARCHIVE_DIR", base / "archive"
+            ), mock.patch.object(
+                voice_app.paths, "SKILLS_DIR", base / "skills"
             ):
                 os.environ.pop(llm_module.KEY_ENV, None)
                 app = server.app()  # 缺 key：组合根不 raise
@@ -548,6 +588,10 @@ class CompositionRootTests(unittest.TestCase):
                 with self.assertRaises(LLMError):
                     app.chat(text="你好", web=False, speak=False)  # 失败只在首次对话
                 self.assertEqual(list(app.store.active_dir.glob("*.json")), [])  # rollback
+                # A5：对话路径会读编译前缀 → 晋升库已在同一临时 SQLite 上打开连接，
+                # 测试收尾要关掉（Windows 上未关闭会锁住临时目录）。
+                app.promotion().close()
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 
 if __name__ == "__main__":

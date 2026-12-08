@@ -10,9 +10,11 @@ import json
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import Callable
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -21,32 +23,110 @@ OUT.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(ROOT))
 
+import events  # noqa: E402
 import paths  # noqa: E402
+import promote  # noqa: E402
+import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
-from llm import DeepSeekError  # noqa: E402
+from llm import DeepSeekError, load_env  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
+from recall import RecallToolExecutor, recall_mode  # noqa: E402
+from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
 from turn_scorer import SmartTurnProcess  # noqa: E402
-from voxdesk_tts import make_engine  # noqa: E402
+from voxdesk_tts import (  # noqa: E402
+    FallbackTTSEngine,
+    GSVSupervisor,
+    TTSConfig,
+    load_config,
+    make_engine,
+)
 
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 128 * 1024
+
+_TRUE_STRINGS = frozenset({"1", "true", "yes"})
+_FALSE_STRINGS = frozenset({"0", "false", "no"})
+
+
+def _as_bool(value: object, default: bool) -> bool:
+    """把 JSON 值/查询参数显式解析为布尔（S1，旧 API.md §8 #3）。
+
+    JSON 布尔照用；字符串 ``true/false/0/1/yes/no`` 大小写不敏感；数字
+    0/1 对应假/真；缺失（None）与未知值一律返回 ``default``——不抛 400，
+    保持既有宽进兼容。
+
+    **与 `tts/config.py` 的 bool 解析有意不统一**：这里是 HTTP 入参的宽进口径
+    （未知值回落默认、不报错，保持既有 API 兼容），TTS 配置是启动期配置、坏值
+    必须 fail-fast（非法 bool 抛 ValueError 并带字段名）。两个域的错误策略不同，
+    共用一个解析器只会把启动期校验和 HTTP 兼容混在一起。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_STRINGS:
+            return True
+        if text in _FALSE_STRINGS:
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+    return default
+
 
 APP: voice_app.VoiceApp | None = None
 _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
 
 
-def app() -> voice_app.VoiceApp:
+def _build_tts_engine(config: TTSConfig):
+    """按配置造 TTS 引擎；`http` 默认包降级到 SAPI（B3 降级入口）。
+
+    primary 恒为配置选中的引擎。`engine == "http"` 且 `fallback_enabled`
+    （默认 True）时用 `FallbackTTSEngine` 包一个 sapi 备用引擎：GSV 挂掉/未就绪
+    时声音不断。用户尚未提供参考音频（`engine_ready()` 为 False，M1 现状）时
+    包装器**初始即降级**——首个 synth 直接走 SAPI，不干等 HTTP 超时。
+    piper/sapi 引擎不做包装（它们进程内就绪，失败即失败）。
+    """
+    primary = make_engine(config.engine, config=config, warmup=False)
+    if config.engine != "http" or not config.fallback_enabled:
+        return primary
+    fallback = make_engine("sapi", config=config, warmup=False)
+    if config.engine_ready():
+        return FallbackTTSEngine(primary, fallback)
+    return FallbackTTSEngine(
+        primary,
+        fallback,
+        degraded=True,
+        fallback_reason="缺少参考音频或逐字稿（用户未配置），已回落到系统音色",
+    )
+
+
+def app(
+    config: TTSConfig | None = None,
+    *,
+    supervisor: object | None = None,
+) -> voice_app.VoiceApp:
     """**唯一组合根**（ADR-0012，ticket 05 contract）：构造全部 adapter 并
     经 seam 注入编排；voice_app 不再 import/构造任何具体模型类，未注入
     只会落到 Null（fail-fast ProviderNotConfigured）。换模型只动这里。
 
-    TTS：make_engine(warmup=False) 构造不加载模型，加载发生在 main() 的
-    warmup() 首次 synth；引擎非线程安全，串行化由 voice_app 的 _tts_lock 负责。
+    TTS（B2/B3）：引擎由 `data/tts_config.json` 选择（默认 http = GSV 参考音色，
+    可配 piper/sapi；见 `voxdesk_tts.config`）。`make_engine(warmup=False)` 构造
+    不加载模型，加载发生在 main() 的 warmup() 首次 synth；引擎非线程安全，
+    串行化由 voice_app 的 _tts_lock 负责。`http` 默认经 `FallbackTTSEngine`
+    包一层 SAPI 降级（`fallback_enabled=false` 可关）；`supervisor`（可选，B3
+    托管器）注入 VoiceApp 只用于 `/api/health` 的 `tts_service` 只读状态。
+    `config`（可选）由 `main()` 的准备阶段传入，避免重复读配置/重复解析。
     ASR（ticket 03）：SherpaASR 构造同样不加载模型——底层 StreamingASR 在
     首次 transcribe/load() 才懒构造（保持原懒加载时序）；缺模型时
     app()/health 不报错（asr_loaded=False），加载失败只在 warmup/首次识别。
@@ -57,22 +137,235 @@ def app() -> voice_app.VoiceApp:
     对话。≤3 轮工具循环在共享实现 providers.run_tool_loop（写一次），
     adapter 只做单轮 transport。
     SearchTools（ToolExecutor adapter）构造不发网络请求。
+    事件库（A1）：构造 `EventStore` 并在这里做一次遗留 JSON 会话回填
+    （`migrate_legacy_store` 幂等，失败只打印警告、不阻塞启动），然后注入
+    `VoiceApp`——事件是聊天的旁路，组合根负责开库与 day-zero 迁移。
+    晋升与版本（A4）：构造 `PromotionStore(event_store.db_path)`，与事件日志
+    **同一个 SQLite 文件**（ADR-0001），注入 `VoiceApp`；归档边界由本文件的
+    archive 路由触发晋升，上下文 80% 边界由 `VoiceApp.chat` 触发。
+    回忆（A6）：`VOXDESK_RECALL_MODE` 决定检索怎么用——`tool`（默认）用
+    `RecallToolExecutor` 在 `SearchTools` 上组合出 `recall(query)` 工具再注入；
+    `inject` 不挂工具、由 `VoiceApp` 每轮注入；`off` 两者都不做。工具模式与
+    `VoiceApp` 共用同一个 `EventStore` 实例（读侧投影一致）；读配置前先
+    `load_env()`，让 `.env` 里的 `VOXDESK_RECALL_MODE` 生效。
+    技能（A7）：构造**一个** `SkillStore()`（默认 `paths.SKILLS_DIR`，gitignored
+    用户内容；构造不扫描不写盘），注入 `VoiceApp`（`skills=`，`_system_prefix`
+    用它的 `index_lines()` 让技能索引常驻编译前缀），并把它包进工具链
+    `SkillsToolExecutor(RecallToolExecutor(SearchTools, event_store), skill_store)`
+    ——`read_skill` 工具按需取正文；索引与正文共用同一 store，口径一致。
+    工具可用性边界（code-review 修复）：组合根只表达**一条全量工具链**；
+    `voice_app._answer` 每轮按 web 开关取 `providers.filter_tools_for_web`
+    过滤视图——web=False 只隐藏联网工具（web_search/web_fetch），本地
+    recall/read_skill 恒在（M1 验收 3 / A7 要求关掉联网后本地能力仍可用）。
     """
     global APP
     if APP is None:
-        engine = make_engine("piper", model=paths.PIPER_MODEL, warmup=False)
+        load_env()  # 配置统一从 .env 进环境（A6 起也承载 VOXDESK_RECALL_MODE）
+        event_store = events.EventStore()
+        try:
+            migrated = event_store.migrate_legacy_store()
+            if migrated["appended"] or migrated["existing"] or migrated["errors"]:
+                print(
+                    f"[events] 遗留会话回填：{migrated['files']} 文件 / "
+                    f"{migrated['messages']} 消息，新增事件 {migrated['appended']}，"
+                    f"已存在 {migrated['existing']}，跳过 {len(migrated['errors'])} 项",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不阻塞启动
+            print(
+                f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        if config is None:
+            config = load_config(paths.TTS_CONFIG)
+        engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
+        mode = recall_mode()
+        skill_store = SkillStore()  # A7：索引常驻 + read_skill 按需取正文
         tools = SearchTools()
+        if mode == "tool":
+            tools = RecallToolExecutor(tools, event_store)  # 与 A1 事件库同一实例
+        # 顺序：search（+ recall）→ skill；read_skill 始终挂（与 recall 开关无关）。
+        tools = SkillsToolExecutor(tools, skill_store)
+        promotion = promote.PromotionStore(event_store.db_path)  # 与事件库同一 SQLite 文件
         def make_vad():
             from voxdesk_audio.vad import SileroVAD
             return SileroVAD(paths.VAD_MODEL)
         turns = TurnManager(asr, vad_factory=make_vad, scorer_factory=SmartTurnProcess)
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
-            turn_manager=turns,
+            turn_manager=turns, event_store=event_store, tts_service=supervisor,
+            recall_mode=mode, promotion=promotion, skills=skill_store,
         )
     return APP
+
+
+@dataclass
+class PrepareResult:
+    """`main()` 准备阶段的产物（B3）：main 消费，测试只读。
+
+    `warmup` 是 `voice_app.warmup()` 的 dict（整体异常时可为 None）；
+    `warnings` 是「不阻塞启动但要说清楚」的降级原因，main 逐条打印。
+    """
+
+    app: voice_app.VoiceApp
+    config: TTSConfig
+    supervisor: object | None = None
+    warmup: dict | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _default_app_factory(
+    config: TTSConfig, supervisor: object | None
+) -> voice_app.VoiceApp:
+    return app(config=config, supervisor=supervisor)
+
+
+def _degrade_tts_engine(engine: object, reason: str) -> bool:
+    """把降级包装（`FallbackTTSEngine`）切到 fallback；裸引擎返回 False。"""
+    degrade = getattr(engine, "degrade", None)
+    if not callable(degrade):
+        return False
+    try:
+        degrade(reason)
+    except Exception:  # noqa: BLE001 - 降级失败只影响音色，不阻塞启动
+        return False
+    return True
+
+
+def prepare(
+    *,
+    config: TTSConfig | None = None,
+    supervisor_factory: Callable[[TTSConfig], object] | None = None,
+    app_factory: Callable[[TTSConfig, object | None], voice_app.VoiceApp] | None = None,
+) -> PrepareResult:
+    """B3 启动准备阶段：托管 GSV → 组合根 → 预热；失败只降级/告警，绝不阻塞。
+
+    顺序有意如此：先拉起 GSV 再 warmup，预热那次 synth 才能直接命中 GSV
+    （首句不慢）；GSV 拉不起来也不影响后面构造 app 与 Web 启动——降级包装
+    切到 SAPI，对话/播报照常（票面验收）。
+
+    托管条件：`engine == "http"` 且 `gsv_autostart`。`engine_ready()` 为 False
+    （用户尚未提供参考音频的现状）时**不拉起** GSV：`GSVSupervisor.start()`
+    自己判 `disabled`，不探端口、不 spawn、不干等冷启动。
+
+    `config` / `supervisor_factory` / `app_factory` 只给测试注入；生产走默认。
+    """
+    paths.ensure_dirs()
+    cfg = config if config is not None else load_config(paths.TTS_CONFIG)
+    warnings: list[str] = []
+    supervisor: object | None = None
+    supervisor_failure: str | None = None
+
+    if cfg.engine == "http" and cfg.gsv_autostart:
+        factory = supervisor_factory or GSVSupervisor
+        state = "failed"
+        try:
+            supervisor = factory(cfg)
+            state = supervisor.start()
+        except Exception as exc:  # noqa: BLE001 - 托管异常不阻塞启动
+            supervisor_failure = f"GSV 托管器异常（{type(exc).__name__}: {exc}）"
+            warnings.append(supervisor_failure)
+            if supervisor is not None:
+                try:
+                    supervisor.stop()  # 收拾可能已半启动的进程
+                except Exception:  # noqa: BLE001 - 尽力而为
+                    pass
+            supervisor = None
+        if state == "failed":
+            if supervisor_failure is None:
+                status = supervisor.status() if supervisor is not None else {}
+                supervisor_failure = (
+                    f"GSV 托管失败（{status.get('last_error') or '未知原因'}）"
+                )
+            warnings.append(f"{supervisor_failure}，TTS 将回落系统音色")
+        elif state == "disabled" and supervisor is not None:
+            status = supervisor.status()
+            warnings.append(f"GSV 未启动：{status.get('last_error') or '配置未就绪'}")
+    elif cfg.engine == "http":
+        warnings.append(
+            "gsv_autostart=false：不托管 GSV 进程（使用已在运行的外部服务）"
+        )
+
+    builder = app_factory or _default_app_factory
+    app_obj = builder(cfg, supervisor)
+    engine = app_obj.tts()
+    if supervisor_failure is not None:
+        if _degrade_tts_engine(engine, supervisor_failure):
+            warnings.append("TTS 已切换为系统音色（SAPI），对话照常")
+        else:
+            warnings.append(
+                "当前 TTS 未启用降级包装（fallback_enabled=false），"
+                "GSV 不可用时将无声"
+            )
+
+    warmup: dict | None = None
+    degraded_before_warmup = bool(getattr(engine, "degraded", False))
+    try:
+        warmup = app_obj.warmup()
+    except Exception as exc:  # noqa: BLE001 - 预热失败不阻塞 Web 启动
+        warnings.append(f"预热失败（不阻塞启动）：{type(exc).__name__}: {exc}")
+        _degrade_tts_engine(engine, f"TTS 预热失败：{type(exc).__name__}: {exc}")
+    else:
+        if warmup.get("tts_error"):
+            warnings.append(f"TTS 预热失败（不阻塞启动）：{warmup['tts_error']}")
+            _degrade_tts_engine(engine, f"TTS 预热失败：{warmup['tts_error']}")
+        if warmup.get("asr_error"):
+            warnings.append(f"ASR 预热失败（不阻塞启动）：{warmup['asr_error']}")
+        # 降级包装可能在预热 synth 里**内部**切了 fallback（fallback 成功 →
+        # warmup 不抛、tts_error 为空），这里把状态变化补成显式告警。
+        if not degraded_before_warmup and bool(getattr(engine, "degraded", False)):
+            reason = getattr(engine, "fallback_reason", None) or "未知原因"
+            warnings.append(f"TTS 主引擎预热失败，已降级到系统音色：{reason}")
+
+    try:
+        timbre.warmup(paths.OUT_DIR / "_warm.wav")
+    except Exception as exc:  # noqa: BLE001 - 音色是旁路，预热失败不影响聊天
+        warnings.append(f"音色预热失败（不阻塞启动）：{type(exc).__name__}: {exc}")
+
+    return PrepareResult(
+        app=app_obj,
+        config=cfg,
+        supervisor=supervisor,
+        warmup=warmup,
+        warnings=warnings,
+    )
+
+
+def archive_boundary_promote(application: voice_app.VoiceApp, conversation_id: str) -> dict | None:
+    """归档边界晋升（A4，ADR-0002）：**失败只告警，归档响应不受影响**。
+
+    归档成功后调用 `PromotionStore.promote(reason="archive")`；边界会话 mode
+    从已归档会话读取（Persona 修订落到对应 Persona 卡，Policy 全局）。
+    返回晋升结果（changed 时打印一行日志），任何异常都不抛给 HTTP 层。
+    """
+    try:
+        mode = "general"
+        try:
+            mode = application.store.get(conversation_id, archived=True).get("mode") or "general"
+        except Exception:  # noqa: BLE001 - 读不到 mode 就按默认 general
+            pass
+        result = application.promotion().promote(
+            "archive",
+            conversation_id=conversation_id,
+            store=application.events(),
+            llm=application.llm(),
+            mode=mode,
+        )
+        if isinstance(result, dict) and result.get("changed"):
+            print(
+                f"[promote] 归档边界晋升：版本 {result.get('version_id')}"
+                f"（{conversation_id}）",
+                flush=True,
+            )
+        return result
+    except Exception as exc:  # noqa: BLE001 - 晋升是旁路，不能让归档失败
+        print(
+            f"[promote] 归档边界晋升失败（不影响归档）：{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        return None
 
 
 def register_wav(name: str) -> None:
@@ -81,6 +374,26 @@ def register_wav(name: str) -> None:
         while len(_wavs) > 20:
             old = next(iter(_wavs))
             _wavs.pop(old).unlink(missing_ok=True)
+
+
+def _static_target(relative: str) -> Path | None:
+    """把 `/static/` 后的相对路径解析为 STATIC 内的真实文件路径（S1）。
+
+    先解百分号编码，再拼接并 ``resolve()`` 规范化——展开 ``..``、Windows
+    反斜杠、盘符/绝对路径与符号链接——最后必须仍在 STATIC 内；越界一律
+    返回 None，由调用方回与未知路径相同的 404（不泄漏文件存在性、不回显
+    路径）。
+    """
+    try:
+        decoded = unquote(relative)
+        if "\x00" in decoded:
+            return None
+        target = (STATIC / decoded).resolve()
+        if not target.is_relative_to(STATIC.resolve()):
+            return None
+        return target
+    except (OSError, ValueError):
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -101,12 +414,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path == "/api/health":
             self._json(app().status())
+        elif path == "/api/versions":
+            promotion = app().promotion()
+            self._json({
+                "versions": promotion.list_versions(),
+                "current_version_id": promotion.current_state()["current_version_id"],
+            })
+        elif path.startswith("/api/versions/"):
+            self._version_get(path)
+        elif path == "/api/current":
+            self._json(app().promotion().current_state())
         elif path == "/api/chats":
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             self._json(app().store.list(archived=archived))
         elif path.startswith("/api/chats/"):
             chat_id = path.rsplit("/", 1)[-1]
-            archived = str(query.get("archived", ["0"])[0]) in ("1", "true", "yes")
+            archived = _as_bool(query.get("archived", ["0"])[0], False)
             try:
                 self._json(app().store.get(chat_id, archived=archived))
             except StoreError as exc:
@@ -129,7 +452,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
         elif path.startswith("/static/"):
-            target = STATIC / path[len("/static/"):]
+            target = _static_target(path[len("/static/"):])
+            if target is None or not target.is_file():
+                # 越界、缺失与目录统一 404：不泄漏存在性、不回显路径（S1）
+                self._json({"error": "not found"}, 404)
+                return
             ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
             self._file(target, ctype)
         elif path in ("/app.css", "/app.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
@@ -164,6 +491,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chat":
                 self._chat_post()
                 return
+            if path == "/api/signals":
+                self._signals_post()
+                return
+            if path == "/api/versions/rollback":
+                self._rollback_post()
+                return
+            if path.startswith("/api/policies/") and path.endswith("/toggle"):
+                self._policy_toggle_post(path)
+                return
             if path == "/api/ocr":
                 import ocr as _ocr
                 self._json({"error": "not_implemented", **_ocr.contract()}, 501)
@@ -179,7 +515,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/chats/") and path.endswith("/archive"):
                 chat_id = path.split("/")[3]
-                self._json(app().store.archive(chat_id))
+                result = app().store.archive(chat_id)
+                archive_boundary_promote(app(), chat_id)  # A4：失败不影响归档响应
+                self._json(result)
                 return
             if path.startswith("/api/chats/") and path.endswith("/restore"):
                 chat_id = path.split("/")[3]
@@ -188,6 +526,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
         except TurnError as exc:
             self._json({"error": str(exc), "type": "TurnError"}, exc.status)
+        except promote.PromotionError as exc:
+            # 用户操作错误契约：未知版本/Policy、无版本可回退 → 404；
+            # 其余（参数形状）→ 400。沿用既有 400/404 风格。
+            self._json(
+                {"error": str(exc), "type": type(exc).__name__},
+                int(getattr(exc, "status", 400) or 400),
+            )
         except StoreError as exc:
             self._error(exc)
         except (DeepSeekError, LLMError) as exc:
@@ -280,20 +625,29 @@ class Handler(BaseHTTPRequestHandler):
             trace = app().turns.get(str(body["turn_id"])).claim()
             body["text"] = trace["text"]
             body["source"] = "mic"
+        # 重新生成（C，design §事件与候选）：`regenerate_index` 是 store messages
+        # 里被顶掉的 assistant 下标；给定时**就地替换**、不追加 user。提问取自
+        # 该回答前一条 user 消息，所以 text 可空（前端仍会带上）。
+        regenerate_index = body.get("regenerate_index")
+        if regenerate_index is not None and (
+            isinstance(regenerate_index, bool) or not isinstance(regenerate_index, int)
+        ):
+            raise ValueError("regenerate_index 必须是整数")
         text = str(body.get("text") or "").strip()
-        if not text:
+        if not text and regenerate_index is None:
             self._json({"error": "text 为空"}, 400)
             return
         result = app().chat(
             conversation_id=str(body.get("conversation_id") or ""),
             text=text,
             mode=str(body.get("mode") or "general"),
-            speak=bool(body.get("speak", True)),
-            web=bool(body.get("web", True)),
+            speak=_as_bool(body.get("speak"), True),
+            web=_as_bool(body.get("web"), True),
             source=str(body.get("source") or "text"),
             asr_ms=float(body.get("asr_ms") or 0),
             turn_trace=trace,
-            track_playback=bool(body.get("track_playback", False)),
+            track_playback=_as_bool(body.get("track_playback"), False),
+            regenerate_index=regenerate_index,
         )
         name = result.get("audio")
         if name:
@@ -307,6 +661,68 @@ class Handler(BaseHTTPRequestHandler):
                 result["timbre"] = None
                 result["timbre_error"] = f"{type(exc).__name__}: {exc}"
         self._json(result)
+
+    def _signals_post(self) -> None:
+        """尾注信号（A2）：校验后写成 A1 `signal` 事件，响应 additive。
+
+        输入形状：{signal_type, conversation_id, response_index|response_id,
+        facets?, text?}。校验错误 400（ValueError），会话/回答定位失败 404
+        （StoreError 的 ChatNotFound）——沿用既有路由的 400/404 契约。
+        事件库经 `app().events()` 取组合根注入的实例，不新建全局连接。
+        """
+        body = self._read_json()
+        result = signals.record_signal(
+            app().events(),
+            app().store,
+            signal_type=body.get("signal_type"),
+            conversation_id=body.get("conversation_id"),
+            facets=body.get("facets", ()),
+            text=body.get("text", ""),
+            response_index=body.get("response_index"),
+            response_id=body.get("response_id"),
+        )
+        self._json({"ok": True, **result})
+
+    def _version_get(self, path: str) -> None:
+        """`GET /api/versions/<id>`：版本详情（snapshot/diff）；未知/非法 id → 404。"""
+        raw = path[len("/api/versions/"):]
+        if not raw.isdigit():
+            self._json({"error": "not found"}, 404)
+            return
+        try:
+            self._json(app().promotion().get_version(int(raw)))
+        except promote.PromotionError as exc:
+            self._json(
+                {"error": str(exc), "type": type(exc).__name__},
+                int(getattr(exc, "status", 404) or 404),
+            )
+
+    def _rollback_post(self) -> None:
+        """`POST /api/versions/rollback`：**只有用户**能发起的回退（ADR-0002）。
+
+        body `{"version_id": int|null}`；null = 回退到当前版本的上一版。回退
+        总是追加一个新版本（reason=user_rollback），不就地改写历史。
+        """
+        body = self._read_json()
+        version_id = body.get("version_id")
+        if version_id is not None and (
+            isinstance(version_id, bool) or not isinstance(version_id, int)
+        ):
+            raise ValueError("version_id 必须是整数或 null")
+        self._json(app().promotion().rollback(version_id))
+
+    def _policy_toggle_post(self, path: str) -> None:
+        """`POST /api/policies/<id>/toggle`：单条 Policy 停用/启用。
+
+        `enabled` 必须是 JSON 布尔（显式 bool 校验，不做 `bool("false")` 强转，
+        S1 口径）；未知 Policy 404。
+        """
+        policy_id = unquote(path[len("/api/policies/"):-len("/toggle")])
+        body = self._read_json()
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled 必须是布尔值")
+        self._json({"ok": True, **app().promotion().set_policy_enabled(policy_id, enabled)})
 
     def _timbre_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -367,19 +783,39 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8800)
     args = ap.parse_args()
 
-    paths.ensure_dirs()
-    print("预热 ASR / TTS 模型…", flush=True)
+    print("准备 TTS 运行时并预热模型…", flush=True)
     t0 = time.perf_counter()
-    warm = app().warmup()
-    print(
-        f"模型就绪：ASR {warm['asr_ms']}ms · TTS {warm['tts_ms']}ms · 总 {(time.perf_counter()-t0)*1000:.0f}ms",
-        flush=True,
-    )
-    # 预热音色分析，避免第一次 /voice 的 timbre 多出 ~80ms
-    timbre.warmup(paths.OUT_DIR / "_warm.wav")
+    prepared = prepare()  # 托管 GSV + 组合根 + 预热；失败只降级/告警，不抛
+    for warning in prepared.warnings:
+        print(f"[startup] {warning}", flush=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    warm = prepared.warmup or {}
+    if not warm or warm.get("asr_error") or warm.get("tts_error"):
+        print(
+            f"预热未完成（不阻塞启动，详见 [startup] 警告）· 总 {elapsed_ms:.0f}ms",
+            flush=True,
+        )
+    else:
+        print(
+            f"模型就绪：ASR {warm['asr_ms']}ms · TTS {warm['tts_ms']}ms · "
+            f"总 {elapsed_ms:.0f}ms",
+            flush=True,
+        )
     print(f"就绪：http://{args.host}:{args.port}", flush=True)
     ThreadingHTTPServer.daemon_threads = True
-    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    try:
+        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    finally:
+        # 退出清理：显式停托管器（atexit 是兜底），不让 GSV 子进程残留。
+        supervisor = prepared.supervisor
+        if supervisor is not None:
+            try:
+                supervisor.stop()
+            except Exception as exc:  # noqa: BLE001 - 退出清理不再抛
+                print(
+                    f"[startup] 停止 GSV 托管器失败：{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
     return 0
 
 

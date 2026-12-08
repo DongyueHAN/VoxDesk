@@ -40,7 +40,8 @@ from providers import NullTTS, ProviderNotConfigured  # noqa: E402
 class FakeTTS:
     """跨 seam 的 fake adapter：满足 `TTSEngine`（signature/voices/synth）。
 
-    - synth 写**真 WAV**（22.05kHz 单声道 PCM16 静音 0.1s），记录调用；
+    - synth 写**真 WAV**（24kHz 单声道 PCM16 静音 0.1s；采样率由引擎自报，
+      不钉 22050——GSV v5 的采样率与 Piper 不同），记录调用；
     - signature 是 property，记录读取次数（缓存键行为可断言）；
     - synth 内 sleep + 进出标记，检测调用方是否串行化（_tts_lock 不变式）。
     """
@@ -74,8 +75,8 @@ class FakeTTS:
             with wave.open(str(out), "wb") as wav_file:
                 wav_file.setnchannels(1)
                 wav_file.setsampwidth(2)
-                wav_file.setframerate(22050)
-                wav_file.writeframes(b"\x00\x00" * 2205)  # 0.1s 静音
+                wav_file.setframerate(24000)
+                wav_file.writeframes(b"\x00\x00" * 2400)  # 0.1s 静音
         finally:
             self._in_synth = False
 
@@ -110,11 +111,13 @@ class SynthThroughSeamTests(SeamCase):
         self.assertEqual(path.parent, self.out)
         self.assertTrue(path.exists())
         self.assertGreaterEqual(ms, 0.0)
-        # WAV 边界：产物是合法 WAV 文件（服务端只返回路径，不播放）
+        # WAV 边界：产物是合法 WAV 文件（服务端只返回路径，不播放）。
+        # 契约放宽（B1，用户批准）：采样率由引擎自报，下游只校验"有效可播放"，
+        # 不钉 22050（Piper）——GSV v5 自报的采样率不同。
         with wave.open(str(path), "rb") as wav_file:
             self.assertEqual(wav_file.getnchannels(), 1)
             self.assertEqual(wav_file.getsampwidth(), 2)
-            self.assertEqual(wav_file.getframerate(), 22050)
+            self.assertGreater(wav_file.getframerate(), 0)
             self.assertGreater(wav_file.getnframes(), 0)
 
     def test_injected_engine_used_and_no_concrete_piper_import(self) -> None:
@@ -206,20 +209,40 @@ class NullAndModuleSetterTests(unittest.TestCase):
 
 
 class CompositionRootTests(unittest.TestCase):
-    """组合根契约：构造 adapter 不加载模型（保持原懒加载时序）。"""
+    """组合根契约：构造 adapter 不加载模型；引擎由配置选择（B2 契约变更）。
 
-    def test_app_injects_engine_constructed_without_eager_load(self) -> None:
+    B2 前这里钉死 `make_engine("piper", model=PIPER_MODEL, warmup=False)`；
+    现在引擎选择来自 `TTSConfig`（默认 http=GSV 参考音色），组合根把整份配置
+    交给 `make_engine`，仍保持 warmup=False 的"构造不加载模型"时序。
+    B3 起 http 引擎默认包 `FallbackTTSEngine` 并额外按同一工厂造 sapi 备用引擎
+    （缺参考音频时包装器初始降级）——这是计划内的组合根契约变更。
+    """
+
+    def test_app_constructs_engine_from_config(self) -> None:
         import server
+        from voxdesk_tts import FallbackTTSEngine, TTSConfig
 
         fake = FakeTTS()
-        with mock.patch.object(server, "APP", None), mock.patch.object(
-            server, "make_engine", return_value=fake
-        ) as factory:
-            app = server.app()
-            factory.assert_called_once_with(
-                "piper", model=server.paths.PIPER_MODEL, warmup=False
-            )
-            self.assertIs(app.tts(), fake)
+        cfg = TTSConfig(engine="http")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with mock.patch.object(server, "APP", None), mock.patch.object(
+                server, "load_config", return_value=cfg
+            ), mock.patch.object(
+                server, "make_engine", return_value=fake
+            ) as factory, mock.patch.object(
+                server.paths, "EVENTS_DB", base / "events.db"
+            ), mock.patch.object(
+                server.paths, "CHATS_DIR", base / "chats"
+            ), mock.patch.object(server.paths, "ARCHIVE_DIR", base / "archive"):
+                app = server.app()
+                factory.assert_any_call(cfg.engine, config=cfg, warmup=False)
+                factory.assert_any_call("sapi", config=cfg, warmup=False)
+                engine = app.tts()
+                self.assertIsInstance(engine, FallbackTTSEngine)
+                self.assertIs(engine.primary, fake)
+                self.assertTrue(engine.degraded)  # 缺参考音频 → 初始降级（B3）
+                app.events().close()  # A1：组合根注入的事件库（临时路径）
 
 
 class LoadedStatusTests(unittest.TestCase):

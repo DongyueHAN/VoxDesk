@@ -12,7 +12,7 @@ GPT-SoVITS 自带一个 CPython 3.12 + torch 的独立运行时，与本仓的 3
 
 - 引擎接口不变：`signature`、`voices()`、`synth(text, out_path) -> None`。
 - 失败可降级：GPT-SoVITS 不可用时回落 SAPI，对话照常进行。
-- 参考音频与逐字稿由用户提供，路径进配置。
+- 参考音频与逐字稿由用户提供，路径进配置；素材要求与操作步骤见 `tts/README.md`「定制音色」（本 spec 只定契约）。
 
 ## User stories
 

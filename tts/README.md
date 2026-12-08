@@ -3,8 +3,10 @@
 TTS 切片的**决策与配置规范**：为什么这样设计、配置怎么生效。代码现状以源码为唯一
 事实依据，本文不复制代码结构。
 
-> 真 GSV 音色未验收：缺用户提供的参考音频 wav + 逐字稿；HTTP 契约与配置/权重路径由
-> `tests/test_http_engine.py`、`tests/test_tts_config.py` 用假服务钉住。
+> GSV v5 真机链路已验收（2026-12-08：托管启动、48kHz 单声道合法 WAV、退出无残留；
+> 参考音频为 7.07s mp3 + 逐字稿）。GSV **没有内置音色**，音色由参考音频决定——方法见
+> 下文「定制音色」。HTTP 契约与配置/权重路径由 `tests/test_http_engine.py`、
+> `tests/test_tts_config.py` 用假服务钉住。
 
 ## 配置：三个后端由 `data/tts_config.json` 选择
 
@@ -54,6 +56,40 @@ TTS 切片的**决策与配置规范**：为什么这样设计、配置怎么生
 
 托管 YAML 由 `TTSConfig.gsv_yaml_text()` 生成到 `data/gsv/tts_infer.yaml`——GSV
 服务端启动会重写它，所以必须留在 VoxDesk 可写目录，不能指向模型目录里的出厂 YAML。
+
+### `http`：定制音色（GPT-SoVITS 参考音频）
+
+GPT-SoVITS 是零样本克隆（zero-shot）引擎，**没有内置音色**：v5 必须提供 3–10 秒参考
+音频 + 逐字稿，音色、咬字与录音质感都来自这段参考音频。方法：
+
+1. **准备素材**（3–10 秒）：清晰人声，尽量无背景音乐、无多段拼接；格式 wav / mp3 /
+   flac / ogg（**m4a 不支持**），采样率与声道任意（服务端内部重采样），音量正常。
+2. **准备逐字稿**：参考音频里逐字说出的那句话。v5 硬性要求 `prompt_text` 非空；
+   不做逐字校验，但文本越接近越利于音色与发音迁移。
+3. **存放**：放仓根 `data/voice/`（`data/` gitignored，音色素材不入库），例如
+   `data/voice/my_voice.wav`。换音色请**换文件名**：GSV 的 prompt 缓存以参考音频
+   路径为键，同路径原地覆盖不会重载（重启托管服务同样可以强制重载）。
+4. **配置** `data/tts_config.json`（路径写绝对路径；其余键见上文）：
+
+   ```json
+   {
+     "engine": "http",
+     "ref_audio_path": "D:/VoxDesk/data/voice/my_voice.wav",
+     "prompt_text": "参考音频里逐字说出的那句话。"
+   }
+   ```
+
+5. **生效与验证**：重启 `server.py` → 主程序托管拉起 GSV（首启约 20–60s，占约
+   ~2.5GB 内存 / 1.7GB 显存）→ 查 `/api/health`：`tts_engine=http`、
+   `tts_degraded=false`、`tts_service.state=running`。首次合成较慢（含 CUDA graph
+   捕获，约 10–16s），热句约 2–6s；输出为 v5 的 48kHz 单声道 WAV。
+
+**没有现成参考音频时**：可用本地 Piper 先合成一段 3–10 秒中文，把合成文本当逐字稿，
+作为临时默认音色（`data/voice/reference.wav` 这类）；或直接用 `engine: piper` /
+`sapi` 系统音色。想要像某个角色/某个人的声音，只能靠对应的高质量参考音频。
+
+> 音色属于 TTS，不属于 Persona/Policy（「音色不是性格」）：想改**说话方式**走
+> Persona/Policy 的纠错流程；想改**声音**改这里的参考音频与后端配置。
 
 ## GSV 托管与降级契约（B3）
 
@@ -126,7 +162,8 @@ SAPI 与 Piper 的签名不同（`sapi|...` vs `piper|zh_CN-huayan-medium|...`�
 
 | 限制 | 影响 | 何时解决 |
 | --- | --- | --- |
-| Piper `zh_CN-huayan` 只有一个女声 | 无男声、无法换音色 | 找其他 voice 或接 CosyVoice（M6） |
+| GPT-SoVITS 无内置音色，必须提供 3–10 秒参考音频 + 逐字稿 | 音色完全由素材决定 | 持续（见「定制音色」；无素材时降级 SAPI / Piper） |
+| Piper `zh_CN-huayan` 只有一个女声 | 无男声、无法换音色 | 用 GSV 参考音色（见「定制音色」） |
 | 没有流式合成接口 | 单段最长 50 字，仍要等这一段合成完 | M6 接 CosyVoice 前 |
 | `stop()` 后不保留「已播到哪」 | 只能重播整段 | M2 接对话时不重要（一句话级别） |
 | Piper 是 GPL-3.0 | 开源分发需评估 | 换 CosyVoice（Apache-2.0）或 MeloTTS（MIT） |

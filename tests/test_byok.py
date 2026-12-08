@@ -41,6 +41,7 @@ import llm  # noqa: E402
 import promote  # noqa: E402
 import providers  # noqa: E402
 import server  # noqa: E402
+import signals  # noqa: E402
 import store  # noqa: E402
 import voice_app  # noqa: E402
 from providers import LLMError, Reply  # noqa: E402
@@ -205,6 +206,40 @@ class ByokFactory:
         return client
 
 
+class SequenceLLM:
+    """LLMProvider fake：第 n 次调用返回第 n 条文本，记录每次的消息。
+
+    用来证明**同一请求内的多次模型调用**（回答 / 情绪分类 / 晋升分类）都落在
+    同一个 provider 上：调用顺序即消息顺序。
+    """
+
+    def __init__(self, texts: list[str]) -> None:
+        self.calls: list[list[dict]] = []
+        self.texts = list(texts)
+
+    def complete(
+        self, messages, *, tools=None, max_rounds=3, max_tokens=900, temperature=0.7
+    ):
+        self.calls.append(messages)
+        index = min(len(self.calls) - 1, len(self.texts) - 1)
+        return Reply(text=self.texts[index], model="byok-model")
+
+
+class SequenceFactory:
+    """按 key 造一个 SequenceLLM；记录工厂调用次数（应为每请求一次）。"""
+
+    def __init__(self, texts: list[str]) -> None:
+        self.calls: list[str] = []
+        self.texts = list(texts)
+        self.built: list[SequenceLLM] = []
+
+    def __call__(self, key: str) -> SequenceLLM:
+        self.calls.append(key)
+        client = SequenceLLM(self.texts)
+        self.built.append(client)
+        return client
+
+
 class VoiceAppByokTests(unittest.TestCase):
     """编排面：per-request LLM 由工厂造，不改 `app.llm()` 状态。"""
 
@@ -237,6 +272,18 @@ class VoiceAppByokTests(unittest.TestCase):
         kwargs.setdefault("speak", False)
         return self.app.chat(**kwargs)
 
+    def new_app(self, factory) -> voice_app.VoiceApp:
+        """按给定 BYOK 工厂造一个独立 store 的 app（共用事件库/晋升库）。"""
+        base = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        app = voice_app.VoiceApp(
+            llm_provider=self.main_llm,
+            byok_llm_factory=factory,
+            event_store=self.event_store,
+            promotion=self.promotion,
+        )
+        app.store = store.ConversationStore(base / "chats", base / "archive")
+        return app
+
     def test_byok_key_uses_factory_llm_for_this_request_only(self) -> None:
         captured = io.StringIO()
         with contextlib.redirect_stdout(captured):
@@ -258,6 +305,55 @@ class VoiceAppByokTests(unittest.TestCase):
         self.assertEqual(self.factory.calls, ["key-one", "key-two"])
         self.assertIsNot(self.factory.built[0], self.factory.built[1])
         self.assertEqual(self.main_llm.calls, [])
+
+    def test_byok_request_uses_one_llm_for_answer_and_emotion(self) -> None:
+        """陪伴模式的情绪分类也走用户 key 的 LLM：工厂只造一次、两次调用同源。"""
+        factory = SequenceFactory(["BYOK 回答", "positive"])
+        app = self.new_app(factory)
+        result = app.chat(
+            text="你好", mode="companion", web=False, speak=False, byok_key=USER_KEY
+        )
+
+        self.assertEqual(factory.calls, [USER_KEY])
+        self.assertEqual(len(factory.built), 1)
+        self.assertEqual(result["reply"], "BYOK 回答")
+        self.assertEqual(result["emotion"], "positive")  # 分类回复来自 BYOK provider
+        # 回答 + 情绪分类：同一 provider 的两次调用；部署者 LLM 一次都没用。
+        self.assertEqual(len(factory.built[0].calls), 2)
+        self.assertEqual(self.main_llm.calls, [])
+
+    def test_byok_request_uses_one_llm_for_promotion_classification(self) -> None:
+        """晋升分类（隐式信号）也走用户 key 的 LLM，不碰部署者 key。"""
+        factory = SequenceFactory(["[]", "BYOK 回答"])
+        app = self.new_app(factory)
+        first = app.chat(text="你好", web=False, speak=False)
+        self.assertEqual(len(self.main_llm.calls), 1)
+        signals.record_signal(
+            self.event_store,
+            app.store,
+            signal_type="dislike",
+            conversation_id=first["conversation_id"],
+            facets=(),
+            text="别用列表",
+            response_index=1,  # 第一条 assistant 回答
+        )
+
+        result = app.chat(
+            conversation_id=first["conversation_id"],
+            text="再问一次",
+            web=False,
+            speak=False,
+            byok_key=USER_KEY,
+        )
+
+        self.assertEqual(factory.calls, [USER_KEY])
+        self.assertEqual(len(factory.built), 1)
+        byok_llm = factory.built[0]
+        self.assertEqual(len(byok_llm.calls), 2)  # 晋升分类 + 回答
+        classification = json.dumps(byok_llm.calls[0], ensure_ascii=False)
+        self.assertIn("【分类指令】", classification)  # 分类请求真的落到 BYOK provider
+        self.assertEqual(result["reply"], "BYOK 回答")
+        self.assertEqual(len(self.main_llm.calls), 1)  # 分类没走部署者 LLM
 
     def test_chat_without_byok_key_uses_main_llm_unchanged(self) -> None:
         result = self.chat()

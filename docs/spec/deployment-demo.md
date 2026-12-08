@@ -15,13 +15,14 @@ M1 后端能力齐全，但部署面为零：服务没有鉴权、没有限流�
 - **免费额度**：以 token 计（默认预算在 `data/deploy.json`，日界 00:00 Asia/Shanghai）；用量来自既有 usage 归一化（C2）本地累计；免费池请求超预算 → `402` + 提示填写自己的 key；BYOK 请求不计免费池。
 - **BYOK**：仅限条款允许中转的模板。DeepSeek：用户自有 key 经服务器**按请求**中转给厂商，内存透传、不落盘、不缓存；Anthropic 条款禁止中间化、OpenAI 需事前审批 → v1 不支持这两家 BYOK。前端只把 key `POST` 给登录后的服务端，禁止写入 localStorage/sessionStorage/URL/日志。
 - **审计**：JSONL 一行一请求（时间 / IP / 模板 / 模型 / usage / 是否 BYOK / 耗时），**不记正文与 key**；文件滚动上限。
-- **状态面板数据**：`/api/health` 已有 `tts_engine`/`tts_degraded`/`tts_service`；新增 additive `GET /api/deploy/status`（今日已用/剩余预算、限流窗口、BYOK 可用模板、是否启用演示模式）。
+- **状态面板数据**：`/api/health` 已有 `tts_engine`/`tts_degraded`/`tts_service`；新增 additive `GET /api/deploy/status`（今日已用/剩余预算、被限流次数与 BYOK 使用次数、限流窗口、BYOK 可用模板、是否启用演示模式）。
 - **默认关闭**：`data/deploy.json` 不存在时保持现状（本机单用户，不鉴权/不限流/不预算），避免影响本地开发。
 
-## 默认值（本轮实现落地）
+## 默认值（M2 落地）
 
 `data/deploy.json` 只需写 `password`（部署者线下分发），其余可省；仓根的
-`deploy.example.json` 是可直接改用的模板。文件**不存在**才关闭演示模式；
+`deploy.example.json` 是模板：复制后必须先把 `password` 改成你的演示口令
+（模板里留空，原样复制会启动即报错）。文件**不存在**才关闭演示模式；
 存在但 JSON 坏 / `password` 缺失或空 → 启动期报 `DeployConfigError`，不静默降级。
 
 | 配置项 | 默认值 | 说明 |

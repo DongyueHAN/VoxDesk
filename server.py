@@ -252,7 +252,7 @@ def _cookie_token(cookie_header: str | None, name: str) -> str | None:
 
 
 def _deploy_set_cookie(name: str, value: str, *, max_age: int) -> str:
-    """契约 §3 的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
+    """`docs/spec/deployment-demo.md`「方案」鉴权条的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
     return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
 
 
@@ -729,6 +729,9 @@ class Handler(BaseHTTPRequestHandler):
             if denial is not None:
                 self._json(denial.payload, denial.status, headers=denial.headers)
                 return
+        else:
+            # US4：BYOK 不扣免费池，但计入今日 BYOK 使用次数（通过额度检查后）。
+            state.note_byok_request()
         trace = None
         if body.get("turn_id"):
             if app().turns is None:
@@ -843,7 +846,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------- 部署路由
     def _deploy_login_post(self) -> None:
-        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（契约 §3）。
+        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（`docs/spec/deployment-demo.md`「方案」鉴权条）。
 
         body 坏/非对象仍走既有 `ValueError` → 400；口令错/缺失 → 401
         `DeployAuthError`。演示模式关闭时没有可校验口令，按错误口令处理。
@@ -894,17 +897,24 @@ class Handler(BaseHTTPRequestHandler):
         `POST /api/deploy/login` 的免鉴权在 `DeployState._check_auth` 里豁免，
         所以它仍然会进 D3 的限流。返回 True 表示拒绝响应已写好。
 
+        启动期 `main()` 对坏配置 fail-fast（返回 2）；启动之后配置文件仍可能被
+        改坏，请求期 `_deploy_state()` 抛 `DeployConfigError` 时在这里兜底成
+        既有 `{error, type}` 形状的 500，不让连接直接断掉。
+
         D3：通过门的 `/api/*` 请求在这里建立审计上下文（起点/ip，聊天字段后
         填）；被 401/429 拒绝的请求不建立，`_json` 因而不会写审计行。
         """
         self._audit_context = None  # 同一 handler 复用（keep-alive）时清残留
         if not path.startswith("/api/"):
             return False
-        state = _deploy_state()
+        try:
+            state = _deploy_state()
+        except deploy.DeployConfigError as exc:
+            self._json({"error": str(exc), "type": "DeployConfigError"}, 500)
+            return True
         denial = state.check_request(
             deploy.RequestInfo(
                 ip=self.client_address[0],
-                method=self.command,
                 path=path,
                 cookie_token=_cookie_token(
                     self.headers.get("Cookie"), state.cookie_name
@@ -939,11 +949,11 @@ class Handler(BaseHTTPRequestHandler):
             if name in fields:
                 context[name] = fields[name]
 
-    def _deploy_audit_finish(self, code: int) -> None:  # noqa: ARG002 - 状态码不落盘
+    def _deploy_audit_finish(self) -> None:
         """写一行审计（同一请求只写一次）；审计失败绝不冒泡影响响应。
 
-        契约 §4 只记 7 个字段：状态码/路径/query/Cookie/正文/错误文案一律
-        不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
+        `docs/spec/deployment-demo.md`「方案」审计条只记 7 个字段：状态码/路径/query/Cookie/正文/错误
+        文案一律不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
         """
         context = getattr(self, "_audit_context", None)
         if context is None or context.get("written"):
@@ -984,7 +994,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         # D3：审计先于写响应落盘——客户端一拿到响应，本请求的行已经写完
         # （避免"响应已发出但审计还在写"的竞态；无上下文则 no-op）。
-        self._deploy_audit_finish(code)
+        self._deploy_audit_finish()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -1009,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": f"{path.name} 不存在"}, 404)
             return
         data = path.read_bytes()
-        self._deploy_audit_finish(200)  # D3：`/api/wav/*` 成功也记一行（先于响应）
+        self._deploy_audit_finish()  # D3：`/api/wav/*` 成功也记一行（先于响应）
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

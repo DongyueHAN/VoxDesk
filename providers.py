@@ -806,7 +806,7 @@ class DeepSeekLLM:
 def build_byok_llm(api_key: str) -> LLMProvider:
     """BYOK 薄工厂：**仅 DeepSeek 模板**的用户 key per-request adapter。
 
-    契约（`docs/spec/deployment-demo.md`「BYOK」/ contracts.md §3）：
+    契约（`docs/spec/deployment-demo.md`「方案」BYOK 条）：
 
     - v1 只接受 DeepSeek（条款允许服务器中转；Anthropic/OpenAI 不支持）；
       调用方 `server._chat_post` 已按活动模板拦掉不支持的情形。

@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -20,6 +22,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -122,6 +125,42 @@ class DeployConfigTests(unittest.TestCase):
                     deploy.load_deploy_config(self.write(payload))
 
 
+class DeployExampleConfigTests(unittest.TestCase):
+    """仓根 `deploy.example.json`：不能带一个"能用"的公开口令。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def example_payload(self) -> dict:
+        return json.loads(
+            (ROOT / "deploy.example.json").read_text(encoding="utf-8-sig")
+        )
+
+    def write_copy(self, payload: dict) -> Path:
+        path = self.dir / "deploy.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_example_ships_empty_password_plus_a_note(self) -> None:
+        payload = self.example_payload()
+        self.assertEqual(payload["password"], "")
+        self.assertIn("_note", payload)
+        self.assertIn("password", payload["_note"])  # 说明改哪个字段
+
+    def test_example_copied_as_is_fails_fast(self) -> None:
+        with self.assertRaises(deploy.DeployConfigError):
+            deploy.load_deploy_config(self.write_copy(self.example_payload()))
+
+    def test_note_key_does_not_affect_parsing(self) -> None:
+        payload = self.example_payload()
+        payload["password"] = PASSWORD
+        config = deploy.load_deploy_config(self.write_copy(payload))
+        self.assertEqual(config.password, PASSWORD)
+        self.assertEqual(config.daily_token_budget, 200_000)
+
+
 class DeploySessionTests(unittest.TestCase):
     """口令会话：错误口令拒绝、伪造/过期 token 无效、登出即失效。"""
 
@@ -172,9 +211,7 @@ class DeployGateTests(unittest.TestCase):
     """`check_request`：限流（D3）→ 鉴权（D1）→ 额度（D2）的钩子链。"""
 
     def request_info(self, path: str, token: str | None = None) -> deploy.RequestInfo:
-        return deploy.RequestInfo(
-            ip="127.0.0.1", method="GET", path=path, cookie_token=token
-        )
+        return deploy.RequestInfo(ip="127.0.0.1", path=path, cookie_token=token)
 
     def test_unauthenticated_api_request_is_denied(self) -> None:
         state, _ = make_state()
@@ -221,7 +258,15 @@ class DeployStatusTests(unittest.TestCase):
     def test_disabled_status_is_null_shape(self) -> None:
         status = deploy.DeployState.disabled().status()
         self.assertFalse(status["enabled"])
-        for key in ("used_tokens", "budget_tokens", "remaining_tokens", "resets_at", "rate_limit"):
+        for key in (
+            "used_tokens",
+            "budget_tokens",
+            "remaining_tokens",
+            "resets_at",
+            "rate_limit",
+            "rate_limited_count",
+            "byok_requests_count",
+        ):
             with self.subTest(key=key):
                 self.assertIsNone(status[key])
         self.assertFalse(status["audit"]["enabled"])
@@ -236,6 +281,8 @@ class DeployStatusTests(unittest.TestCase):
             "budget_tokens",
             "remaining_tokens",
             "resets_at",
+            "rate_limited_count",
+            "byok_requests_count",
             "rate_limit",
             "byok_templates",
             "audit",
@@ -434,6 +481,8 @@ class DeployHttpTests(unittest.TestCase):
                 "budget_tokens",
                 "remaining_tokens",
                 "resets_at",
+                "rate_limited_count",
+                "byok_requests_count",
                 "rate_limit",
                 "byok_templates",
                 "audit",
@@ -509,10 +558,42 @@ class DeployHttpTests(unittest.TestCase):
         status, payload, _ = self.json_request("GET", "/api/deploy/status")
         self.assertEqual(status, 200)
         self.assertIs(payload["enabled"], False)
-        for key in ("used_tokens", "budget_tokens", "remaining_tokens", "resets_at", "rate_limit"):
+        for key in (
+            "used_tokens",
+            "budget_tokens",
+            "remaining_tokens",
+            "resets_at",
+            "rate_limit",
+            "rate_limited_count",
+            "byok_requests_count",
+        ):
             with self.subTest(key=key):
                 self.assertIsNone(payload[key])
         self.assertIs(payload["audit"]["enabled"], False)
+
+    def test_config_error_during_request_is_500_json(self) -> None:
+        """启动后配置变坏：请求期不能断连接，按既有 error/type 形状 500。
+
+        四个方法都不带 body：拒绝发生在读 body 之前，避免 Windows 上
+        "带未读请求体 + 立刻关闭" 的 RST 偶发（既有 HTTP 测试的已知环境问题）。
+        """
+        cases = (
+            ("GET", "/api/deploy/status"),
+            ("POST", "/api/chat"),
+            ("PATCH", "/api/chats/chat-1"),
+            ("DELETE", "/api/chats/chat-1"),
+        )
+        for method, path in cases:
+            with self.subTest(method=method):
+                with mock.patch.object(
+                    server,
+                    "_deploy_state",
+                    side_effect=deploy.DeployConfigError("部署配置在运行期变坏"),
+                ):
+                    status, payload, _ = self.json_request(method, path)
+                self.assertEqual(status, 500, payload)
+                self.assertEqual(payload["type"], "DeployConfigError")
+                self.assertIn("部署配置在运行期变坏", payload["error"])
 
 
 class DeployStateWiringTests(unittest.TestCase):
@@ -550,6 +631,22 @@ class DeployStateWiringTests(unittest.TestCase):
         self.assertTrue(state.enabled)
         self.assertEqual(state.config.password, PASSWORD)
         self.assertIsNotNone(state.login(PASSWORD))
+
+
+class DeployStartupFailFastTests(unittest.TestCase):
+    """启动期 fail-fast：坏配置让 `main()` 返回 2（不静默关闭鉴权）。"""
+
+    def test_main_returns_2_on_broken_deploy_config(self) -> None:
+        captured = io.StringIO()
+        with mock.patch.object(
+            server,
+            "_deploy_state",
+            side_effect=deploy.DeployConfigError("部署配置坏了"),
+        ), mock.patch.object(sys, "argv", ["server.py"]), contextlib.redirect_stdout(
+            captured
+        ):
+            self.assertEqual(server.main(), 2)
+        self.assertIn("部署配置错误", captured.getvalue())
 
 
 if __name__ == "__main__":

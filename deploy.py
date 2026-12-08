@@ -7,14 +7,18 @@
   启动期 fail-fast（不允许"配置写错就静默不鉴权"）。
 - 会话：`POST /api/deploy/login` 换 HttpOnly Cookie，内存表 + TTL（默认
   12 小时），重启清零；口令与 token 都用 `hmac.compare_digest` 比较。
-- 门：`check_request(info)` 按 **限流（D3）→ 鉴权（D1）→ 额度（D2）** 顺序
-  调用三个钩子，返回统一 `Denial` 或 None。D1 只实现鉴权；`_check_rate` /
-  `_check_quota` 是留给 D2/D3 的空钩子。
+- 门：`check_request(info)` 按 **限流（D3）→ 鉴权（D1）** 顺序调用钩子，返回
+  统一 `Denial` 或 None。**额度不在门链里**（D2 设计修正）：门在解析 body 之前
+  运行，看不到 `byok_key`，无法区分免费池与 BYOK；`server._chat_post` 在解析
+  body 之后调用公开方法 `quota_denial(byok=...)`。
 - 状态：`status()` 由 `_quota_status()`（D2）、`_rate_status()`（D3）、
-  `_audit_status()`（D3）拼装；D1 填契约 §3 的 null/disabled 形状。
-- 计量：`record_usage(usage, byok=...)` 在 D1 是空实现，D2 填。
+  `_audit_status()`（D3）拼装；D2 填额度四键。
+- 计量：`record_usage(usage, byok=...)` 由 server 在**成功的** `/api/chat` 后
+  调用，按归一化 token 累计免费池（BYOK 与演示模式关闭都不计）。
 
-D2/D3 只改各自钩子/状态函数体，不动本模块的会话与门形状，减少合并冲突。
+D3 只改限流钩子与审计状态/写入；额度（D2）是公开方法
+`quota_denial()` / `record_usage()`，由 server 在解析 body 后调用。门形状
+（`check_request(RequestInfo)`）保持不变，减少合并冲突。
 """
 
 from __future__ import annotations
@@ -138,15 +142,58 @@ def iso8601(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, SHANGHAI_TZ).isoformat(timespec="seconds")
 
 
+def _day_key(timestamp: float) -> str:
+    """epoch 秒 → Asia/Shanghai 的 `YYYY-MM-DD`（额度日界的键）。"""
+    return datetime.fromtimestamp(timestamp, SHANGHAI_TZ).strftime("%Y-%m-%d")
+
+
+def _next_reset_at(timestamp: float) -> float:
+    """epoch 秒 → **下一个** Asia/Shanghai 00:00 的 epoch 秒。"""
+    local = datetime.fromtimestamp(timestamp, SHANGHAI_TZ)
+    midnight = datetime(local.year, local.month, local.day, tzinfo=SHANGHAI_TZ)
+    return (midnight + timedelta(days=1)).timestamp()
+
+
+def _as_non_negative_int(value: object) -> int | None:
+    """值 → 非负 int；坏值返回 None（bool 不算数字，与 `usage.py` 同口径）。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
+def usage_tokens(usage: object) -> int:
+    """归一化 usage → 本次应计的 token 数；坏值/缺失按 0（不抛）。
+
+    `total_tokens` 有效时优先；否则 `prompt_tokens + completion_tokens`（各段
+    缺失/坏值按 0）。与契约 §3 的额度口径一致：都没有 → 不扣。
+    """
+    if not isinstance(usage, dict):
+        return 0
+    total = _as_non_negative_int(usage.get("total_tokens"))
+    if total is not None:
+        return total
+    prompt = _as_non_negative_int(usage.get("prompt_tokens")) or 0
+    completion = _as_non_negative_int(usage.get("completion_tokens")) or 0
+    return prompt + completion
+
+
 @dataclass(frozen=True)
 class RequestInfo:
-    """一次 `/api/*` 请求进入门时可见的事实（D2/D3 按需扩展）。"""
+    """一次 `/api/*` 请求**进入门时**可见的事实（D3 按需扩展）。
+
+    刻意**不含** `byok`：门在解析 body 之前运行，拿不到 `byok_key`；额度检查
+    由 `DeployState.quota_denial()` 在 `server._chat_post` 解析 body 后调用，
+    由调用方传 `byok`。
+    """
 
     ip: str = ""
     method: str = ""
     path: str = ""
     cookie_token: str | None = None
-    byok: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +233,9 @@ class DeployState:
         self._active_template = active_template
         self._sessions: dict[str, float] = {}
         self._lock = threading.Lock()
+        # 额度（D2）：免费池按 Asia/Shanghai 日界懒清零；单进程内存、重启清零。
+        self._used_tokens = 0
+        self._usage_day: str | None = None
 
     @classmethod
     def disabled(
@@ -266,10 +316,15 @@ class DeployState:
 
     # ---------------------------------------------------------------- 门
     def check_request(self, info: RequestInfo) -> Denial | None:
-        """依次跑限流（D3）→ 鉴权（D1）→ 额度（D2），首个拒绝即短路。"""
+        """依次跑限流（D3）→ 鉴权（D1），首个拒绝即短路。
+
+        **额度（D2）刻意不在本链里**：门在解析 HTTP body 之前运行，看不到
+        `byok_key`，无法判断 BYOK；额度检查由 `server._chat_post` 解析 body 后
+        调用 `quota_denial(byok=...)`。门只做与 body 无关的检查。
+        """
         if self._config is None:
             return None
-        for check in (self._check_rate, self._check_auth, self._check_quota):
+        for check in (self._check_rate, self._check_auth):
             denial = check(info)
             if denial is not None:
                 return denial
@@ -290,9 +345,39 @@ class DeployState:
             payload={"error": "需要演示口令登录", "type": "DeployAuthRequired"},
         )
 
-    def _check_quota(self, info: RequestInfo) -> Denial | None:  # noqa: ARG002 - D2 扩展缝
-        """D2 扩展缝：免费额度耗尽 → 402（BYOK 请求不查额度、不扣池）。恒放行。"""
-        return None
+    # ---------------------------------------------------------------- 额度
+    def quota_denial(self, byok: bool = False) -> Denial | None:
+        """免费池耗尽 → 402；BYOK 与演示模式关闭恒放行（契约 §3）。
+
+        由 `server._chat_post` 在**解析 body 之后**调用（门里看不到 byok_key）。
+        只读检查，不改用量；`used >= budget` 即拒绝（预算 0 立即拒绝）。
+        """
+        config = self._config
+        if config is None or byok:
+            return None
+        now = self._now()
+        with self._lock:
+            self._roll_day_locked(now)
+            used = self._used_tokens
+        if used < config.daily_token_budget:
+            return None
+        return Denial(
+            status=402,
+            payload={
+                "error": "今日免费额度已用完，请填写自己的 API key 继续",
+                "type": "DeployQuotaExceeded",
+                "budget_tokens": config.daily_token_budget,
+                "used_tokens": used,
+                "resets_at": iso8601(_next_reset_at(now)),
+            },
+        )
+
+    def _roll_day_locked(self, now: float) -> None:
+        """调用方必须持锁：跨过 Asia/Shanghai 日界时清零当日用量。"""
+        day = _day_key(now)
+        if day != self._usage_day:
+            self._usage_day = day
+            self._used_tokens = 0
 
     # -------------------------------------------------------------- 状态
     def status(self) -> dict:
@@ -317,12 +402,24 @@ class DeployState:
         }
 
     def _quota_status(self) -> dict:
-        """D2 扩展缝：已用/预算/剩余/日界。D1 返回契约 §3 的 null 形状。"""
+        """D2：已用/预算/剩余/下一日界（`remaining_tokens` 下限 0）。"""
+        config = self._config
+        if config is None:
+            return {
+                "used_tokens": None,
+                "budget_tokens": None,
+                "remaining_tokens": None,
+                "resets_at": None,
+            }
+        now = self._now()
+        with self._lock:
+            self._roll_day_locked(now)
+            used = self._used_tokens
         return {
-            "used_tokens": None,
-            "budget_tokens": None,
-            "remaining_tokens": None,
-            "resets_at": None,
+            "used_tokens": used,
+            "budget_tokens": config.daily_token_budget,
+            "remaining_tokens": max(0, config.daily_token_budget - used),
+            "resets_at": iso8601(_next_reset_at(now)),
         }
 
     def _rate_status(self) -> dict | None:
@@ -334,17 +431,43 @@ class DeployState:
         return {"enabled": False}
 
     def _byok_templates(self) -> list[str]:
-        """当前服务真的会接受 BYOK 的模板名（D1 按活动 LLM 模板只认 DeepSeek）。"""
+        """当前服务真的会接受 BYOK 的模板名（v1 只认 DeepSeek）。"""
+        name = self._active_template_name()
+        return [name] if name in BYOK_TEMPLATES else []
+
+    def supports_byok(self) -> bool:
+        """活动 LLM 模板是否在 `BYOK_TEMPLATES` 里（v1 仅 deepseek）。
+
+        `server._chat_post` 用它把「带 key 但模板不支持」变成 400
+        `DeployBYOKUnsupported`；模板配置坏/未注入一律 False（不 500）。
+        """
+        return self._active_template_name() in BYOK_TEMPLATES
+
+    def _active_template_name(self) -> str | None:
+        """活动模板名（模板对象取 `.name`）；未注入/读取失败 → None。"""
         if self._active_template is None:
-            return []
+            return None
         try:
             template = self._active_template()
         except Exception:  # noqa: BLE001 - 状态面不因模板配置坏而 500
-            return []
+            return None
         name = getattr(template, "name", template)
-        return [name] if isinstance(name, str) and name in BYOK_TEMPLATES else []
+        return name if isinstance(name, str) else None
 
     # -------------------------------------------------------------- 计量
-    def record_usage(self, usage: dict | None, *, byok: bool) -> None:  # noqa: ARG002 - D2 扩展缝
-        """D2 扩展缝：成功 `/api/chat` 的 usage 计入免费池（BYOK 不计）。空实现。"""
-        return None
+    def record_usage(self, usage: dict | None, *, byok: bool) -> None:
+        """成功 `/api/chat` 的归一化 usage 计入免费池；BYOK/禁用不计。
+
+        token 数按契约 §3：`total_tokens`，缺失则 `prompt_tokens +
+        completion_tokens`；缺失/坏值按 0（bool 不算数字），坏 usage 不抛。
+        跨日先懒清零；线程安全（复用会话锁）。
+        """
+        if self._config is None or byok:
+            return
+        tokens = usage_tokens(usage)
+        if tokens <= 0:
+            return
+        now = self._now()
+        with self._lock:
+            self._roll_day_locked(now)
+            self._used_tokens += tokens

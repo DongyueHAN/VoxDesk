@@ -32,7 +32,13 @@ import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError, active_template, load_env  # noqa: E402
-from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
+from providers import (  # noqa: E402
+    DeepSeekLLM,
+    LLMError,
+    SearchTools,
+    SherpaASR,
+    build_byok_llm,
+)
 from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 from store import StoreError  # noqa: E402
@@ -49,6 +55,8 @@ from voxdesk_tts import (  # noqa: E402
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 128 * 1024
+MAX_BYOK_KEY_CHARS = 512
+"""BYOK key 的长度上限（D2）：超长按 400 拒绝，不把巨型字符串带进上游。"""
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes"})
 _FALSE_STRINGS = frozenset({"0", "false", "no"})
@@ -202,6 +210,7 @@ def app(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, tts_service=supervisor,
             recall_mode=mode, promotion=promotion, skills=skill_store,
+            byok_llm_factory=build_byok_llm,
         )
     return APP
 
@@ -241,6 +250,24 @@ def _cookie_token(cookie_header: str | None, name: str) -> str | None:
 def _deploy_set_cookie(name: str, value: str, *, max_age: int) -> str:
     """契约 §3 的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
     return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+
+
+def _parse_byok_key(body: dict) -> str | None:
+    """从 `/api/chat` body 取 BYOK key（D2）：缺失/None → 无 key。
+
+    显式校验形状：非字符串 / 空串 / 超过 512 字符 → `ValueError`（server 统一
+    400）。错误文案**不回显 key**；key 只在本请求内存里传给用户 key 的 LLM。
+    """
+    value = body.get("byok_key")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("byok_key 必须是字符串")
+    if not value:
+        raise ValueError("byok_key 不能为空")
+    if len(value) > MAX_BYOK_KEY_CHARS:
+        raise ValueError(f"byok_key 超过 {MAX_BYOK_KEY_CHARS} 字符")
+    return value
 
 
 @dataclass
@@ -677,6 +704,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_post(self) -> None:
         body = self._read_json()
+        # D2：BYOK 与免费额度都要在**解析 body 之后**判断——鉴权/限流门在
+        # 解析 body 前运行，看不到 byok_key（deploy.check_request 刻意不含额度）。
+        state = _deploy_state()
+        byok_key = _parse_byok_key(body)
+        if byok_key is not None and not state.supports_byok():
+            self._json(
+                {"error": "当前模型模板不支持 BYOK", "type": "DeployBYOKUnsupported"},
+                400,
+            )
+            return
+        if byok_key is None:
+            denial = state.quota_denial(byok=False)
+            if denial is not None:
+                self._json(denial.payload, denial.status, headers=denial.headers)
+                return
         trace = None
         if body.get("turn_id"):
             if app().turns is None:
@@ -707,7 +749,10 @@ class Handler(BaseHTTPRequestHandler):
             turn_trace=trace,
             track_playback=_as_bool(body.get("track_playback"), False),
             regenerate_index=regenerate_index,
+            byok_key=byok_key,
         )
+        # 只在 chat **成功返回后**计量；BYOK 请求不扣免费池（record_usage 内判）。
+        state.record_usage(result.get("usage"), byok=byok_key is not None)
         name = result.get("audio")
         if name:
             register_wav(name)

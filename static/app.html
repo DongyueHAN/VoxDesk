@@ -37,7 +37,7 @@
   </aside>
 
   <main class="main">
-    <header class="topbar">
+    <header class="topbar" id="topbar">
       <div class="title-wrap">
         <button class="icon-btn mobile-only" id="openSidebar" title="会话列表">☰</button>
         <h1 id="chatTitle">新对话</h1>
@@ -52,6 +52,11 @@
           <input type="checkbox" id="ttsToggle" checked /><span class="switch-track"></span><span>朗读</span>
         </label>
         <button class="stop-btn" id="stopTTS" hidden>■ 停止</button>
+        <button type="button" class="deploy-chip" id="deployChip" hidden title="演示状态">演示</button>
+        <button type="button" class="deploy-link" id="byokClear" hidden
+          title="清除内存中的自带 API key，回到演示额度">清除自带 key</button>
+        <button type="button" class="deploy-link" id="deployLogout" hidden
+          title="退出演示登录">退出演示</button>
       </div>
     </header>
 
@@ -205,6 +210,39 @@
         </section>
       </div>
     </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="byokDialog" hidden>
+  <div class="modal byok-modal" role="dialog" aria-modal="true" aria-labelledby="byokTitle">
+    <div class="modal-head">
+      <h3 id="byokTitle">今日免费额度已用完</h3>
+      <button type="button" class="icon-btn" id="byokClose" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <p class="modal-hint">
+      填你自己的 DeepSeek API key 继续；key 只用于本次请求，不写入浏览器存储/URL/日志。
+    </p>
+    <div class="byok-quota" id="byokQuota" hidden></div>
+    <input type="password" class="byok-input" id="byokKeyInput" autocomplete="off"
+      spellcheck="false" placeholder="sk-…" aria-label="DeepSeek API key" />
+    <div class="modal-actions">
+      <button type="button" class="ghost-btn" id="byokCancel">取消</button>
+      <button type="button" class="auth-submit byok-submit" id="byokSubmit" disabled>使用这个 key 继续</button>
+    </div>
+  </div>
+</div>
+
+<div class="auth-backdrop" id="loginOverlay" hidden>
+  <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <div class="auth-mark" aria-hidden="true"></div>
+    <h2 id="loginTitle">演示访问口令</h2>
+    <p class="auth-hint" id="loginHint">这是受控演示环境，请输入部署者提供的口令。</p>
+    <form id="loginForm" autocomplete="off">
+      <input type="password" id="loginPassword" autocomplete="current-password"
+        placeholder="演示口令" aria-label="演示口令" />
+      <button type="submit" class="auth-submit" id="loginSubmit">进入演示</button>
+    </form>
+    <p class="auth-error" id="loginError" hidden></p>
   </div>
 </div>
 

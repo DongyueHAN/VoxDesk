@@ -74,7 +74,7 @@ def make_state(**kwargs) -> tuple[deploy.DeployState, FakeClock]:
 def request_info(
     ip: str = "127.0.0.1", path: str = "/api/health", token: str | None = None
 ) -> deploy.RequestInfo:
-    return deploy.RequestInfo(ip=ip, method="GET", path=path, cookie_token=token)
+    return deploy.RequestInfo(ip=ip, path=path, cookie_token=token)
 
 
 class RateLimitModuleTests(unittest.TestCase):

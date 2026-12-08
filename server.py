@@ -897,17 +897,24 @@ class Handler(BaseHTTPRequestHandler):
         `POST /api/deploy/login` 的免鉴权在 `DeployState._check_auth` 里豁免，
         所以它仍然会进 D3 的限流。返回 True 表示拒绝响应已写好。
 
+        启动期 `main()` 对坏配置 fail-fast（返回 2）；启动之后配置文件仍可能被
+        改坏，请求期 `_deploy_state()` 抛 `DeployConfigError` 时在这里兜底成
+        既有 `{error, type}` 形状的 500，不让连接直接断掉。
+
         D3：通过门的 `/api/*` 请求在这里建立审计上下文（起点/ip，聊天字段后
         填）；被 401/429 拒绝的请求不建立，`_json` 因而不会写审计行。
         """
         self._audit_context = None  # 同一 handler 复用（keep-alive）时清残留
         if not path.startswith("/api/"):
             return False
-        state = _deploy_state()
+        try:
+            state = _deploy_state()
+        except deploy.DeployConfigError as exc:
+            self._json({"error": str(exc), "type": "DeployConfigError"}, 500)
+            return True
         denial = state.check_request(
             deploy.RequestInfo(
                 ip=self.client_address[0],
-                method=self.command,
                 path=path,
                 cookie_token=_cookie_token(
                     self.headers.get("Cookie"), state.cookie_name

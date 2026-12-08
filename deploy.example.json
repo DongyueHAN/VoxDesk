@@ -1,5 +1,6 @@
 {
-  "password": "请改成你的演示口令",
+  "_note": "启动前把 password 改成你的演示口令；留空（原样复制本文件）会启动即报 DeployConfigError。",
+  "password": "",
   "daily_token_budget": 200000,
   "rate_limit_per_minute": 60,
   "session_ttl_hours": 12,

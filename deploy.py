@@ -215,7 +215,6 @@ class RequestInfo:
     """
 
     ip: str = ""
-    method: str = ""
     path: str = ""
     cookie_token: str | None = None
 

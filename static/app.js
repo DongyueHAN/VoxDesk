@@ -179,7 +179,24 @@ const demo = { enabled: false, info: null };
 const auth = { visible: false, promise: null, resolve: null, busy: false };
 const rateLimit = { until: 0, timer: null };
 const LOGIN_HINT = "这是受控演示环境，请输入部署者提供的口令。";
+const BYOK_HINT = "填你自己的 DeepSeek API key 继续；key 只保存在本页面内存，用于本页之后的每次请求；"
+  + "不会写入浏览器存储、URL 或日志，退出演示/刷新即清空。";
+const BYOK_UNSUPPORTED_HINT = "当前模型模板不支持自带 key，请联系部署者。";
+// v1 只有 deepseek 接受服务器中转 BYOK（契约 §3）。
+const BYOK_TEMPLATES = ["deepseek"];
 let byokPending = null;
+
+// 登录遮罩期间页面不可交互：功能入口统一走这两个 helper（行为与旧的
+// auth.visible 判断一致，只是不再散落各处）。
+function canInteract() {
+  return !auth.visible;
+}
+
+function requireAuth(message) {
+  if (canInteract()) return true;
+  if (message) toast(message, true);
+  return false;
+}
 
 function apiError(message, status, data) {
   const err = new Error(message);
@@ -201,7 +218,7 @@ function updateSendLabel() {
 // 发送按钮的统一禁用条件（含登录遮罩与 429 冷却）；setComposerEnabled 与输入
 // 事件都走这里，避免倒计时期间被别的刷新重新点亮。
 function sendBlocked(base) {
-  return Boolean(base) || state.busy || auth.visible || rateLimitLeft() > 0
+  return Boolean(base) || state.busy || !canInteract() || rateLimitLeft() > 0
     || !$("textInput").value.trim();
 }
 
@@ -235,16 +252,40 @@ function tickRateLimit() {
   rateLimit.timer = setTimeout(tickRateLimit, 250);
 }
 
-function deployChipTitle(info) {
+// 额度文案的唯一拼装处：chip title 与 BYOK 弹窗共用（字段缺失落「—」）。
+function quotaSummary(info) {
   const value = (key) => (info && info[key] != null ? info[key] : "—");
   return `已用 ${value("used_tokens")} / 预算 ${value("budget_tokens")} tokens`
     + ` · 剩余 ${value("remaining_tokens")} tokens · 重置 ${value("resets_at")}`;
 }
 
+// 限流窗口与 US4 计数（additive 字段）：有才拼，缺失即忽略，不补零不猜。
+function usageCountSummaries(info) {
+  const parts = [];
+  const limit = info && info.rate_limit && typeof info.rate_limit === "object"
+    ? info.rate_limit : null;
+  if (limit && typeof limit.remaining === "number") {
+    parts.push(`本分钟剩余 ${limit.remaining} 次`);
+  }
+  if (info && typeof info.rate_limited_count === "number") {
+    parts.push(`今日被限流 ${info.rate_limited_count} 次`);
+  }
+  if (info && typeof info.byok_requests_count === "number") {
+    parts.push(`BYOK ${info.byok_requests_count} 次`);
+  }
+  return parts;
+}
+
+function deployChipTitle(info, { byok = false } = {}) {
+  const parts = [quotaSummary(info), ...usageCountSummaries(info)];
+  if (byok) parts.push("当前使用你提供的 key（仅内存）");
+  return `${parts.join(" · ")} · 点击刷新`;
+}
+
 function renderDeployChrome() {
   const chip = $("deployChip");
   if (!chip) return;
-  const visible = demo.enabled && !auth.visible;
+  const visible = demo.enabled && canInteract();
   chip.hidden = !visible;
   $("deployLogout").hidden = !visible;
   $("byokClear").hidden = !(visible && state.byokKey);
@@ -252,7 +293,7 @@ function renderDeployChrome() {
   const info = demo.info || {};
   if (state.byokKey) {
     chip.textContent = "演示 · 自带 key";
-    chip.title = `${deployChipTitle(info)} · 当前使用你提供的 key（仅内存）`;
+    chip.title = deployChipTitle(info, { byok: true });
     chip.classList.add("byok");
     return;
   }
@@ -265,7 +306,7 @@ function renderDeployChrome() {
   } else {
     chip.textContent = "演示模式";
   }
-  chip.title = `${deployChipTitle(info)} · 点击刷新`;
+  chip.title = deployChipTitle(info);
 }
 
 function applyDeployStatus(info) {
@@ -306,18 +347,32 @@ function renderByokQuota(data) {
     el.textContent = "";
     return;
   }
-  const reset = data.resets_at ? ` · 重置 ${data.resets_at}` : "";
-  el.textContent = `已用 ${used} / 预算 ${budget} tokens${reset}`;
+  el.textContent = quotaSummary(data);
   el.hidden = false;
+}
+
+// 只有 deploy/status 明确说当前模板支持中转 BYOK 才给输入框；状态未知时保持
+// 旧行为（不能因为状态没拉到就把入口判死）。空数组/不含 deepseek → 不支持。
+function byokSupported() {
+  const info = demo.info;
+  if (!info || !Array.isArray(info.byok_templates)) return true;
+  return info.byok_templates.some((name) => BYOK_TEMPLATES.includes(String(name)));
 }
 
 function openByokDialog(data) {
   if (byokPending) return byokPending.promise;
+  const supported = byokSupported();
   renderByokQuota(data);
+  const hint = $("byokHint");
+  hint.textContent = supported ? BYOK_HINT : BYOK_UNSUPPORTED_HINT;
   $("byokKeyInput").value = "";
+  $("byokKeyInput").hidden = !supported;
+  $("byokSubmit").hidden = !supported;
   $("byokSubmit").disabled = true;
+  $("byokCancel").textContent = supported ? "取消" : "关闭";
   $("byokDialog").hidden = false;
-  $("byokKeyInput").focus();
+  if (supported) $("byokKeyInput").focus();
+  else $("byokClose").focus();
   byokPending = {};
   byokPending.promise = new Promise((resolve) => { byokPending.resolve = resolve; });
   return byokPending.promise;
@@ -328,8 +383,13 @@ function closeByokDialog(key) {
   const pending = byokPending;
   byokPending = null;
   $("byokDialog").hidden = true;
+  // 复位弹窗：下一次 402 无论模板是否支持都从干净状态开始。
+  $("byokHint").textContent = BYOK_HINT;
   $("byokKeyInput").value = "";
+  $("byokKeyInput").hidden = false;
+  $("byokSubmit").hidden = false;
   $("byokSubmit").disabled = true;
+  $("byokCancel").textContent = "取消";
   $("byokQuota").hidden = true;
   $("byokQuota").textContent = "";
   pending.resolve(key || null);
@@ -370,6 +430,7 @@ function finishLogin() {
   $("loginPassword").value = "";
   APP.inert = false;
   renderDeployChrome();
+  refreshHealthStrip(); // 登录成功后补拉常驻状态行（演示模式 /api/health 需要登录）
   if (state.ready) syncDialogueUI();
   if (resolve) resolve(true);
 }
@@ -425,26 +486,27 @@ async function logoutDemo() {
   demo.enabled = false;
   demo.info = null;
   renderDeployChrome();
+  markHealthStripPending();
   showLogin("已退出演示，请重新输入演示口令。");
 }
 
 // ---------------------------------------------------------- 请求层
-// BYOK 只走 POST body：重试时把 key 合并进原有 JSON body，绝不进 URL。
-function withByokKey(options, key) {
-  if (!options || typeof options.body !== "string") return options;
-  try {
-    const payload = JSON.parse(options.body);
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return options;
-    payload.byok_key = key;
-    return { ...options, body: JSON.stringify(payload) };
-  } catch {
-    return options;
+// 唯一挂 BYOK 的地方：value 可以是聊天 payload 对象，也可以是 api() 的 fetch
+// options（401/402 后的重试路径）。语义：**有 key 才挂**；无 key、非对象、
+// 非 JSON body 时原样返回同一个值（无 key 的请求逐字不变）。key 只走 POST body。
+function withByokKey(value, key = state.byokKey) {
+  if (!key || !value || typeof value !== "object" || Array.isArray(value)) return value;
+  if (typeof value.body === "string") {
+    try {
+      const payload = JSON.parse(value.body);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return value;
+      return { ...value, body: JSON.stringify({ ...payload, byok_key: key }) };
+    } catch {
+      return value;
+    }
   }
-}
-
-function chatPayload(payload) {
-  if (state.byokKey) payload.byok_key = state.byokKey;
-  return payload;
+  if ("body" in value) return value;
+  return { ...value, byok_key: key };
 }
 
 async function api(path, options = {}) {
@@ -686,7 +748,8 @@ const VERSION_REASON_LABELS = {
 
 const PERSONA_PREVIEW_CHARS = 110;
 // 面板是懒加载的：只有打开时才发 /api/current、/api/versions。
-const versionsState = { busy: false, currentId: null, count: 0 };
+// detail 缓存 GET /api/versions/<id> 的详情：展开/收起只是显隐，不重复请求。
+const versionsState = { busy: false, currentId: null, count: 0, detail: new Map() };
 
 function versionReasonLabel(reason) {
   const key = String(reason || "");
@@ -768,6 +831,82 @@ function renderVersionsPolicies(data) {
   policies.forEach((policy) => list.appendChild(policyRow(policy)));
 }
 
+// 版本详情（F2 修复 2）：GET /api/versions/<id> 的 diff/snapshot 摘要，就地展开。
+const VERSION_DETAIL_MODES = [["general", "通用"], ["companion", "陪伴"]];
+
+function versionDetailCounts(detail) {
+  const diff = detail && detail.diff && typeof detail.diff === "object" ? detail.diff : {};
+  const count = (key) => (Array.isArray(diff[key]) ? diff[key].length : 0);
+  // 五类计数始终全给（0 也显示），避免「少了哪一类」要靠猜。
+  return [
+    `新增 ${count("added_policies")} 条规约`,
+    `移除 ${count("removed_policies")} 条规约`,
+    `变更 ${count("changed_policies")} 条规约`,
+    `Persona 修订 ${count("persona_changes")} 处`,
+    `跳过 ${count("skipped")} 项`,
+  ];
+}
+
+function renderVersionDetail(box, version, detail) {
+  box.replaceChildren();
+  const reason = document.createElement("div");
+  reason.className = "version-detail-reason";
+  reason.textContent = `原因：${versionReasonLabel(version.reason)}`;
+  box.appendChild(reason);
+  const summary = document.createElement("div");
+  summary.className = "version-detail-summary";
+  summary.textContent = `变更：${versionDetailCounts(detail).join(" · ")}`;
+  box.appendChild(summary);
+  // snapshot.compiled 只有部分版本有；有才显示字数，没有就不占位、不补零。
+  const compiled = detail && detail.snapshot && typeof detail.snapshot === "object"
+    ? detail.snapshot.compiled : null;
+  if (compiled && typeof compiled === "object") {
+    const sizes = VERSION_DETAIL_MODES
+      .map(([mode, labelText]) => (typeof compiled[mode] === "string"
+        ? `${labelText} ${compiled[mode].length} 字` : null))
+      .filter(Boolean);
+    if (sizes.length) {
+      const line = document.createElement("div");
+      line.className = "version-detail-compiled";
+      line.textContent = `编译文本：${sizes.join(" · ")}`;
+      box.appendChild(line);
+    }
+  }
+  if (detail && detail.note) {
+    const note = document.createElement("div");
+    note.className = "version-detail-note";
+    note.textContent = `备注：${detail.note}`;
+    box.appendChild(note);
+  }
+}
+
+async function toggleVersionDetail(version, button, box) {
+  if (!box.hidden) {
+    box.hidden = true;
+    button.textContent = "详情";
+    return;
+  }
+  const cached = versionsState.detail.get(version.id);
+  if (cached) {
+    renderVersionDetail(box, version, cached);
+    box.hidden = false;
+    button.textContent = "收起";
+    return;
+  }
+  button.disabled = true;
+  try {
+    const detail = await api(`/api/versions/${encodeURIComponent(version.id)}`);
+    versionsState.detail.set(version.id, detail);
+    renderVersionDetail(box, version, detail);
+    box.hidden = false;
+    button.textContent = "收起";
+  } catch (err) {
+    toast(`版本详情加载失败：${err.message || err}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function versionRow(version) {
   const current = version.id === versionsState.currentId;
   const row = document.createElement("div");
@@ -798,6 +937,16 @@ function versionRow(version) {
   summary.textContent = version.summary || "";
   main.append(title, summary);
   row.appendChild(main);
+  const detailBox = document.createElement("div");
+  detailBox.className = "version-detail";
+  detailBox.hidden = true;
+  const detailBtn = document.createElement("button");
+  detailBtn.type = "button";
+  detailBtn.className = "ghost-btn version-detail-btn";
+  detailBtn.textContent = "详情";
+  detailBtn.title = `查看版本 #${version.id} 的变更详情`;
+  detailBtn.addEventListener("click", () => { void toggleVersionDetail(version, detailBtn, detailBox); });
+  row.appendChild(detailBtn);
   if (!current) {
     const rollback = document.createElement("button");
     rollback.type = "button";
@@ -807,6 +956,7 @@ function versionRow(version) {
     rollback.addEventListener("click", () => rollbackToVersion(version.id));
     row.appendChild(rollback);
   }
+  row.appendChild(detailBox);
   return row;
 }
 
@@ -831,6 +981,9 @@ function syncVersionsControls() {
   $("versionsRollbackLast").disabled = versionsState.busy || versionsState.currentId == null
     || versionsState.count === 0;
   document.querySelectorAll("#versionsDialog .version-rollback").forEach((btn) => {
+    btn.disabled = versionsState.busy;
+  });
+  document.querySelectorAll("#versionsDialog .version-detail-btn").forEach((btn) => {
     btn.disabled = versionsState.busy;
   });
   document.querySelectorAll("#versionsDialog .policy-toggle").forEach((input) => {
@@ -996,6 +1149,83 @@ function setHealthTone(el, tone) {
   el.classList.add(`health-${tone || "muted"}`);
 }
 
+// ---------------------------------------------------------- 常驻状态行
+// 侧栏底部的紧凑状态（F3 修复 1）：/api/health 的 TTS 态 + ASR 加载态。
+// 打开页面拉一次、点击手动刷新、登录成功后补拉；401 只落「登录后显示」，
+// 其余失败落「服务状态不可用」——两者都不弹 toast（状态行是常驻旁白）。
+const healthStrip = { busy: false, status: "idle", last: null, refreshQueued: false };
+
+function healthStripTone(tts, data) {
+  if (tts.tone === "ok" && !data.asr_loaded) return "warn";
+  return tts.tone || "muted";
+}
+
+function setHealthStrip(text, tone, title) {
+  const el = $("statusStrip");
+  if (!el) return;
+  $("statusStripText").textContent = text;
+  const dot = el.querySelector(".status-dot");
+  if (dot) dot.className = `status-dot ${tone || "muted"}`;
+  el.title = title || "点击刷新服务状态";
+}
+
+function renderStatusStrip(health) {
+  const data = health && typeof health === "object" ? health : {};
+  const tts = ttsStatus(data);
+  const asr = data.asr_loaded ? "已加载" : "未加载";
+  healthStrip.status = "ok";
+  setHealthStrip(
+    `TTS ${tts.label} · ASR ${asr}`,
+    healthStripTone(tts, data),
+    `TTS：${tts.label}${tts.detail ? `（${tts.detail}）` : ""} · ASR ${asr} · 点击刷新服务状态`,
+  );
+}
+
+function markHealthStripPending() {
+  healthStrip.last = null;
+  if (healthStrip.status === "pending") return;
+  healthStrip.status = "pending";
+  setHealthStrip("登录后显示服务状态", "muted", "演示模式需要登录后读取服务状态");
+}
+
+async function probeHealthStrip() {
+  if (healthStrip.busy) return;
+  healthStrip.busy = true;
+  try {
+    // 独立于 api()：状态行不能因为 401 自己弹登录框，401 只是「等登录」。
+    const res = await fetch("/api/health", { headers: { Accept: "application/json" } });
+    if (res.status === 401) {
+      markHealthStripPending();
+      return;
+    }
+    let data = {};
+    try { data = await res.json(); } catch { /* 非 JSON */ }
+    if (!res.ok || (data && data.error)) {
+      throw new Error((data && data.error) || `HTTP ${res.status}`);
+    }
+    healthStrip.last = data;
+    renderStatusStrip(data);
+  } catch (err) {
+    healthStrip.status = "error";
+    setHealthStrip("服务状态不可用", "bad", `服务状态不可用：${err.message || err} · 点击重试`);
+  } finally {
+    healthStrip.busy = false;
+    if (healthStrip.refreshQueued) {
+      healthStrip.refreshQueued = false;
+      void probeHealthStrip();
+    }
+  }
+}
+
+// 登录成功后补拉：请求在跑就排队，等这次结束再补，不丢「登录后必须刷新」。
+function refreshHealthStrip() {
+  if (healthStrip.busy) {
+    healthStrip.refreshQueued = true;
+    return;
+  }
+  void probeHealthStrip();
+}
+
 // GSV 明细：pid=null 表示本进程没有托管进程（外部服务/未启动），显示「未托管」；
 // 其余空值落「—」，last_error 空值落「无」。
 function healthServiceValue(field, value) {
@@ -1039,6 +1269,7 @@ function healthClock() {
 function renderHealth(health) {
   const data = health && typeof health === "object" ? health : {};
   healthState.last = data;
+  renderStatusStrip(data);
 
   const tts = ttsStatus(data);
   $("healthAsr").textContent = data.asr_loaded ? "已加载" : "未加载";
@@ -1325,7 +1556,7 @@ function assistantTools(wrap, text, msg) {
 // **就地替换** store 里的旧 assistant（不追加 user），界面用同一下标替换显示，
 // 刷新后不会重复（code-review 修复；design §事件与候选）。
 async function regenerateAnswer(row, msg, ctx) {
-  if (auth.visible) { toast("请先完成演示登录", true); return; }
+  if (!requireAuth("请先完成演示登录")) return;
   if (state.readOnly) { toast("已归档的对话只读，不能重新生成", true); return; }
   if (state.busy) { toast("请等当前回答完成", true); return; }
   if (continuous.active || autoTurn.active) { toast("连续对话进行中，暂不能重新生成", true); return; }
@@ -1344,7 +1575,7 @@ async function regenerateAnswer(row, msg, ctx) {
     const data = await api("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(chatPayload({
+      body: JSON.stringify(withByokKey({
         conversation_id: conversationId,
         text: question,
         mode: state.mode,
@@ -1486,7 +1717,7 @@ function applyMode(mode) {
 }
 
 function newChat() {
-  if (auth.visible) return; // 登录遮罩期间页面不可操作
+  if (!canInteract()) return; // 登录遮罩期间页面不可操作
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   closeDislikeDialog();
@@ -1575,7 +1806,7 @@ async function deleteChat(id, archived) {
  * 发送对话
  * ============================================================ */
 async function submit(text, source = "text", asrMs = 0, turnId = null, context = null) {
-  if (auth.visible) return { ok: false, error: "请先完成演示登录" };
+  if (!canInteract()) return { ok: false, error: "请先完成演示登录" };
   if (autoTurn.active || (continuous.active && !context)) return { ok: false, error: "当前正在连续对话" };
   const value = String(text || "").trim();
   if (!value || state.busy || state.readOnly) return { ok: false, error: "当前无法发送，请稍后恢复" };
@@ -1595,7 +1826,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: context ? AbortSignal.timeout(45000) : undefined,
-      body: JSON.stringify(chatPayload({
+      body: JSON.stringify(withByokKey({
         conversation_id: context ? context.conversationId : (state.currentId || ""),
         text: value,
         mode: state.mode,
@@ -1919,7 +2150,7 @@ function bind() {
   $("continuousStop").addEventListener("click", () => continuous.stop());
   $("newChat").addEventListener("click", newChat);
   $("sendBtn").addEventListener("click", () => {
-    if (auth.visible || rateLimitLeft() > 0) return;
+    if (!requireAuth() || rateLimitLeft() > 0) return;
     const text = $("textInput").value.trim();
     if (!text) return;
     $("textInput").value = "";
@@ -1945,6 +2176,7 @@ function bind() {
   $("healthBtn").addEventListener("click", openHealthDialog);
   $("healthClose").addEventListener("click", closeHealthDialog);
   $("healthRefresh").addEventListener("click", () => loadHealthPanel());
+  $("statusStrip").addEventListener("click", () => { void probeHealthStrip(); });
   $("healthDialog").addEventListener("click", (event) => {
     if (event.target === $("healthDialog")) closeHealthDialog();
   });
@@ -2031,7 +2263,7 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
-    if (auth.visible) return; // 登录遮罩期间不响应 F2/F3 等页面热键
+    if (!canInteract()) return; // 登录遮罩期间不响应 F2/F3 等页面热键
     if (e.key === "Escape") { continuous.stop(); autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
     if (e.key === "F3") {
       e.preventDefault();
@@ -2078,6 +2310,8 @@ async function init() {
   autoGrow();
   // 先确认演示模式（401 → 登录遮罩并等待口令；关闭/网络失败 → 与旧版一致）。
   setComposerEnabled(false);
+  // 常驻状态行先探一次：演示模式下 401 只显示「登录后显示」，登录成功后补拉。
+  void probeHealthStrip();
   await probeDeployStatus();
   await refreshLists();
   const last = localStorage.getItem(LS.last);

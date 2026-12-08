@@ -230,7 +230,11 @@ def _deploy_state() -> deploy.DeployState:
                 if config is None:
                     DEPLOY = deploy.DeployState.disabled(active_template=active_template)
                 else:
-                    DEPLOY = deploy.DeployState(config, active_template=active_template)
+                    DEPLOY = deploy.DeployState(
+                        config,
+                        active_template=active_template,
+                        audit_root=paths.ROOT,  # D3：相对审计路径按仓根解析
+                    )
     return DEPLOY
 
 
@@ -487,7 +491,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/health":
             self._json(app().status())
         elif path == "/api/deploy/status":
-            self._json(_deploy_state().status())
+            # D3：传调用方 IP，让 rate_limit 反映该 IP 当前窗口的剩余次数。
+            self._json(_deploy_state().status(ip=self.client_address[0]))
         elif path == "/api/versions":
             promotion = app().promotion()
             self._json({
@@ -708,6 +713,11 @@ class Handler(BaseHTTPRequestHandler):
         # 解析 body 前运行，看不到 byok_key（deploy.check_request 刻意不含额度）。
         state = _deploy_state()
         byok_key = _parse_byok_key(body)
+        # D3 审计：解析出 byok_key 后记 byok 与活动模板名（异常/未注入 → null）。
+        # key 本身绝不进审计字段。
+        self._deploy_audit_update(
+            byok=byok_key is not None, template=state.active_template_name()
+        )
         if byok_key is not None and not state.supports_byok():
             self._json(
                 {"error": "当前模型模板不支持 BYOK", "type": "DeployBYOKUnsupported"},
@@ -752,6 +762,9 @@ class Handler(BaseHTTPRequestHandler):
             byok_key=byok_key,
         )
         # 只在 chat **成功返回后**计量；BYOK 请求不扣免费池（record_usage 内判）。
+        self._deploy_audit_update(
+            model=result.get("model"), usage=result.get("usage")
+        )
         state.record_usage(result.get("usage"), byok=byok_key is not None)
         name = result.get("audio")
         if name:
@@ -880,7 +893,11 @@ class Handler(BaseHTTPRequestHandler):
         只拦 `/api/*`：静态页/资源不拦（页面能开，由前端弹登录框，F1）。
         `POST /api/deploy/login` 的免鉴权在 `DeployState._check_auth` 里豁免，
         所以它仍然会进 D3 的限流。返回 True 表示拒绝响应已写好。
+
+        D3：通过门的 `/api/*` 请求在这里建立审计上下文（起点/ip，聊天字段后
+        填）；被 401/429 拒绝的请求不建立，`_json` 因而不会写审计行。
         """
+        self._audit_context = None  # 同一 handler 复用（keep-alive）时清残留
         if not path.startswith("/api/"):
             return False
         state = _deploy_state()
@@ -895,9 +912,57 @@ class Handler(BaseHTTPRequestHandler):
             )
         )
         if denial is None:
+            self._deploy_audit_start(self.client_address[0])
             return False
         self._json(denial.payload, denial.status, headers=denial.headers)
         return True
+
+    # ------------------------------------------------------------------ 审计
+    def _deploy_audit_start(self, ip: str) -> None:
+        """D3：门放行后建立本请求的审计上下文（聊天字段先为 null/False）。"""
+        self._audit_context = {
+            "started": time.perf_counter(),
+            "ip": ip,
+            "template": None,
+            "model": None,
+            "usage": None,
+            "byok": False,
+            "written": False,
+        }
+
+    def _deploy_audit_update(self, **fields) -> None:
+        """把聊天上下文（模板/模型/usage/是否 BYOK）记进当前请求的审计行。"""
+        context = getattr(self, "_audit_context", None)
+        if context is None:
+            return
+        for name in ("template", "model", "usage", "byok"):
+            if name in fields:
+                context[name] = fields[name]
+
+    def _deploy_audit_finish(self, code: int) -> None:  # noqa: ARG002 - 状态码不落盘
+        """写一行审计（同一请求只写一次）；审计失败绝不冒泡影响响应。
+
+        契约 §4 只记 7 个字段：状态码/路径/query/Cookie/正文/错误文案一律
+        不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
+        """
+        context = getattr(self, "_audit_context", None)
+        if context is None or context.get("written"):
+            return
+        context["written"] = True
+        try:
+            duration_ms = round((time.perf_counter() - context["started"]) * 1000, 1)
+            _deploy_state().write_audit(
+                {
+                    "ip": context["ip"],
+                    "template": context["template"],
+                    "model": context["model"],
+                    "usage": context["usage"],
+                    "byok": context["byok"],
+                    "duration_ms": duration_ms,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 审计是旁路，失败不拖垮响应
+            print(f"[deploy] 审计收尾失败（已忽略）：{type(exc).__name__}", flush=True)
 
     # ------------------------------------------------------------------ 工具
     def _read_json(self) -> dict:
@@ -917,6 +982,9 @@ class Handler(BaseHTTPRequestHandler):
         self, obj: dict, code: int = 200, headers: dict[str, str] | None = None
     ) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # D3：审计先于写响应落盘——客户端一拿到响应，本请求的行已经写完
+        # （避免"响应已发出但审计还在写"的竞态；无上下文则 no-op）。
+        self._deploy_audit_finish(code)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -941,6 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": f"{path.name} 不存在"}, 404)
             return
         data = path.read_bytes()
+        self._deploy_audit_finish(200)  # D3：`/api/wav/*` 成功也记一行（先于响应）
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

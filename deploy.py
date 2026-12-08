@@ -299,6 +299,9 @@ class DeployState:
         # 额度（D2）：免费池按 Asia/Shanghai 日界懒清零；单进程内存、重启清零。
         self._used_tokens = 0
         self._usage_day: str | None = None
+        # 按日计数（US4）：与额度同一 day key、同一把锁、同一时钟，跨日清零。
+        self._rate_limited_count = 0
+        self._byok_requests_count = 0
 
     @classmethod
     def disabled(
@@ -406,6 +409,7 @@ class DeployState:
         now = self._now()
         window_start = _rate_window_start(now)
         with self._lock:
+            self._roll_day_locked(now)
             stale = [ip for ip, (start, _) in self._rate.items() if start < window_start]
             for ip in stale:
                 del self._rate[ip]
@@ -414,6 +418,8 @@ class DeployState:
                 start, count = window_start, 0
             count += 1
             self._rate[info.ip] = (start, count)
+            if count > config.rate_limit_per_minute:
+                self._rate_limited_count += 1
         if count <= config.rate_limit_per_minute:
             return None
         retry_after = _rate_retry_after(now, window_start)
@@ -466,11 +472,13 @@ class DeployState:
         )
 
     def _roll_day_locked(self, now: float) -> None:
-        """调用方必须持锁：跨过 Asia/Shanghai 日界时清零当日用量。"""
+        """调用方必须持锁：跨过 Asia/Shanghai 日界时清零当日用量与两项计数。"""
         day = _day_key(now)
         if day != self._usage_day:
             self._usage_day = day
             self._used_tokens = 0
+            self._rate_limited_count = 0
+            self._byok_requests_count = 0
 
     # -------------------------------------------------------------- 状态
     def status(self, ip: str | None = None) -> dict:
@@ -486,6 +494,8 @@ class DeployState:
                 "budget_tokens": None,
                 "remaining_tokens": None,
                 "resets_at": None,
+                "rate_limited_count": None,
+                "byok_requests_count": None,
                 "rate_limit": self._rate_status(ip),
                 "byok_templates": self._byok_templates(),
                 "audit": self._audit_status(),
@@ -499,7 +509,11 @@ class DeployState:
         }
 
     def _quota_status(self) -> dict:
-        """D2：已用/预算/剩余/下一日界（`remaining_tokens` 下限 0）。"""
+        """D2/D3：已用量、预算、剩余、下一日界与两项按日计数。
+
+        计数与免费池共用同一个 day key、同一把锁、同一个注入时钟：`remaining_tokens`
+        下限 0；`rate_limited_count` / `byok_requests_count` 是今日累计（US4）。
+        """
         config = self._config
         if config is None:
             return {
@@ -507,22 +521,28 @@ class DeployState:
                 "budget_tokens": None,
                 "remaining_tokens": None,
                 "resets_at": None,
+                "rate_limited_count": None,
+                "byok_requests_count": None,
             }
         now = self._now()
         with self._lock:
             self._roll_day_locked(now)
             used = self._used_tokens
+            rate_limited_count = self._rate_limited_count
+            byok_requests_count = self._byok_requests_count
         return {
             "used_tokens": used,
             "budget_tokens": config.daily_token_budget,
             "remaining_tokens": max(0, config.daily_token_budget - used),
             "resets_at": iso8601(_next_reset_at(now)),
+            "rate_limited_count": rate_limited_count,
+            "byok_requests_count": byok_requests_count,
         }
 
     def _rate_status(self, ip: str | None = None) -> dict | None:
         """D3：该 IP 当前窗口的 `{limit, window_seconds, remaining, retry_after}`。
 
-        演示模式关闭 → None（契约 §3 的 null 形状）。`remaining` 是窗口内还剩
+        演示模式关闭 → None（`docs/spec/deployment-demo.md`「方案」的 null 形状）。`remaining` 是窗口内还剩
         多少次可放行（下限 0）；`retry_after` 只在已超限时为正（窗口剩余秒数
         向上取整、至少 1），否则 0。未指定 IP 不读取也不创建计数。
         """
@@ -588,10 +608,24 @@ class DeployState:
         return name if isinstance(name, str) else None
 
     # -------------------------------------------------------------- 计量
+    def note_byok_request(self) -> None:
+        """US4：通过额度检查的 BYOK 聊天请求计数 +1（今日，演示关闭 no-op）。
+
+        由 `server._chat_post` 在解析 `byok_key` 并通过额度检查之后调用——BYOK
+        不扣免费池，但仍计入今日 BYOK 使用次数。与免费池共用同一 day key、
+        同一把锁、同一个注入时钟，跨日随 `_roll_day_locked` 清零。
+        """
+        if self._config is None:
+            return
+        now = self._now()
+        with self._lock:
+            self._roll_day_locked(now)
+            self._byok_requests_count += 1
+
     def record_usage(self, usage: dict | None, *, byok: bool) -> None:
         """成功 `/api/chat` 的归一化 usage 计入免费池；BYOK/禁用不计。
 
-        token 数按契约 §3：`total_tokens`，缺失则 `prompt_tokens +
+        token 数按 `docs/spec/deployment-demo.md`「方案」免费额度条：`total_tokens`，缺失则 `prompt_tokens +
         completion_tokens`；缺失/坏值按 0（bool 不算数字），坏 usage 不抛。
         跨日先懒清零；线程安全（复用会话锁）。
         """

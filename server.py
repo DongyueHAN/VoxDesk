@@ -729,6 +729,9 @@ class Handler(BaseHTTPRequestHandler):
             if denial is not None:
                 self._json(denial.payload, denial.status, headers=denial.headers)
                 return
+        else:
+            # US4：BYOK 不扣免费池，但计入今日 BYOK 使用次数（通过额度检查后）。
+            state.note_byok_request()
         trace = None
         if body.get("turn_id"):
             if app().turns is None:

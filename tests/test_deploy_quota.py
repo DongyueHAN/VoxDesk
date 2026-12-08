@@ -219,6 +219,36 @@ class QuotaDayRolloverTests(unittest.TestCase):
         self.assertEqual(state.status()["remaining_tokens"], 0)
 
 
+class DailyCounterTests(unittest.TestCase):
+    """US4：今日被限流次数与 BYOK 使用次数（与额度同一日界/锁/时钟）。"""
+
+    def test_byok_requests_count_starts_at_zero_and_accumulates(self) -> None:
+        state, _ = make_state()
+        status = state.status()
+        self.assertEqual(status["byok_requests_count"], 0)
+        self.assertEqual(status["rate_limited_count"], 0)
+        state.note_byok_request()
+        state.note_byok_request()
+        self.assertEqual(state.status()["byok_requests_count"], 2)
+
+    def test_byok_requests_count_resets_at_shanghai_midnight(self) -> None:
+        state, clock = make_state(clock=FakeClock(BEFORE_MIDNIGHT))
+        state.note_byok_request()
+        self.assertEqual(state.status()["byok_requests_count"], 1)
+
+        clock.advance(60)  # 次日 00:00：与额度同一日界清零
+        self.assertEqual(state.status()["byok_requests_count"], 0)
+        state.note_byok_request()
+        self.assertEqual(state.status()["byok_requests_count"], 1)
+
+    def test_disabled_mode_has_null_counters_and_note_is_noop(self) -> None:
+        state = deploy.DeployState.disabled()
+        state.note_byok_request()
+        status = state.status()
+        self.assertIsNone(status["rate_limited_count"])
+        self.assertIsNone(status["byok_requests_count"])
+
+
 class SupportsByokTests(unittest.TestCase):
     """`supports_byok()`：活动模板名在 `BYOK_TEMPLATES`（v1 仅 deepseek）。"""
 
@@ -363,7 +393,24 @@ class DeployQuotaHttpTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertEqual(self.fake_app.calls[0]["byok_key"], "sk-user-abc")
         self.assertEqual(self.state.status()["used_tokens"], 100)  # 不扣免费池
+        self.assertEqual(self.state.status()["byok_requests_count"], 1)
         self.assertNotIn("sk-user-abc", raw.decode("utf-8"))
+
+    def test_byok_chat_increments_byok_requests_count_only(self) -> None:
+        status, _, _ = self.chat({"text": "你好", "byok_key": "sk-user-abc"})
+        self.assertEqual(status, 200)
+        status, _, _ = self.chat({"text": "再问"})  # 非 BYOK 不加
+        self.assertEqual(status, 200)
+        status = self.state.status()
+        self.assertEqual(status["byok_requests_count"], 1)
+        self.assertEqual(status["rate_limited_count"], 0)
+
+    def test_status_endpoint_exposes_daily_counters(self) -> None:
+        self.assertEqual(self.chat({"text": "你好", "byok_key": "sk-user-abc"})[0], 200)
+        status, payload, _ = self.json_request("GET", "/api/deploy/status")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["byok_requests_count"], 1)
+        self.assertEqual(payload["rate_limited_count"], 0)
 
     def test_failed_chat_does_not_record_usage(self) -> None:
         self.fake_app.error = LLMError("上游失败")
@@ -376,7 +423,9 @@ class DeployQuotaHttpTests(unittest.TestCase):
         status, payload, _ = self.chat({"text": "你好"})
         self.assertEqual(status, 200, payload)
         self.assertEqual(self.fake_app.calls[0]["byok_key"], None)
+        server.DEPLOY.note_byok_request()  # 关闭态 no-op
         self.assertIsNone(server.DEPLOY.status()["used_tokens"])
+        self.assertIsNone(server.DEPLOY.status()["byok_requests_count"])
 
 
 if __name__ == "__main__":

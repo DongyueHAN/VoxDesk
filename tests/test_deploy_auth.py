@@ -221,7 +221,15 @@ class DeployStatusTests(unittest.TestCase):
     def test_disabled_status_is_null_shape(self) -> None:
         status = deploy.DeployState.disabled().status()
         self.assertFalse(status["enabled"])
-        for key in ("used_tokens", "budget_tokens", "remaining_tokens", "resets_at", "rate_limit"):
+        for key in (
+            "used_tokens",
+            "budget_tokens",
+            "remaining_tokens",
+            "resets_at",
+            "rate_limit",
+            "rate_limited_count",
+            "byok_requests_count",
+        ):
             with self.subTest(key=key):
                 self.assertIsNone(status[key])
         self.assertFalse(status["audit"]["enabled"])
@@ -236,6 +244,8 @@ class DeployStatusTests(unittest.TestCase):
             "budget_tokens",
             "remaining_tokens",
             "resets_at",
+            "rate_limited_count",
+            "byok_requests_count",
             "rate_limit",
             "byok_templates",
             "audit",
@@ -434,6 +444,8 @@ class DeployHttpTests(unittest.TestCase):
                 "budget_tokens",
                 "remaining_tokens",
                 "resets_at",
+                "rate_limited_count",
+                "byok_requests_count",
                 "rate_limit",
                 "byok_templates",
                 "audit",

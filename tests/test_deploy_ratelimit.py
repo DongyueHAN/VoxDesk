@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -38,6 +39,11 @@ PASSWORD = "演示口令-42"
 #: 1_800_000_000 是 60 的整数倍：窗口起点正好等于该时刻，便于断言剩余秒数。
 WINDOW_START = 1_800_000_000.0
 WINDOW_SECONDS = 60
+
+#: 2026-12-08T23:59:00+08:00：跨日计数测试的起点（+60s 即次日 00:00）。
+BEFORE_MIDNIGHT = datetime(
+    2026, 12, 8, 23, 59, 0, tzinfo=timezone(timedelta(hours=8))
+).timestamp()
 
 
 class FakeClock:
@@ -175,6 +181,36 @@ class RateLimitModuleTests(unittest.TestCase):
 
     def test_disabled_status_rate_limit_is_null(self) -> None:
         self.assertIsNone(deploy.DeployState.disabled().status()["rate_limit"])
+
+
+class RateLimitedCounterTests(unittest.TestCase):
+    """US4：今日被限流次数（每次 429 +1；与额度同一日界/锁/时钟）。"""
+
+    def test_each_429_increments_the_counter(self) -> None:
+        state, _ = make_state(rate=1)
+        token = state.login(PASSWORD).token
+        self.assertEqual(state.status()["rate_limited_count"], 0)
+        self.assertIsNone(state.check_request(request_info(token=token)))
+        for expected in (1, 2):
+            denial = state.check_request(request_info(token=token))
+            self.assertIsNotNone(denial)
+            self.assertEqual(denial.status, 429)
+            self.assertEqual(state.status()["rate_limited_count"], expected)
+
+    def test_counter_resets_at_shanghai_midnight(self) -> None:
+        state, clock = make_state(rate=0, clock=FakeClock(BEFORE_MIDNIGHT))
+        denial = state.check_request(request_info(path="/api/deploy/login"))
+        self.assertEqual(denial.status, 429)
+        self.assertEqual(state.status()["rate_limited_count"], 1)
+
+        clock.advance(60)  # 次日 00:00：与额度同一日界
+        self.assertEqual(state.status()["rate_limited_count"], 0)
+        denial = state.check_request(request_info(path="/api/deploy/login"))
+        self.assertEqual(denial.status, 429)
+        self.assertEqual(state.status()["rate_limited_count"], 1)  # 不累加前一日
+
+    def test_disabled_mode_counter_is_null(self) -> None:
+        self.assertIsNone(deploy.DeployState.disabled().status()["rate_limited_count"])
 
 
 class FakeHealthApp:

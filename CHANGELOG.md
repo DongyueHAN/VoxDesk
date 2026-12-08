@@ -4,6 +4,66 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.4.0] - 2026-12-08T18:45+08:00
+
+**受控演示（MINOR）**：M2 六票（D1–D3 / F1–F3）实现并合入 `main`——口令会话、单 IP
+限流、部署者 key 的全局日 token 预算、超额 BYOK（服务器按请求中转、不落盘）、
+JSONL 审计；前端补登录/额度/BYOK 入口、版本回滚面板与常驻服务状态。受控演示
+**不是**公网生产形态（账号/备案/内容审查仍 out of scope）。
+
+### Added
+
+- `deploy.py`：`data/deploy.json` 配置（缺失 = 演示模式关闭；坏配置/空口令启动期
+  `DeployConfigError` fail-fast）、口令会话（HttpOnly + SameSite=Lax Cookie，12h TTL，
+  `hmac.compare_digest`）、单 IP 固定窗口限流（默认 60 次/分钟）、按日 token 免费额度
+  （默认 200000，日界 00:00 Asia/Shanghai）、BYOK 可用模板判断、JSONL 审计
+  （7 字段白名单、5 MiB 滚动保留一份 `.1`）、状态快照（用量/剩余/限流窗口/今日被限流
+  与 BYOK 次数/可用模板/审计开关）。
+- HTTP：`POST /api/deploy/login`、`POST /api/deploy/logout`、`GET /api/deploy/status`；
+  演示模式开启时除登录外的 `/api/*` 未登录即 401 `DeployAuthRequired`（静态页仍可开）。
+- 免费额度：超预算 402 `DeployQuotaExceeded`（含预算/已用/重置时间）；BYOK 放行且不扣
+  免费池。限流：超限 429 `DeployRateLimited` + `Retry-After`。审计：每个过门 `/api/*`
+  请求一行 `ts/ip/template/model/usage/byok/duration_ms`，不记正文/key。
+- BYOK：`POST /api/chat` 可选 `byok_key`（仅 DeepSeek）；本请求内所有模型调用（回答、
+  情绪分类、晋升/隐式分类）共用同一用户 key provider，用后即弃；不落盘、不缓存、不进
+  日志/审计/响应；非 DeepSeek 模板 → 400 `DeployBYOKUnsupported`。
+- 前端（`static/`）：登录遮罩（错口令提示、过期重登、原请求自动重试）、演示状态 chip
+  （额度百分比/自带 key/限流剩余/今日被限流与 BYOK 次数）、402 BYOK 弹窗（模板不支持时
+  不给输入）与自动重试、429 倒计时；「版本与规约」面板（Persona 摘要、Policy 单条开关、
+  版本历史、回退到上一版/指定版本、`GET /api/versions/<id>` 详情）；侧栏常驻状态行 +
+  服务状态面板（TTS running/degraded/disabled 三态、GSV 状态、ASR、LLM、存储）。
+- 文档：`deploy.example.json`（空口令模板，原样复制即启动报错）；ADR-0006（受控演示
+  默认值与 BYOK 透传形态）；GLOSSARY 新增「受控演示 / 演示口令 / 免费额度 / BYOK / 审计」；
+  `docs/spec/deployment-demo.md` 补「默认值（M2 落地）」表与状态字段。
+- 测试：`tests/test_deploy_auth.py`、`test_deploy_quota.py`、`test_byok.py`、
+  `test_deploy_ratelimit.py`、`test_deploy_audit.py`（+128 passed / +79 subtests）。
+
+### Changed
+
+- `server.py`：`/api/*` 鉴权/限流门（`_deploy_gate`）、部署三路由、`_chat_post` 的
+  BYOK/额度/审计接线、`_json`/`_file` 审计落行；`main()` 部署配置 fail-fast。
+- `voice_app.py`：`chat(byok_key=)` / `_regenerate_turn(byok_key=)`，`_llm_for` 让一个
+  请求内共用同一 provider；组合根注入 `byok_llm_factory`（请求结束即丢）。
+- `providers.py`：新增 `build_byok_llm()`（薄工厂，仅 DeepSeek，不进全局 getter）。
+- `paths.py`：新增 `DEPLOY_CONFIG`。
+- 票板：M2 六票标 done 并登记验收证据、已知偏差、未验证项与后续候选。
+
+### Fixed
+
+- 代码评审（Standards/Spec 双轴）修复：补 US4「今日被限流次数 / BYOK 使用次数」；
+  BYOK 请求的分类调用改用同一用户 key（不再耗部署者 key）；示例配置空口令 fail-fast；
+  请求期配置异常返回 500 而非断连；去掉 `.scratch` 契约引用与死参数/死字段；F1 BYOK
+  文案与 402 模板判断；F2 消费版本详情接口；F3「常驻」补侧栏状态行；F 线重复 helper 收敛。
+
+### 校验
+
+- 全量测试：**940 passed / 4 skipped / 369 subtests**（`v3.3.1` 基线 812/4/290；
+  `pytest tests audio/tests tts/tests -q -p no:cacheprovider`）。
+- 前端：三套 headless Chrome CDP（fixture 后端）F1 32 / F2 18 / F3 18 checks 全绿，
+  0 JS 异常；`node --check static/app.js` 与既有 node 测试通过。
+- 演示模式关闭（无 `data/deploy.json`）时既有端点行为逐字不变，由 `test_deploy_auth.py`
+  锁定；真实模型/真实 BYOK/公网形态未验证，见 `docs/tickets.md`「未验证项」。
+
 ## [v3.3.1] - 2026-12-08T13:52+08:00
 
 **事件迁移幂等修复（PATCH）**：修复「重启后迁移回填把已 live 落盘的消息重复计入事件流」的缺陷——表现为 timeline/Recall 里同一条消息出现两次、事件计数虚高。

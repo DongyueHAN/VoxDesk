@@ -24,7 +24,7 @@ import signals
 
 paths.install_sys_path()
 
-from events import EventStore  # noqa: E402
+from events import EventStore, message_external_key  # noqa: E402
 from llm import get_api_key  # noqa: E402
 from promote import PERSONA_SECTION, PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
@@ -510,6 +510,8 @@ class VoiceApp:
         payload = 新回答消息字段 + `replaced_index`（store messages 下标）+
         `replaces_response`（被顶掉回答的 response_id，若有）。旧回答的 message
         事件不删不改（只追加原则）；投影/Recall 会同时看到旧/新文本（已知限制）。
+        这里**不写** external_key：该下标已被被替换消息的稳定键占用，写同键会被
+        幂等吞掉；迁移遇到已存在的 `msg:<会话>:<下标>` 键会跳过，重启不重复回填。
         """
         try:
             payload = dict(assistant_msg)
@@ -749,16 +751,28 @@ class VoiceApp:
         )
         if turn_trace is not None:
             user_msg["auto_turn"] = turn_trace
-        self.store.append_turns(conversation_id, user_msg, assistant_msg)
-        self._append_message_events(conversation_id, user_msg, assistant_msg)
+        chat = self.store.append_turns(conversation_id, user_msg, assistant_msg)
+        # 稳定幂等键：消息在会话 JSON messages 里的 0-based 下标（与迁移回填
+        # 同一形状），重启后迁移不会重复回填已 live 落盘的消息。
+        first_index = max(0, len(chat.get("messages") or []) - 2)
+        self._append_message_events(
+            conversation_id, user_msg, assistant_msg, first_index=first_index
+        )
 
     def _append_message_events(
-        self, conversation_id: str, user_msg: dict, assistant_msg: dict
+        self,
+        conversation_id: str,
+        user_msg: dict,
+        assistant_msg: dict,
+        *,
+        first_index: int | None = None,
     ) -> None:
         """把本轮 user/assistant 追加为 message 事件（A1；旁路，失败只告警）。
 
         JSON 会话历史（`store.append_turns`）是主记录，事件供投影/Recall；
         事件库坏了不能让聊天失败，所以这里兜住全部异常，只打印警告。
+        `first_index` 非空时给两条事件写稳定幂等键 `msg:<会话>:<下标>`（与
+        迁移回填同形状），避免重启后迁移重复回填。
         """
         try:
             event_store = self.events()
@@ -768,9 +782,16 @@ class VoiceApp:
                 flush=True,
             )
             return
-        for message in (user_msg, assistant_msg):
+        for offset, message in enumerate((user_msg, assistant_msg)):
+            external_key = (
+                None
+                if first_index is None
+                else message_external_key(conversation_id, first_index + offset)
+            )
             try:
-                event_store.append_message(conversation_id, message, source="live")
+                event_store.append_message(
+                    conversation_id, message, source="live", external_key=external_key
+                )
             except Exception as exc:  # noqa: BLE001 - 事件是旁路
                 print(
                     f"[voice_app] 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",

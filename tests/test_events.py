@@ -27,7 +27,7 @@ for candidate in (str(ROOT), str(ROOT / "audio" / "src"), str(ROOT / "tts" / "sr
 
 import store  # noqa: E402
 import voice_app  # noqa: E402
-from events import EventStore  # noqa: E402
+from events import EventStore, message_external_key  # noqa: E402
 from providers import Reply  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
@@ -467,6 +467,108 @@ class MigrationTests(StoreCase):
         self.assertEqual(result["appended"], 5)
 
 
+class MigrationLiveDedupTests(unittest.TestCase):
+    """v3.3.1 回归：迁移不得重复回填已 live 落盘（或旧库无键 live）的消息。
+
+    历史缺陷：`migrate_legacy_store()` 每次启动都全量扫 JSON，幂等只靠旧
+    `migrate:<chat>:<i>` 键；live 事件当时没有键 → 每次重启给同一批消息再
+    回填一份，timeline/Recall 出现重复。修复：live 写入稳定 `msg:<chat>:<i>`
+    键；迁移按「新旧幂等键 +（role,text,occurred_at）内容」去重。
+    """
+
+    CHAT_ID = "d" * 32
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.chats = self.base / "chats"
+        self.chats.mkdir()
+        self.archive = self.base / "archive"
+        self.archive.mkdir()
+        self.store = EventStore(self.base / "events.db")
+        self.addCleanup(self._tmp.cleanup)  # LIFO：先关库、再删临时目录（Windows 锁）
+        self.addCleanup(self.store.close)
+
+    def _write_chat(self, messages: list[dict]) -> None:
+        data = {
+            "id": self.CHAT_ID,
+            "title": "重启测试",
+            "mode": "general",
+            "created_at": "2026-12-01T10:00:00+0800",
+            "updated_at": "2026-12-01T10:00:10+0800",
+            "messages": messages,
+        }
+        (self.chats / f"{self.CHAT_ID}.json").write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def _migrate(self) -> dict:
+        return self.store.migrate_legacy_store(self.chats, self.archive)
+
+    @staticmethod
+    def _messages() -> list[dict]:
+        return [
+            {"role": "user", "text": "重启前的问题", "source": "text",
+             "created_at": "2026-12-01T10:00:00+0800"},
+            {"role": "assistant", "text": "重启前的回答", "model": "fake-model",
+             "sources": [], "tool_rounds": 0, "llm_ms": 50,
+             "created_at": "2026-12-01T10:00:05+0800"},
+        ]
+
+    def test_live_events_with_stable_keys_are_not_backfilled(self):
+        messages = self._messages()
+        self._write_chat(messages)
+        for index, message in enumerate(messages):
+            self.store.append_message(
+                self.CHAT_ID, message, source="live",
+                external_key=message_external_key(self.CHAT_ID, index),
+            )
+        result = self._migrate()
+        self.assertEqual((result["appended"], result["existing"]), (0, 2))
+        self.assertEqual(self.store.stats()["events"], 2)
+        self.assertEqual(len(self.store.timeline(self.CHAT_ID)), 2)
+
+    def test_legacy_live_events_without_keys_deduped_by_content(self):
+        messages = self._messages()
+        self._write_chat(messages)
+        for message in messages:  # 本修复前的 live 写入：无 external_key
+            self.store.append_message(self.CHAT_ID, message, source="live")
+        result = self._migrate()
+        self.assertEqual(result["appended"], 0)
+        self.assertEqual(result["existing"], 2)
+        self.assertEqual(self.store.stats()["events"], 2)
+        self.assertEqual(len(self.store.timeline(self.CHAT_ID)), 2)
+
+    def test_partial_legacy_backfill_only_missing_messages(self):
+        four = [
+            {"role": "user", "text": "一", "created_at": "2026-12-01T10:00:00+0800"},
+            {"role": "assistant", "text": "二", "created_at": "2026-12-01T10:00:01+0800"},
+            {"role": "user", "text": "三", "created_at": "2026-12-01T10:00:02+0800"},
+            {"role": "assistant", "text": "四", "created_at": "2026-12-01T10:00:03+0800"},
+        ]
+        self._write_chat(four)
+        for index in (0, 1):
+            self.store.append_message(
+                self.CHAT_ID, four[index], source="live",
+                external_key=message_external_key(self.CHAT_ID, index),
+            )
+        result = self._migrate()
+        self.assertEqual((result["appended"], result["existing"]), (2, 2))
+        self.assertEqual(len(self.store.timeline(self.CHAT_ID)), 4)
+        self.assertEqual(self.store.stats()["events"], 4)
+
+    def test_old_migration_key_is_still_idempotent(self):
+        messages = self._messages()
+        self._write_chat(messages)
+        self.store.append_message(  # 旧版迁移写的键仍被识别
+            self.CHAT_ID, messages[0], source="migration",
+            external_key=f"migrate:{self.CHAT_ID}:0",
+        )
+        result = self._migrate()
+        self.assertEqual((result["appended"], result["existing"]), (1, 1))
+        self.assertEqual(self.store.stats()["events"], 2)
+
+
 class FakeLLM:
     """LLMProvider fake：固定 Reply，不碰网络/模型。"""
 
@@ -566,7 +668,7 @@ class VoiceAppEventsTests(unittest.TestCase):
                 self.appended: list = []
                 created.append(self)
 
-            def append_message(self, conversation_id, message, source="live"):
+            def append_message(self, conversation_id, message, source="live", external_key=None):
                 self.appended.append((conversation_id, message["role"], source))
                 return len(self.appended)
 
@@ -581,6 +683,19 @@ class VoiceAppEventsTests(unittest.TestCase):
             [(result["conversation_id"], "user", "live"),
              (result["conversation_id"], "assistant", "live")],
         )
+
+    def test_live_message_events_carry_stable_keys_and_restart_migration_skips(self):
+        # v3.3.1 回归：live 消息带稳定幂等键；重启迁移不得重复回填。
+        result = self.chat(text="重启测试")
+        conversation_id = result["conversation_id"]
+        keys = [e["external_key"] for e in self.store.list_events("message")]
+        self.assertEqual(keys, [f"msg:{conversation_id}:0", f"msg:{conversation_id}:1"])
+        before = self.store.stats()["events"]
+        migrated = self.store.migrate_legacy_store(self.base / "chats", self.base / "archive")
+        self.assertEqual(migrated["appended"], 0)
+        self.assertEqual(migrated["existing"], 2)
+        self.assertEqual(self.store.stats()["events"], before)
+        self.assertEqual(len(self.store.timeline(conversation_id)), 2)
 
 
 class DummyVoiceApp:

@@ -36,6 +36,18 @@ SOURCE_MIGRATION = "migration"
 MESSAGE_TYPE = "message"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LIKE_ESCAPE = "\\"
+LEGACY_MIGRATION_KEY_PREFIX = "migrate:"
+
+
+def message_external_key(conversation_id: str, index: int) -> str:
+    """message 事件的稳定幂等键（live 写入与历史回填共用）：`msg:<会话>:<下标>`。
+
+    `index` 是消息在会话 JSON `messages` 列表中的 0-based 下标。live 落盘与
+    遗留 JSON 回填使用**同一形状**的键，因此进程重启时 `migrate_legacy_store()`
+    不会把已经 live 记录过的消息再回填一遍；旧库里的 `migrate:<chat>:<i>`
+    键、以及本修复前写入的无键 live 事件，由迁移的「内容去重」兼容。
+    """
+    return f"msg:{conversation_id}:{int(index)}"
 
 _SCHEMA = (
     """
@@ -335,9 +347,17 @@ class EventStore:
         return event_id, True
 
     def append_message(
-        self, conversation_id: str, message_dict: dict, source: str = SOURCE_LIVE
+        self,
+        conversation_id: str,
+        message_dict: dict,
+        source: str = SOURCE_LIVE,
+        external_key: str | None = None,
     ) -> int:
-        """把一个会话消息 dict 追加为 message 事件（时间取消息 created_at）。"""
+        """把一个会话消息 dict 追加为 message 事件（时间取消息 created_at）。
+
+        `external_key` 供 live 写入使用稳定幂等键（`message_external_key()`）：
+        同一条 JSON 消息若因重启/重试被再次写入，不会产生第二个事件。
+        """
         message = dict(message_dict or {})
         parsed = _parse_datetime(message.get("created_at"))
         occurred_at = None if parsed is None else _format_datetime(parsed)
@@ -350,20 +370,55 @@ class EventStore:
             occurred_at=occurred_at,
             source=source,
             payload=payload,
+            external_key=external_key,
         )
 
     # ------------------------------------------------------------------ 迁移
 
+    def _legacy_message_state(self, chat_id: str) -> tuple[set[str], list[dict]]:
+        """迁移用：读出某会话已有 message 事件的幂等键与内容候选。
+
+        内容候选用于兼容两类历史数据：①旧版迁移写的 `migrate:<chat>:<i>` 键；
+        ②本修复前写入的、没有 external_key 的 live 事件。调用方必须已持有
+        `self._lock`（`_connect` 的约定）。
+        """
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT id, external_key, occurred_at, payload FROM events "
+            "WHERE conversation_id = ? AND type = ? ORDER BY id",
+            (chat_id, MESSAGE_TYPE),
+        ).fetchall()
+        keys = {str(row["external_key"]) for row in rows if row["external_key"]}
+        candidates: list[dict] = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            candidates.append(
+                {
+                    "id": int(row["id"]),
+                    "role": str(payload.get("role") or ""),
+                    "text": str(payload.get("text") or ""),
+                    "occurred_at": str(row["occurred_at"] or ""),
+                    "used": False,
+                }
+            )
+        return keys, candidates
+
     def migrate_legacy_store(
         self, chats_dir: str | Path | None = None, archive_dir: str | Path | None = None
     ) -> dict:
-        """把 store.py 的 JSON 会话历史全量回填为 message 事件。
+        """把 store.py 的 JSON 会话历史回填为 message 事件（幂等，不重复 live 消息）。
 
         活跃 + 归档目录都扫（默认 paths.CHATS_DIR / paths.ARCHIVE_DIR，调用时
-        解析，可注入）。每条消息都给稳定 external_key（`migrate:<chat>:<i>`），
-        因此重复调用不产生重复事件。occurred_at 取消息 created_at，解析失败
-        依次退到会话 updated_at / created_at / 文件 mtime。回填后从事件整表
-        重建投影，返回计数与逐项错误（不抛：单个坏文件不阻塞其余历史）。
+        解析，可注入）。每条消息使用稳定 `external_key`（`msg:<chat>:<i>`，
+        与 live 写入同一形状），因此重复调用不产生重复事件。**与 live 事件的
+        去重**：先按新/旧幂等键跳过；键不存在时再按（role, text, occurred_at）
+        内容匹配已有事件——这样旧库里没有 external_key 的 live 事件、以及旧版
+        `migrate:` 键都不会被再回填一遍。occurred_at 取消息 created_at，解析
+        失败依次退到会话 updated_at / created_at / 文件 mtime。回填后从事件
+        整表重建投影，返回计数与逐项错误（不抛：单个坏文件不阻塞其余历史）。
         """
         active = Path(chats_dir) if chats_dir is not None else Path(paths.CHATS_DIR)
         archived = Path(archive_dir) if archive_dir is not None else Path(paths.ARCHIVE_DIR)
@@ -390,29 +445,68 @@ class EventStore:
                     except (OSError, OverflowError):
                         session_time = _now()
                 fallback = _format_datetime(session_time)
-                for index, message in enumerate(data["messages"]):
-                    if not isinstance(message, dict):
-                        errors.append(f"{path}[{index}]: 消息格式异常")
-                        continue
-                    messages += 1
-                    occurred = _parse_datetime(message.get("created_at"))
-                    occurred_at = _format_datetime(occurred) if occurred is not None else fallback
-                    payload = _message_payload(
-                        message, default_source=SOURCE_MIGRATION, occurred_at=occurred_at
-                    )
-                    _, created = self._append_event(
-                        MESSAGE_TYPE,
-                        conversation_id=chat_id,
-                        response_id=message.get("response_id"),
-                        occurred_at=occurred_at,
-                        source=SOURCE_MIGRATION,
-                        payload=payload,
-                        external_key=f"migrate:{chat_id}:{index}",
-                    )
-                    if created:
-                        appended += 1
-                    else:
-                        existing += 1
+                with self._lock:
+                    existing_keys, candidates = self._legacy_message_state(chat_id)
+                    for index, message in enumerate(data["messages"]):
+                        if not isinstance(message, dict):
+                            errors.append(f"{path}[{index}]: 消息格式异常")
+                            continue
+                        messages += 1
+                        occurred = _parse_datetime(message.get("created_at"))
+                        occurred_at = (
+                            _format_datetime(occurred) if occurred is not None else fallback
+                        )
+                        stable_key = message_external_key(chat_id, index)
+                        legacy_key = f"{LEGACY_MIGRATION_KEY_PREFIX}{chat_id}:{index}"
+                        if stable_key in existing_keys or legacy_key in existing_keys:
+                            existing += 1
+                            continue
+                        role = str(message.get("role") or "")
+                        text = str(message.get("text") or "")
+                        matched = None
+                        for candidate in candidates:
+                            if candidate["used"]:
+                                continue
+                            if candidate["role"] != role or candidate["text"] != text:
+                                continue
+                            if (
+                                candidate["occurred_at"]
+                                and occurred_at
+                                and candidate["occurred_at"] != occurred_at
+                            ):
+                                continue
+                            matched = candidate
+                            break
+                        if matched is not None:
+                            matched["used"] = True
+                            existing += 1
+                            continue
+                        payload = _message_payload(
+                            message, default_source=SOURCE_MIGRATION, occurred_at=occurred_at
+                        )
+                        _, created = self._append_event(
+                            MESSAGE_TYPE,
+                            conversation_id=chat_id,
+                            response_id=message.get("response_id"),
+                            occurred_at=occurred_at,
+                            source=SOURCE_MIGRATION,
+                            payload=payload,
+                            external_key=stable_key,
+                        )
+                        if created:
+                            appended += 1
+                        else:
+                            existing += 1
+                        existing_keys.add(stable_key)
+                        candidates.append(
+                            {
+                                "id": -1,
+                                "role": role,
+                                "text": text,
+                                "occurred_at": occurred_at,
+                                "used": True,
+                            }
+                        )
         self.rebuild()
         if errors:
             print(f"[events] 迁移跳过 {len(errors)} 项：{errors[0]}", flush=True)

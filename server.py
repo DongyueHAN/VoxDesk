@@ -407,7 +407,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html", "/app", "/app.html"):
             self._file(STATIC / "app.html", "text/html; charset=utf-8")
         elif path in ("/voice", "/voice.html"):
-            self._file(STATIC / "voice.html", "text/html; charset=utf-8")
+            # 旧声纹页已于 v3.3.0 退役（w0.4 遗留、与主应用脱节）：302 到主应用。
+            self._redirect("/")
         elif path == "/api/avatar":
             import avatar as _avatar
             self._json(_avatar.contract())
@@ -760,6 +761,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _error(self, exc: StoreError) -> None:
         self._json({"error": str(exc), "type": type(exc).__name__}, int(getattr(exc, "status", 500) or 500))
+
+    def _redirect(self, location: str, code: int = 302) -> None:
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
     def _file(self, path: Path, ctype: str = "application/octet-stream") -> None:
         if not path.exists():

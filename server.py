@@ -252,7 +252,7 @@ def _cookie_token(cookie_header: str | None, name: str) -> str | None:
 
 
 def _deploy_set_cookie(name: str, value: str, *, max_age: int) -> str:
-    """契约 §3 的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
+    """`docs/spec/deployment-demo.md`「方案」鉴权条的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
     return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
 
 
@@ -846,7 +846,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------- 部署路由
     def _deploy_login_post(self) -> None:
-        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（契约 §3）。
+        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（`docs/spec/deployment-demo.md`「方案」鉴权条）。
 
         body 坏/非对象仍走既有 `ValueError` → 400；口令错/缺失 → 401
         `DeployAuthError`。演示模式关闭时没有可校验口令，按错误口令处理。
@@ -949,11 +949,11 @@ class Handler(BaseHTTPRequestHandler):
             if name in fields:
                 context[name] = fields[name]
 
-    def _deploy_audit_finish(self, code: int) -> None:  # noqa: ARG002 - 状态码不落盘
+    def _deploy_audit_finish(self) -> None:
         """写一行审计（同一请求只写一次）；审计失败绝不冒泡影响响应。
 
-        契约 §4 只记 7 个字段：状态码/路径/query/Cookie/正文/错误文案一律
-        不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
+        `docs/spec/deployment-demo.md`「方案」审计条只记 7 个字段：状态码/路径/query/Cookie/正文/错误
+        文案一律不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
         """
         context = getattr(self, "_audit_context", None)
         if context is None or context.get("written"):
@@ -994,7 +994,7 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         # D3：审计先于写响应落盘——客户端一拿到响应，本请求的行已经写完
         # （避免"响应已发出但审计还在写"的竞态；无上下文则 no-op）。
-        self._deploy_audit_finish(code)
+        self._deploy_audit_finish()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -1019,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": f"{path.name} 不存在"}, 404)
             return
         data = path.read_bytes()
-        self._deploy_audit_finish(200)  # D3：`/api/wav/*` 成功也记一行（先于响应）
+        self._deploy_audit_finish()  # D3：`/api/wav/*` 成功也记一行（先于响应）
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

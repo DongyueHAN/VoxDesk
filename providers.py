@@ -801,3 +801,21 @@ class DeepSeekLLM:
             return reply
         except DeepSeekError as exc:
             raise LLMError(str(exc)) from exc
+
+
+def build_byok_llm(api_key: str) -> LLMProvider:
+    """BYOK 薄工厂：**仅 DeepSeek 模板**的用户 key per-request adapter。
+
+    契约（`docs/spec/deployment-demo.md`「BYOK」/ contracts.md §3）：
+
+    - v1 只接受 DeepSeek（条款允许服务器中转；Anthropic/OpenAI 不支持）；
+      调用方 `server._chat_post` 已按活动模板拦掉不支持的情形。
+    - 返回的 adapter **只在当前 HTTP 请求生命周期内使用**：不进全局 getter、
+      不缓存、不替换 `VoiceApp` 的 llm seam；`api_key` 只存本 adapter 的
+      transport 构造参数，首次 `complete()` 才懒构造 transport。
+    - 不打印/不记录 key；异常文案来自 transport（上游响应），本工厂不拼接 key。
+
+    组合根 `server.app()` 把本函数作为 `byok_llm_factory` 注入 `VoiceApp`，
+    编排层因此不直接构造具体模型类（ADR-0012）。
+    """
+    return DeepSeekLLM(api_key=api_key)

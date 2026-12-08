@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from auto_turn import TurnManager
@@ -30,6 +30,7 @@ from promote import PERSONA_SECTION, PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
     ASRProvider,
+    LLMError,
     LLMProvider,
     Reply,
     ToolExecutor,
@@ -87,6 +88,7 @@ class VoiceApp:
         recall_mode: str | None = None,
         promotion: PromotionStore | None = None,
         skills: SkillStore | None = None,
+        byok_llm_factory: Callable[[str], LLMProvider] | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -134,6 +136,10 @@ class VoiceApp:
         `compile_current(mode, skill_index=...)`），**正文**不进入前缀，由
         模型经 `read_skill` 工具按需取；技能索引读取失败只告警、退化为无
         技能段，不影响聊天主链路。
+        可选 byok_llm_factory（D2）由组合根注入（`providers.build_byok_llm`）：
+        `chat(byok_key=...)` 时用它为**本请求**造一个 LLMProvider（用户 key
+        经服务器中转，不落盘/不缓存）；不传时 `app.llm()` 是唯一 LLM，行为
+        逐字不变。工厂未注入却收到 key → `LLMError("BYOK 不受支持")`。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -146,6 +152,7 @@ class VoiceApp:
         self._recall_mode = resolve_recall_mode(recall_mode)
         self._promotion: PromotionStore | None = promotion
         self._skills: SkillStore | None = skills
+        self._byok_llm_factory: Callable[[str], LLMProvider] | None = byok_llm_factory
         self._context_promote_marks: dict[str, int] = {}
         self._context_promote_lock = threading.Lock()
         self._tts_lock = threading.Lock()
@@ -319,11 +326,14 @@ class VoiceApp:
         turn_trace: dict | None = None,
         track_playback: bool = False,
         regenerate_index: int | None = None,
+        byok_key: str | None = None,
     ) -> dict:
         """一轮对话：解析会话 → 隐式阈值边界 → 组装消息 → LLM → 落库 → 播报。
 
         `regenerate_index` 给定时走**重新生成**分支（`_regenerate_turn`）：就地
         替换 store 里该下标的 assistant 回答、不追加 user；详见方法 docstring。
+        `byok_key`（D2）非空时本请求用 `byok_llm_factory` 造的用户 key LLM
+        （不改 `app.llm()` 状态）；None 时行为逐字不变。
         """
         if regenerate_index is not None:
             # 重新生成 = 就地替换（design §事件与候选）：用历史重新生成一条回答
@@ -334,6 +344,7 @@ class VoiceApp:
                 web=web,
                 speak=speak,
                 regenerate_index=regenerate_index,
+                byok_key=byok_key,
             )
         text = str(text or "").strip()
         if not text:
@@ -352,7 +363,7 @@ class VoiceApp:
             # 达到阈值的那一轮起 system 前缀含新规则（回复内容只因此改变）。
             self._maybe_promote_implicit(conversation_id, mode)
             messages = self._build_messages(chat, mode=mode, text=text, web=web)
-            reply, llm_ms = self._answer(messages, web=web)
+            reply, llm_ms = self._answer(messages, web=web, byok_key=byok_key)
         except Exception:
             if created_new:
                 try:
@@ -412,6 +423,7 @@ class VoiceApp:
         web: bool,
         speak: bool,
         regenerate_index: int,
+        byok_key: str | None = None,
     ) -> dict:
         """重新生成：用历史重新生成一条回答，**就地替换**被顶掉的旧回答。
 
@@ -468,7 +480,7 @@ class VoiceApp:
         request_messages = self._build_messages(
             history, mode=mode, text=question, web=web, include_user=False
         )
-        reply, llm_ms = self._answer(request_messages, web=web)
+        reply, llm_ms = self._answer(request_messages, web=web, byok_key=byok_key)
         emotion, emotion_ms = self._express(reply.text, mode=mode)
         assistant_msg = self._assistant_message(
             reply, llm_ms=llm_ms, emotion=emotion, speak=speak
@@ -633,8 +645,15 @@ class VoiceApp:
             return ""
         return format_recall_injection(result)
 
-    def _answer(self, messages: list[dict], *, web: bool) -> tuple[Reply, float]:
+    def _answer(
+        self, messages: list[dict], *, web: bool, byok_key: str | None = None
+    ) -> tuple[Reply, float]:
         """经 `LLMProvider` seam 单入口：工具视图按 web 开关过滤后交给共享工具循环。
+
+        **BYOK（D2）**：`byok_key` 非空且有工厂时，用工厂为**本请求**造一个
+        LLMProvider（用户 key 经服务器中转）；不写 `self._llm_provider`，请求
+        结束即丢引用。没有工厂却收到 key → `LLMError("BYOK 不受支持")`。
+        `byok_key is None` 时行为逐字不变（用注入的 `app.llm()`）。
 
         **工具可用性边界（code-review 修复）**：web 只过滤联网工具
         （`providers.WEB_TOOL_NAMES` = web_search / web_fetch）；本地工具
@@ -655,7 +674,12 @@ class VoiceApp:
             tools = None
         else:
             tools = providers.filter_tools_for_web(executor, web=web)
-        reply = self.llm().complete(messages, tools=tools, max_rounds=3)
+        llm = self.llm()
+        if byok_key:
+            if self._byok_llm_factory is None:
+                raise LLMError("BYOK 不受支持")
+            llm = self._byok_llm_factory(byok_key)  # 本请求专用；不写回 self._llm_provider
+        reply = llm.complete(messages, tools=tools, max_rounds=3)
         llm_ms = (time.perf_counter() - t0) * 1000
         return reply, llm_ms
 

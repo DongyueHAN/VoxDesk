@@ -200,16 +200,19 @@ class DeployGateTests(unittest.TestCase):
         self.assertFalse(state.enabled)
         self.assertIsNone(state.check_request(self.request_info("/api/health")))
 
-    def test_hook_chain_order(self) -> None:
-        """扩展缝：三个钩子按 rate → auth → quota 调用；前一个拒绝即短路。"""
+    def test_hook_chain_order_is_rate_then_auth(self) -> None:
+        """门链只有 rate → auth：额度不在链里（门看不到 byok_key，D2 修正）。"""
         state, _ = make_state()
         calls: list[str] = []
         denial = deploy.Denial(429, {"error": "too many", "type": "FakeRate"})
         state._check_rate = lambda info: calls.append("rate") or denial  # type: ignore[method-assign]
         state._check_auth = lambda info: calls.append("auth") or None  # type: ignore[method-assign]
-        state._check_quota = lambda info: calls.append("quota") or None  # type: ignore[method-assign]
         self.assertIs(state.check_request(self.request_info("/api/chat")), denial)
         self.assertEqual(calls, ["rate"])
+
+        state._check_rate = lambda info: calls.append("rate") or None  # type: ignore[method-assign]
+        self.assertIsNone(state.check_request(self.request_info("/api/chat")))
+        self.assertEqual(calls, ["rate", "rate", "auth"])
 
 
 class DeployStatusTests(unittest.TestCase):
@@ -262,11 +265,6 @@ class DeployStatusTests(unittest.TestCase):
     def test_disabled_status_reports_byok_templates_too(self) -> None:
         state = deploy.DeployState.disabled(active_template=lambda: "deepseek")
         self.assertEqual(state.status()["byok_templates"], ["deepseek"])
-
-    def test_record_usage_is_a_noop_in_d1(self) -> None:
-        state, _ = make_state()
-        self.assertIsNone(state.record_usage({"total_tokens": 10}, byok=False))
-        self.assertIsNone(state.record_usage(None, byok=True))
 
 
 class FakeStore:

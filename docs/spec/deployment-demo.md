@@ -18,6 +18,22 @@ M1 后端能力齐全，但部署面为零：服务没有鉴权、没有限流�
 - **状态面板数据**：`/api/health` 已有 `tts_engine`/`tts_degraded`/`tts_service`；新增 additive `GET /api/deploy/status`（今日已用/剩余预算、限流窗口、BYOK 可用模板、是否启用演示模式）。
 - **默认关闭**：`data/deploy.json` 不存在时保持现状（本机单用户，不鉴权/不限流/不预算），避免影响本地开发。
 
+## 默认值（本轮实现落地）
+
+`data/deploy.json` 只需写 `password`（部署者线下分发），其余可省；仓根的
+`deploy.example.json` 是可直接改用的模板。文件**不存在**才关闭演示模式；
+存在但 JSON 坏 / `password` 缺失或空 → 启动期报 `DeployConfigError`，不静默降级。
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `password` | 必填，无默认 | 非空字符串；演示访问口令 |
+| `daily_token_budget` | `200000` | 免费池每日 token 预算 |
+| `rate_limit_per_minute` | `60` | 单 IP 固定窗口请求数/分钟 |
+| `session_ttl_hours` | `12` | 登录会话有效期（小时） |
+| `audit_log` | `data/audit.jsonl` | 审计 JSONL 路径 |
+| `audit_max_bytes` | `5242880` | 审计文件滚动上限（字节） |
+| `cookie_name` | `voxdesk_deploy` | 会话 Cookie 名（HttpOnly / SameSite=Lax / Path=/） |
+
 ## User stories
 
 1. 未登录访客调 `/api/chat` 被拒（401），页面提示输入演示口令。

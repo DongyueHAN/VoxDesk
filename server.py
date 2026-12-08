@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -23,13 +24,14 @@ OUT.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(ROOT))
 
+import deploy  # noqa: E402
 import events  # noqa: E402
 import paths  # noqa: E402
 import promote  # noqa: E402
 import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
-from llm import DeepSeekError, load_env  # noqa: E402
+from llm import DeepSeekError, active_template, load_env  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
 from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from skills import SkillStore, SkillsToolExecutor  # noqa: E402
@@ -84,8 +86,11 @@ def _as_bool(value: object, default: bool) -> bool:
 
 
 APP: voice_app.VoiceApp | None = None
+DEPLOY: deploy.DeployState | None = None
+"""受控演示状态（D1）：`None` 表示尚未加载；测试可直接覆盖本模块变量。"""
 _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
+_deploy_lock = threading.Lock()
 
 
 def _build_tts_engine(config: TTSConfig):
@@ -199,6 +204,43 @@ def app(
             recall_mode=mode, promotion=promotion, skills=skill_store,
         )
     return APP
+
+
+def _deploy_state() -> deploy.DeployState:
+    """D1：惰性加载部署配置并缓存（`main()` 启动期也会先走一次做 fail-fast）。
+
+    文件不存在 → 演示模式关闭（`DeployState.disabled()`，行为与 v3.3.1 完全
+    一致）；文件存在但坏 → `deploy.DeployConfigError` 向上抛，不静默降级成
+    "不鉴权"。测试覆盖 `server.DEPLOY` 即可绕过磁盘配置。
+    """
+    global DEPLOY
+    if DEPLOY is None:
+        with _deploy_lock:
+            if DEPLOY is None:
+                config = deploy.load_deploy_config(paths.DEPLOY_CONFIG)
+                if config is None:
+                    DEPLOY = deploy.DeployState.disabled(active_template=active_template)
+                else:
+                    DEPLOY = deploy.DeployState(config, active_template=active_template)
+    return DEPLOY
+
+
+def _cookie_token(cookie_header: str | None, name: str) -> str | None:
+    """从 `Cookie` 头取指定名字的 token；缺失/解析失败 → None。"""
+    if not cookie_header:
+        return None
+    try:
+        jar = SimpleCookie()
+        jar.load(cookie_header)
+    except (CookieError, ValueError):
+        return None
+    morsel = jar.get(name)
+    return morsel.value if morsel is not None else None
+
+
+def _deploy_set_cookie(name: str, value: str, *, max_age: int) -> str:
+    """契约 §3 的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
+    return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
 
 
 @dataclass
@@ -404,6 +446,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if self._deploy_gate(path):
+            return
         if path in ("/", "/index.html", "/app", "/app.html"):
             self._file(STATIC / "app.html", "text/html; charset=utf-8")
         elif path in ("/voice", "/voice.html"):
@@ -415,6 +459,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path == "/api/health":
             self._json(app().status())
+        elif path == "/api/deploy/status":
+            self._json(_deploy_state().status())
         elif path == "/api/versions":
             promotion = app().promotion()
             self._json({
@@ -472,6 +518,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if self._deploy_gate(path):
+                return
+            if path == "/api/deploy/login":
+                self._deploy_login_post()
+                return
+            if path == "/api/deploy/logout":
+                self._deploy_logout_post()
+                return
             if path == "/api/playback/interrupted":
                 body = self._read_json()
                 if app().turns is None:
@@ -548,6 +602,8 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ PATCH / DELETE
     def do_PATCH(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if self._deploy_gate(path):
+            return
         if not path.startswith("/api/chats/"):
             self._json({"error": "not found"}, 404)
             return
@@ -563,6 +619,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if self._deploy_gate(path):
+            return
         if not path.startswith("/api/chats/"):
             self._json({"error": "not found"}, 404)
             return
@@ -725,6 +783,40 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("enabled 必须是布尔值")
         self._json({"ok": True, **app().promotion().set_policy_enabled(policy_id, enabled)})
 
+    # ---------------------------------------------------------- 部署路由
+    def _deploy_login_post(self) -> None:
+        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（契约 §3）。
+
+        body 坏/非对象仍走既有 `ValueError` → 400；口令错/缺失 → 401
+        `DeployAuthError`。演示模式关闭时没有可校验口令，按错误口令处理。
+        """
+        state = _deploy_state()
+        body = self._read_json()
+        password = body.get("password")
+        session = state.login(password) if isinstance(password, str) else None
+        if session is None:
+            self._json({"error": "演示口令不正确", "type": "DeployAuthError"}, 401)
+            return
+        self._json(
+            {"ok": True, "expires_at": deploy.iso8601(session.expires_at)},
+            headers={
+                "Set-Cookie": _deploy_set_cookie(
+                    state.cookie_name,
+                    session.token,
+                    max_age=int(round(state.session_ttl_seconds)),
+                )
+            },
+        )
+
+    def _deploy_logout_post(self) -> None:
+        """`POST /api/deploy/logout`：注销会话并清 Cookie（`Max-Age=0`）。"""
+        state = _deploy_state()
+        state.logout(_cookie_token(self.headers.get("Cookie"), state.cookie_name))
+        self._json(
+            {"ok": True},
+            headers={"Set-Cookie": _deploy_set_cookie(state.cookie_name, "", max_age=0)},
+        )
+
     def _timbre_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -735,6 +827,32 @@ class Handler(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(length)
         self._json(timbre.analyze_pcm16(raw))
+
+    # ------------------------------------------------------------------ 部署门
+    def _deploy_gate(self, path: str) -> bool:
+        """D1 鉴权门（D3 的限流也挂在这条 `check_request` 链上）。
+
+        只拦 `/api/*`：静态页/资源不拦（页面能开，由前端弹登录框，F1）。
+        `POST /api/deploy/login` 的免鉴权在 `DeployState._check_auth` 里豁免，
+        所以它仍然会进 D3 的限流。返回 True 表示拒绝响应已写好。
+        """
+        if not path.startswith("/api/"):
+            return False
+        state = _deploy_state()
+        denial = state.check_request(
+            deploy.RequestInfo(
+                ip=self.client_address[0],
+                method=self.command,
+                path=path,
+                cookie_token=_cookie_token(
+                    self.headers.get("Cookie"), state.cookie_name
+                ),
+            )
+        )
+        if denial is None:
+            return False
+        self._json(denial.payload, denial.status, headers=denial.headers)
+        return True
 
     # ------------------------------------------------------------------ 工具
     def _read_json(self) -> dict:
@@ -750,12 +868,16 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("JSON 必须是对象")
         return body
 
-    def _json(self, obj: dict, code: int = 200) -> None:
+    def _json(
+        self, obj: dict, code: int = 200, headers: dict[str, str] | None = None
+    ) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -790,6 +912,12 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
     args = ap.parse_args()
+
+    try:
+        _deploy_state()  # 部署配置 fail-fast：坏配置启动即报，不静默关闭鉴权
+    except deploy.DeployConfigError as exc:
+        print(f"[startup] 部署配置错误：{exc}", flush=True)
+        return 2
 
     print("准备 TTS 运行时并预热模型…", flush=True)
     t0 = time.perf_counter()

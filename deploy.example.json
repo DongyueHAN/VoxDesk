@@ -1,0 +1,9 @@
+{
+  "password": "请改成你的演示口令",
+  "daily_token_budget": 200000,
+  "rate_limit_per_minute": 60,
+  "session_ttl_hours": 12,
+  "audit_log": "data/audit.jsonl",
+  "audit_max_bytes": 5242880,
+  "cookie_name": "voxdesk_deploy"
+}

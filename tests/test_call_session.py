@@ -246,6 +246,24 @@ class CallSessionTests(unittest.TestCase):
         met = out.find(lambda m: m.get("t") == "metrics", 3)
         self.assertTrue(met and met["interrupted"])
 
+    def test_playback_residual_does_not_interrupt_or_reach_segmenter(self) -> None:
+        session, out, _ = self.make(FakeApp(), vad=FakeVAD(value=0.95))
+        now = time.perf_counter()
+        session._turn_open = True
+        session._audio_started_at = now - 1
+        session._play_until = now + 10
+        session._playback_rms = 0.3
+        with mock.patch.object(session._seg, "push", return_value=[]) as push:
+            for _ in range(20):
+                session._process_block(np.full(call_session.VAD_FRAME, 0.025, dtype=np.float32))
+            self.assertTrue(all(call.args[0] == 0.0 for call in push.call_args_list))
+            self.assertFalse(out.of("barge"))
+
+            for _ in range(8):
+                session._process_block(np.full(call_session.VAD_FRAME, 0.12, dtype=np.float32))
+            self.assertEqual(out.of("barge")[0]["reason"], "vad")
+            self.assertEqual(sum(call.args[0] == 0.95 for call in push.call_args_list), 8)
+
     # ------------------------------------------------------------------ 3. 客户端打断
 
     def test_client_barge(self) -> None:

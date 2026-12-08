@@ -370,8 +370,41 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 .call-host { position: relative; width: 100%; height: 100%; min-height: 0; }
 /* 陪伴态隐藏文字区/输入区/像素表情台（它们的 display 会盖掉 [hidden]） */
 .messages[hidden], .composer-wrap[hidden], .companion-stage[hidden] { display: none !important; }
-.call-entry {
-  border: 1px solid var(--line, #e7e9ef); background: #fff; color: var(--accent, #4d6bfe);
-  border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer;
+
+
+.api-key-entry, .api-key-actions button {
+  color: var(--text, #23304b);
+  border: 1px solid var(--line, #dfe3ed);
+  background: #fff;
+  border-radius: 9px;
+  padding: 7px 10px;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.call-entry:hover { background: var(--accent-soft, #eef2ff); }
+.api-key-entry:hover, .api-key-actions button:hover { border-color: var(--accent, #4d6bfe); }
+.api-key-dialog {
+  color: #23304b;
+  border: 1px solid #dfe3ed;
+  border-radius: 16px;
+  background: #fff;
+  width: min(420px, calc(100vw - 32px));
+  padding: 22px;
+  box-sizing: border-box;
+}
+.api-key-dialog::backdrop { background: rgba(22, 28, 44, .38); }
+.api-key-dialog form { display: grid; gap: 11px; }
+.api-key-dialog h2, .api-key-dialog p { margin: 0; }
+.api-key-dialog h2 { font-size: 19px; }
+.api-key-dialog label { font-size: 13px; font-weight: 600; }
+.api-key-dialog select, .api-key-dialog input {
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid #dfe3ed;
+  border-radius: 8px;
+  font: inherit;
+}
+.api-key-note { color: #58657c; font-size: 12px; }
+.api-key-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; }
+.api-key-actions .api-key-primary { background: #4d6bfe; color: #fff; border-color: #4d6bfe; }
+.api-key-actions button:disabled { opacity: .55; cursor: default; }

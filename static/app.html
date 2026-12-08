@@ -52,8 +52,8 @@
         <label class="switch" title="回答默认朗读；关闭后不再合成语音">
           <input type="checkbox" id="ttsToggle" checked /><span class="switch-track"></span><span>朗读</span>
         </label>
+        <button class="api-key-entry" id="apiKeyEntry" type="button">API 密钥</button>
         <button class="stop-btn" id="stopTTS" hidden>■ 停止</button>
-        <button class="call-entry" id="callEntryTop">打电话</button>
       </div>
     </header>
 
@@ -124,6 +124,23 @@
     </footer>
   </main>
 </div>
+
+<dialog id="apiKeyDialog" class="api-key-dialog">
+  <form id="apiKeyForm">
+    <h2>API 密钥</h2>
+    <p id="apiKeyStatus" role="status"></p>
+    <label for="apiProvider">服务商</label>
+    <select id="apiProvider" required></select>
+    <label for="apiSecret">新密钥</label>
+    <input id="apiSecret" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" placeholder="粘贴 API 密钥" />
+    <p class="api-key-note">密钥保存在本机。保存会自动重启 VoxDesk 并结束正在进行的通话。</p>
+    <div class="api-key-actions">
+      <button id="apiKeyClear" type="button" hidden>清除密钥</button>
+      <button id="apiKeyClose" type="button">关闭</button>
+      <button id="apiKeySave" type="submit" class="api-key-primary">保存并重启</button>
+    </div>
+  </form>
+</dialog>
 
 <audio id="player" preload="auto"></audio>
 <script src="/continuous-dialogue.js"></script>

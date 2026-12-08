@@ -1244,7 +1244,95 @@ async function showHealth() {
   } catch (err) { toast(`服务不可用：${err.message}`, true); }
 }
 
+function bindApiKeySettings() {
+  const entry = $("apiKeyEntry");
+  const dialog = $("apiKeyDialog");
+  const form = $("apiKeyForm");
+  const status = $("apiKeyStatus");
+  const secret = $("apiSecret");
+  const provider = $("apiProvider");
+  const save = $("apiKeySave");
+  const clear = $("apiKeyClear");
+  let busy = false;
+  let saved = false;
+
+  function setBusy(value) {
+    busy = value;
+    for (const control of [save, clear, secret, provider]) control.disabled = value;
+  }
+
+  function showSettings(settings) {
+    const options = Object.entries(settings.providers);
+    provider.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+    provider.value = settings.provider;
+    saved = settings.saved;
+    clear.hidden = !saved;
+    status.textContent = saved ? `已保存 ${settings.providers[settings.provider]} 密钥`
+      : settings.mode === "demo" ? "当前使用离线演示回复。" : "未保存网页密钥。";
+  }
+
+  entry.addEventListener("click", async () => {
+    if (dialog.open) return;
+    dialog.showModal();
+    status.textContent = "正在读取配置…";
+    setBusy(true);
+    try {
+      showSettings(await api("/api/settings/api-key", { cache: "no-store" }));
+      setBusy(false);
+      secret.focus();
+    } catch (err) {
+      status.textContent = err.message;
+    }
+  });
+
+  async function applyKey(key) {
+    if (busy) return;
+    setBusy(true);
+    status.textContent = "正在保存…";
+    try {
+      const pending = await api("/api/settings/api-key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: provider.value, key }),
+      });
+      secret.value = "";
+      status.textContent = "密钥设置已保存，VoxDesk 正在重启…";
+      const deadline = Date.now() + 90000;
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 700));
+        const settings = await api("/api/settings/api-key", { cache: "no-store", signal: AbortSignal.timeout(2500) }).catch(() => null);
+        if (settings && settings.generation !== pending.generation) {
+          showSettings(settings);
+          status.textContent = settings.saved
+            ? `VoxDesk 已恢复，下一次对话使用 ${settings.providers[settings.provider]}。`
+            : "VoxDesk 已恢复，网页密钥已清除。";
+          return;
+        }
+      }
+      status.textContent = "设置已保存，但尚未检测到服务恢复。稍后刷新页面检查状态。";
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const key = secret.value.trim();
+    if (!key) {
+      status.textContent = "请先粘贴新密钥。";
+      return;
+    }
+    applyKey(key);
+  });
+  clear.addEventListener("click", () => { if (saved) applyKey(""); });
+  $("apiKeyClose").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => { secret.value = ""; });
+}
+
 function bind() {
+  bindApiKeySettings();
   $("autoTurnStart").addEventListener("click", () => {
     if (continuous.active) return;
     continuous.stop();
@@ -1303,7 +1391,6 @@ function bind() {
     });
   });
   $("callEntrySide").addEventListener("click", enterCall);
-  $("callEntryTop").addEventListener("click", enterCall);
   $("openSidebar").addEventListener("click", () => $("sidebar").classList.add("open"));
   $("closeSidebar").addEventListener("click", () => $("sidebar").classList.remove("open"));
   $("suggestions").addEventListener("click", (e) => {

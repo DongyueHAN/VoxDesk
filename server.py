@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,12 +27,13 @@ OUT.mkdir(exist_ok=True)
 sys.path.insert(0, str(ROOT))
 
 import events  # noqa: E402
+import llm_templates  # noqa: E402
 import paths  # noqa: E402
 import promote  # noqa: E402
 import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
-from llm import DeepSeekError, load_env  # noqa: E402
+from llm import DeepSeekError, build_transport, get_api_key, load_env  # noqa: E402
 from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
 from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from skills import SkillStore, SkillsToolExecutor  # noqa: E402
@@ -89,6 +92,71 @@ _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
 
 
+_web_key_lock = threading.Lock()
+_restart_event = threading.Event()
+_server_generation = secrets.token_hex(12)
+_web_providers = {
+    "deepseek": "DeepSeek",
+    "openai": "OpenAI",
+    "claude": "Anthropic Claude",
+    "qwen": "通义千问（阿里云百炼）",
+    "glm": "智谱 GLM",
+}
+
+
+def _read_web_llm() -> tuple[str, str]:
+    try:
+        value = json.loads(paths.WEB_LLM_CONFIG.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "", ""
+    if not isinstance(value, dict) or value.get("provider") not in _web_providers or not value.get("key"):
+        raise ValueError("本机 API 密钥配置无效")
+    return value["provider"], value["key"]
+
+
+def _llm_for_web_config(provider: str, key: str):
+    if key:
+        template = llm_templates.BY_NAME[provider]
+        return DeepSeekLLM(transport_factory=lambda: build_transport(
+            template=template, api_key=key, base_url=template.default_base_url,
+        ))
+    if os.environ.get("VOXDESK_LLM", "").strip().lower() == "echo":
+        from call_dev import EchoLLM
+
+        return EchoLLM()
+    return DeepSeekLLM()
+
+
+def _save_web_llm(provider: str, key: str) -> None:
+    path = paths.WEB_LLM_CONFIG
+    if not key:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", prefix=path.name + ".", dir=path.parent, delete=False
+    )
+    staged = Path(handle.name)
+    try:
+        with handle:
+            json.dump({"provider": provider, "key": key}, handle)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _web_key_status() -> dict:
+    provider, key = _read_web_llm()
+    demo = os.environ.get("VOXDESK_LLM", "").strip().lower() == "echo"
+    return {
+        "saved": bool(key),
+        "provider": provider or "deepseek",
+        "providers": _web_providers,
+        "mode": "api" if key else "demo" if demo else "configured" if get_api_key() else "missing",
+        "generation": _server_generation,
+    }
+
+
 def _build_tts_engine(config: TTSConfig):
     """按配置造 TTS 引擎；`http` 默认包降级到 SAPI（B3 降级入口）。
 
@@ -102,6 +170,17 @@ def _build_tts_engine(config: TTSConfig):
     # 显式 VOXDESK_TTS=say（sapi/GSV 都只在 Windows 就绪）；不做平台自动兜底，
     # 保持组合根契约测试（默认 http / 降级 sapi）跨平台不变。
     override = (os.environ.get("VOXDESK_TTS") or "").strip().lower()
+    if override == "qwen-clear":
+        port = int(os.environ.get("VOXDESK_QWEN_PORT", "18836"))
+        return make_engine(
+            "http", base_url=f"http://127.0.0.1:{port}", timeout=45,
+            ref_audio_path="qwen-clear.wav", warmup=False,
+        )
+    if override == "say":
+        voice = os.environ.get("VOXDESK_SAY_VOICE", "Flo (中文（中国大陆）)")
+        primary = make_engine("say", voice=voice, warmup=False)
+        fallback = make_engine("say", voice="Tingting", warmup=False)
+        return FallbackTTSEngine(primary, fallback)
     if override:
         return make_engine(override, config=config, warmup=False)
     primary = make_engine(config.engine, config=config, warmup=False)
@@ -187,13 +266,8 @@ def app(
             config = load_config(paths.TTS_CONFIG)
         engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
-        # v1 通话页移植：VOXDESK_LLM=echo 时不连 DeepSeek（演示/无 key 的机器用）。
-        if (os.environ.get("VOXDESK_LLM") or "").strip().lower() == "echo":
-            from call_dev import EchoLLM  # noqa: PLC0415 - 只有演示模式才需要
-
-            llm = EchoLLM()
-        else:
-            llm = DeepSeekLLM()
+        provider, web_key = _read_web_llm()
+        llm = _llm_for_web_config(provider, web_key)
         mode = recall_mode()
         skill_store = SkillStore()  # A7：索引常驻 + read_skill 按需取正文
         tools = SearchTools()
@@ -210,6 +284,7 @@ def app(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, tts_service=supervisor,
             recall_mode=mode, promotion=promotion, skills=skill_store,
+            web_key_configured=bool(web_key),
         )
     return APP
 
@@ -271,7 +346,8 @@ def prepare(
     supervisor: object | None = None
     supervisor_failure: str | None = None
 
-    if cfg.engine == "http" and cfg.gsv_autostart:
+    override = (os.environ.get("VOXDESK_TTS") or "").strip().lower()
+    if cfg.engine == "http" and cfg.gsv_autostart and override != "qwen-clear":
         factory = supervisor_factory or GSVSupervisor
         state = "failed"
         try:
@@ -296,7 +372,7 @@ def prepare(
         elif state == "disabled" and supervisor is not None:
             status = supervisor.status()
             warnings.append(f"GSV 未启动：{status.get('last_error') or '配置未就绪'}")
-    elif cfg.engine == "http":
+    elif cfg.engine == "http" and override != "qwen-clear":
         warnings.append(
             "gsv_autostart=false：不托管 GSV 进程（使用已在运行的外部服务）"
         )
@@ -410,6 +486,7 @@ def _static_target(relative: str) -> Path | None:
 
 
 class Handler(BaseHTTPRequestHandler):
+    call_port: int | None = None
     server_version = "VoxDeskWeb/0.5"
 
     # ------------------------------------------------------------------ GET
@@ -429,6 +506,14 @@ class Handler(BaseHTTPRequestHandler):
             import avatar as _avatar
             self._json(_avatar.contract())
             return
+        elif path == "/api/call/config":
+            self._json({"port": self.call_port})
+        elif path == "/api/settings/api-key":
+            if not self._local_key_request():
+                self._json({"error": "API 密钥设置仅限本机页面"}, 403)
+                return
+            with _web_key_lock:
+                self._json(_web_key_status())
         elif path == "/api/health":
             self._json(app().status())
         elif path == "/api/versions":
@@ -477,6 +562,7 @@ class Handler(BaseHTTPRequestHandler):
             # 通话页/皮套人资产走 /static/：CSS/JS 必须给正确 MIME，否则浏览器拒用样式表。
             ctype = {
                 ".png": "image/png",
+                ".wav": "audio/wav",
                 ".webp": "image/webp",
                 ".jpg": "image/jpeg",
                 ".jpeg": "image/jpeg",
@@ -499,6 +585,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if path == "/api/settings/api-key":
+                self._api_key_post()
+                return
             if path == "/api/playback/interrupted":
                 body = self._read_json()
                 if app().turns is None:
@@ -571,6 +660,53 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc), "type": "ValueError"}, 400)
         except Exception as exc:  # noqa: BLE001
             self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)
+
+    def _local_key_request(self, *, write: bool = False) -> bool:
+        host = self.headers.get("Host", "").lower()
+        port = self.server.server_address[1]
+        if self.client_address[0] not in {"127.0.0.1", "::1"}:
+            return False
+        if host not in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}:
+            return False
+        if not write:
+            return True
+        return (
+            self.headers.get("Origin") == f"http://{host}"
+            and self.headers.get_content_type() == "application/json"
+        )
+
+    def _api_key_post(self) -> None:
+        if not self._local_key_request(write=True):
+            self._json({"error": "API 密钥设置仅限本机页面"}, 403)
+            return
+        try:
+            if not 0 < int(self.headers.get("Content-Length", "0")) <= 4096:
+                raise ValueError
+            body = self._read_json()
+            provider, key = body.get("provider"), body.get("key")
+            if not isinstance(provider, str) or provider not in _web_providers or not isinstance(key, str):
+                raise ValueError
+            key = key.strip()
+            if key and (not 8 <= len(key) <= 512 or not all(33 <= ord(ch) <= 126 for ch in key)):
+                raise ValueError
+        except ValueError:
+            self._json({"error": "密钥格式无效，请检查所选服务商和完整密钥"}, 400)
+            return
+
+        with _web_key_lock:
+            if _restart_event.is_set():
+                self._json({"error": "VoxDesk 正在重启，请稍后重试"}, 409)
+                return
+            try:
+                _save_web_llm(provider, key)
+            except OSError:
+                self._json({"error": "本机无法保存 API 密钥，当前设置未更改"}, 500)
+                return
+            _restart_event.set()
+            try:
+                self._json({"restarting": True, "generation": _server_generation}, 202)
+            finally:
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
 
     # ------------------------------------------------------------------ PATCH / DELETE
     def do_PATCH(self) -> None:  # noqa: N802
@@ -840,20 +976,28 @@ def main() -> int:
             flush=True,
         )
     call_server = None
+    Handler.call_port = None
     if not args.no_call:
         import call_ws  # noqa: PLC0415 - 通话页移植，缺依赖只影响通话不影响文字
 
-        call_server = call_ws.start(prepared.app, host=args.host, port=args.call_port)
+        browser_hosts = {args.host}
+        if args.host in {"127.0.0.1", "localhost"}:
+            browser_hosts.update({"127.0.0.1", "localhost"})
+        origins = {f"http://{host}:{args.port}" for host in browser_hosts}
+        call_server = call_ws.start(prepared.app, host=args.host, port=args.call_port, origins=origins)
+        Handler.call_port = args.call_port
         print(f"通话 WS：ws://{args.host}:{args.call_port}", flush=True)
     print(f"就绪：http://{args.host}:{args.port}", flush=True)
     ThreadingHTTPServer.daemon_threads = True
+    http_server = ThreadingHTTPServer((args.host, args.port), Handler)
     try:
-        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+        http_server.serve_forever()
     finally:
+        http_server.server_close()
         # 退出清理：先停通话 WS，再停托管器（atexit 是兜底），不让子进程残留。
         if call_server is not None:
             try:
-                call_server.close()
+                call_server.shutdown()
             except Exception as exc:  # noqa: BLE001 - 退出清理不再抛
                 print(f"[startup] 停止通话 WS 失败：{type(exc).__name__}: {exc}", flush=True)
         supervisor = prepared.supervisor
@@ -865,6 +1009,9 @@ def main() -> int:
                     f"[startup] 停止 GSV 托管器失败：{type(exc).__name__}: {exc}",
                     flush=True,
                 )
+    if _restart_event.is_set():
+        print("[startup] 网页 API 设置已保存，正在重启", flush=True)
+        os.execv(sys.executable, [sys.executable, str(ROOT / "server.py"), *sys.argv[1:]])
     return 0
 
 

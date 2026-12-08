@@ -30,6 +30,7 @@ KB_INDEX_DIR = DATA_DIR / "kb"
 MEMORY_DIR = DATA_DIR / "memory"
 SKILLS_DIR = DATA_DIR / "skills"  # A7：技能库（用户 Markdown 文件；索引常驻、正文按需）
 EVENTS_DB = DATA_DIR / "events.db"  # A1：事件日志（SQLite，单文件 CQRS）
+WEB_LLM_CONFIG = DATA_DIR / ".env.web-llm"
 TTS_CONFIG = DATA_DIR / "tts_config.json"  # B2：三个 TTS 后端由它选择（gitignored）
 GSV_DIR = DATA_DIR / "gsv"  # GPT-SoVITS 托管产物：tts_infer.yaml（服务端启动会重写）
 OUT_DIR = ROOT / "out"

@@ -69,3 +69,10 @@ static/avatar/*.webp
 static/avatar/*.jpg
 static/avatar/*.jpeg
 static/avatar/model.json
+
+# ---- 本地参考声线与可分发的原创试听 ----
+static/voice-previews/qwen-local.json
+!static/voice-previews/qwen-soft.wav
+!static/voice-previews/qwen-clear.wav
+!static/voice-previews/qwen-bright.wav
+!static/voice-previews/qwen-cute.wav

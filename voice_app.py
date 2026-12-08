@@ -80,6 +80,7 @@ class VoiceApp:
         tts_engine: TTSEngine | None = None,
         asr_provider: ASRProvider | None = None,
         llm_provider: LLMProvider | None = None,
+        web_key_configured: bool = False,
         tools: ToolExecutor | None = None,
         turn_manager: TurnManager | None = None,
         event_store: EventStore | None = None,
@@ -139,6 +140,7 @@ class VoiceApp:
         self.store = ConversationStore()
         self._asr_provider: ASRProvider | None = asr_provider
         self._llm_provider: LLMProvider | None = llm_provider
+        self._web_key_configured = web_key_configured
         self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
         self._event_store: EventStore | None = event_store
@@ -1164,7 +1166,7 @@ class VoiceApp:
             "ok": True,
             "model": model,
             "default_model": "deepseek-flash",
-            "api_key": bool(get_api_key()),
+            "api_key": self._web_key_configured or bool(get_api_key()),
             "asr_loaded": asr_loaded,
             "tts_loaded": tts_loaded,
             "tts_engine": self._active_tts_engine_name(),

@@ -33,6 +33,13 @@
 
 Windows 11 + PowerShell：仓根 `.\start.ps1`。
 
+### macOS 清亮通话版
+
+- 安装项目依赖后，通过 `VOXDESK_APP_PYTHON` 指向项目的 Python 环境。
+- 在独立 Python 环境安装 `mlx-audio`，设置 `VOXDESK_QWEN_PYTHON` 指向该环境的 Python。
+- 下载 Apple Silicon 版 [Qwen3-TTS 0.6B Base（MLX 8-bit）](https://www.modelscope.cn/models/mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit)，用 `VOXDESK_QWEN_MODEL` 指向完整模型目录。
+- 执行 `sh scripts/start-clear-local.sh`，打开 [本地清亮版](http://127.0.0.1:18834/)。右上角的「API 密钥」可以切换服务商。密钥仅写入当前本地实例的数据目录。
+
 ## 文档地图（阅读顺序）
 
 | 顺序 | 文档 | 解决什么 |

@@ -81,6 +81,7 @@ def _handle(conn, app, allowed_origins) -> None:  # noqa: ANN001
         return
 
     session: call_session.CallSession | None = None
+    hung_up = False
     try:
         session = _open(conn, app, send)
         if session is None:
@@ -99,17 +100,22 @@ def _handle(conn, app, allowed_origins) -> None:  # noqa: ANN001
             elif kind == "ping":
                 send({"t": "pong", "ts": message.get("ts")})
             elif kind == "hangup":
+                hung_up = True
                 break
     except Exception as exc:  # noqa: BLE001 - 连接级异常只断这一通
         print(f"[call] connection error {type(exc).__name__}: {str(exc)[:160]}", flush=True)
     finally:
-        if session is not None:
-            session.close()
         try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-        _call_lock.release()
+            if session is not None:
+                session.close()
+        finally:
+            _call_lock.release()
+            if hung_up:
+                send({"t": "ended"})
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _open(conn, app, send) -> call_session.CallSession | None:

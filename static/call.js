@@ -27,8 +27,6 @@
 
   const SR = 16000;
   const FRAME = 1024;          // ScriptProcessor 缓冲：48k 下约 21ms
-  const BARGE_RMS = 0.02;      // 本地打断的能量门槛（外放回声过不去这一关）
-  const BARGE_HOLD_MS = 240;
   const CAPTURE_OFF = 0.0;
   const BARGE_HOLD_UI_MS = 900; // "已打断"闪一下，不跟服务端的 listening 抢
 
@@ -37,6 +35,7 @@
   const STATE_UI = {
     idle:        { word: '未连接',   hint: '点一下开始' },
     connecting:  { word: '连接中',   hint: '正在接通' },
+    disconnecting: { word: '挂断中', hint: '正在结束通话' },
     listening:   { word: '正在听',   hint: '说完一句，我接话' },
     thinking:    { word: '在想',     hint: '组织一下再说' },
     speaking:    { word: '说话中',   hint: '随时可以打断' },
@@ -65,7 +64,8 @@
     </div>
     <div class="topright">
       <span class="timer" id="timer">00:00</span>
-      <button id="hangup" class="hangup" type="button" disabled>挂断</button>
+      <button id="toggleCaptions" class="back" type="button" aria-expanded="true" aria-controls="callCaptions">字幕</button>
+      <button id="voiceSettings" class="back" type="button">音色</button>
     </div>
   </header>
 
@@ -79,6 +79,12 @@
         <img id="avatarFace" alt="" draggable="false">
         <img id="avatarEyes" alt="" draggable="false" hidden>
         <img id="avatarMouth" alt="" draggable="false" hidden>
+        <div class="puppet-head" aria-hidden="true" hidden>
+          <img class="puppet-head-art" alt="" draggable="false">
+          <span class="puppet-eye puppet-eye-left"></span>
+          <span class="puppet-eye puppet-eye-right"></span>
+          <span class="puppet-mouth"></span>
+        </div>
       </div>
       <button id="orb" class="orb" type="button" aria-label="开始通话">
         <span class="orb-core">
@@ -96,7 +102,7 @@
     <button id="dial" class="dial" type="button">拨打</button>
   </section>
 
-  <section class="transcript" aria-live="polite" aria-label="对话字幕">
+  <section id="callCaptions" class="transcript" aria-live="polite" aria-label="对话字幕">
     <header class="transcript-head">
       <span class="t-title">实时字幕</span>
       <span class="t-hint">只有这一通，不落在这里以外的日志</span>
@@ -114,14 +120,26 @@
   </section>
 
   <footer class="foot">
-    <span class="note" id="note">耳机效果最好；外放会有回声。</span>
+    <span class="note" id="note" role="status">准备通话</span>
+    <div class="call-controls" aria-label="通话控制">
+      <button id="mute" class="call-control" type="button" aria-pressed="false" disabled>静音</button>
+      <button id="interrupt" class="call-control" type="button" disabled>打断</button>
+      <button id="hangup" class="hangup" type="button" disabled>挂断</button>
+    </div>
     <button class="back" id="exitText" type="button">返回文字</button>
   </footer>
+  <dialog class="voice-dialog" id="voiceDialog">
+    <form method="dialog"><button class="back" aria-label="关闭音色试听">关闭</button></form>
+    <h2>音色试听</h2>
+    <p>同一句话，听完后比较语气和清晰度。</p>
+    <p id="voiceModel" role="status"></p>
+    <div id="voiceChoices"></div>
+    <audio id="voiceSample" controls preload="none"></audio>
+  </dialog>
 </main>`;
 
   function mount(opts) {
     opts = opts || {};
-    const wsPort = Number(opts.wsPort) || 8801;
     const onExit = typeof opts.onExit === 'function' ? opts.onExit : function () {};
     const onHangup = typeof opts.onHangup === 'function' ? opts.onHangup : function () {};
 
@@ -143,6 +161,8 @@
       avatarFace: $('avatarFace'),
       avatarEyes: $('avatarEyes'),
       avatarMouth: $('avatarMouth'),
+      puppetMouth: root.querySelector('.puppet-mouth'),
+      puppetHead: root.querySelector('.puppet-head'),
       dial: $('dial'),
       bars: Array.from(root.querySelectorAll('.bars i')),
       stateText: $('stateText'),
@@ -157,6 +177,8 @@
       stats: $('stats'),
       emptyHint: $('emptyHint'),
       hangup: $('hangup'),
+      mute: $('mute'),
+      interrupt: $('interrupt'),
       exitText: $('exitText'),
       note: $('note'),
     };
@@ -168,9 +190,9 @@
       mode: 'companion',
       conversationId: '',
       dropAudio: false,
-      bargeMs: 0, level: 0, startedAt: 0, timerId: 0,
-      bargeCount: 0, firstAudioMs: null, holdUntil: 0, hasAvatar: false,
-      analyser: null, analyserBuf: null, mouthRaf: 0, blinkTimer: 0,
+      muted: false, level: 0, startedAt: 0, timerId: 0,
+      bargeCount: 0, firstAudioMs: null, holdUntil: 0, hangupTimer: 0, hasAvatar: false,
+      lipClips: [], mouthOpen: 0, mouthWidth: 1, mouthRaf: 0, blinkTimer: 0,
       model: null, hasEyes: false, hasMouth: false,
     };
     let closed = false;
@@ -186,32 +208,36 @@
     }
 
     async function startCall() {
-      if (closed) return;
+      if (closed || (app.phase !== 'idle' && app.phase !== 'error')) return;
       setPhase('connecting');
       el.hangup.disabled = false;
       app.bargeCount = 0;
       app.firstAudioMs = null;
       app.level = 0;
       app.dropAudio = false;
+      app.holdUntil = 0;
+      app.conversationId = '';
       refreshStats();
       el.userText.textContent = '—';
       el.botText.textContent = '—';
       el.botName.textContent = BOT_NAME;
       if (el.emptyHint) el.emptyHint.hidden = false;
 
+      let ctx;
       try {
-        app.ctx = new (window.AudioContext || window.webkitAudioContext)();
-        await app.ctx.resume();
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        app.ctx = ctx;
+        await ctx.resume();
+        if (app.ctx !== ctx) return;
         app.playGain = app.ctx.createGain();
         app.playGain.gain.value = 1;
         app.playGain.connect(app.ctx.destination);
-        // 口型驱动：分析**播放**能量（不是麦克风），说话时嘴跟着开合。
-        app.analyser = app.ctx.createAnalyser();
-        app.analyser.fftSize = 512;
-        app.analyserBuf = new Uint8Array(app.analyser.fftSize);
-        app.playGain.connect(app.analyser);
         startMouthLoop();
 
+        const wsPort = Number(opts.wsPort) || await fetch('/api/call/config')
+          .then(response => response.json()).then(config => config.port);
+        if (app.ctx !== ctx) return;
+        if (!wsPort) throw new Error('通话服务未启用');
         app.ws = new WebSocket(`ws://${location.hostname}:${wsPort}`);
         app.ws.onmessage = onMessage;
         app.ws.onerror = () => setNote(`连不上通话服务（${wsPort}）。先启动 server.py，别用 --no-call。`);
@@ -220,54 +246,100 @@
           app.ws.onopen = resolve;
           setTimeout(() => reject(new Error('ws timeout')), 4000);
         });
+        if (app.ctx !== ctx) return;
         app.ws.send(JSON.stringify({ t: 'start', mode: app.mode }));
 
-        await openMic();
+        await openMic(ctx);
+        if (app.ctx !== ctx) return;
         app.startedAt = performance.now();
         app.timerId = setInterval(tick, 500);
       } catch (err) {
+        if (ctx && app.ctx !== ctx) return;
+        endCall();
         setNote(`启动失败：${err.message}`);
         setPhase('error');
         el.hangup.disabled = false;   // 让用户能退出错误态
       }
     }
 
-    function endCall() {
+    function releaseAudio() {
       clearInterval(app.timerId);
       app.timerId = 0;
       stopSources();
       stopMouthLoop();
       if (app.proc) { try { app.proc.disconnect(); } catch (_) {} app.proc.onaudioprocess = null; app.proc = null; }
       if (app.mic) { app.mic.getTracks().forEach((t) => t.stop()); app.mic = null; }
+      if (app.ctx) { try { app.ctx.close(); } catch (_) {} app.ctx = null; }
+    }
+
+    function endCall(notifyServer = true) {
+      clearTimeout(app.hangupTimer);
+      app.hangupTimer = 0;
+      releaseAudio();
       if (app.ws) {
-        try { if (app.ws.readyState === WebSocket.OPEN) app.ws.send(JSON.stringify({ t: 'hangup' })); } catch (_) {}
+        try { if (notifyServer && app.ws.readyState === WebSocket.OPEN) app.ws.send(JSON.stringify({ t: 'hangup' })); } catch (_) {}
         try { app.ws.close(); } catch (_) {}
         app.ws = null;
       }
-      if (app.ctx) { try { app.ctx.close(); } catch (_) {} app.ctx = null; }
       el.hangup.disabled = true;
       el.timer.textContent = '00:00';
       app.level = 0;
       paintLevel(0);
       setPhase('idle');
-      setNote('耳机效果最好；外放会有回声。');
+      app.muted = false;
+      el.mute.setAttribute('aria-pressed', 'false');
+      el.mute.textContent = '静音';
+      setNote('准备通话');
     }
 
-    function onClose() {
-      if (closed || app.phase === 'idle') return;
-      stopSources();
-      setPhase('idle');
-      setNote('通话已断开。');
+    function finishHangup(note) {
+      const info = { conversationId: app.conversationId };
+      endCall(false);
+      if (note) setNote(note);
+      onHangup(info);
+    }
+
+    function hangUp() {
+      if (app.phase === 'disconnecting') return;
+      const socket = app.ws;
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        finishHangup();
+        return;
+      }
+      releaseAudio();
+      setPhase('disconnecting');
       el.hangup.disabled = true;
+      setNote('正在结束通话，结束后即可重拨。');
+      app.hangupTimer = setTimeout(() => {
+        if (app.ws === socket) finishHangup('通话已结束，可以重拨。');
+      }, 6000);
+      try {
+        socket.send(JSON.stringify({ t: 'hangup' }));
+      } catch (_) {
+        finishHangup();
+      }
+    }
+
+    function onClose(event) {
+      if (event.currentTarget !== app.ws) return;
+      const note = app.phase === 'disconnecting' ? undefined
+        : app.phase === 'error' ? el.note.textContent : '通话已断开，可以重拨。';
+      app.ws = null;
+      finishHangup(note);
     }
 
     /* ------------------------------------------------ 麦克风 */
 
-    async function openMic() {
-      app.mic = await navigator.mediaDevices.getUserMedia({
+    async function openMic(ctx) {
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      const src = app.ctx.createMediaStreamSource(app.mic);
+      if (app.ctx !== ctx) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      app.mic = stream;
+      const src = ctx.createMediaStreamSource(stream);
       app.proc = app.ctx.createScriptProcessor(FRAME, 1, 1);
       const sink = app.ctx.createGain();
       sink.gain.value = CAPTURE_OFF;   // 必须接到 destination，否则某些浏览器不回调
@@ -280,27 +352,13 @@
     function onAudio(ev) {
       if (closed) return;
       const input = ev.inputBuffer.getChannelData(0);
-      const ms = (input.length / ev.inputBuffer.sampleRate) * 1000;
-
       let sum = 0;
       for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
-      const rms = Math.sqrt(sum / input.length);
-      paintLevel(rms);
-
-      // 本地打断：只在"我正在说话"时判；回声能量低，过不了 BARGE_RMS。
-      if (app.phase === 'speaking') {
-        if (rms >= BARGE_RMS) {
-          app.bargeMs += ms;
-          if (app.bargeMs >= BARGE_HOLD_MS) localBarge();
-        } else {
-          app.bargeMs = 0;
-        }
-      } else {
-        app.bargeMs = 0;
-      }
+      paintLevel(app.muted ? 0 : Math.sqrt(sum / input.length));
 
       if (!app.ws || app.ws.readyState !== WebSocket.OPEN) return;
-      const pcm = toPcm16(resample16k(input, ev.inputBuffer.sampleRate));
+      const samples = resample16k(input, ev.inputBuffer.sampleRate);
+      const pcm = app.muted ? new Int16Array(samples.length) : toPcm16(samples);
       app.ws.send(JSON.stringify({ t: 'audio', pcm: b64FromInt16(pcm) }));
     }
 
@@ -329,24 +387,31 @@
       app.segStart = at;
       app.nextTime = at + buf.duration;
       app.sources.push(src);
-      src.onended = () => { app.sources = app.sources.filter((s) => s !== src); };
+      const clip = { start: at, end: app.nextTime, frames: analyseMouth(ch, buf.sampleRate) };
+      app.lipClips.push(clip);
+      src.onended = () => {
+        app.sources = app.sources.filter((source) => source !== src);
+        app.lipClips = app.lipClips.filter((item) => item !== clip);
+      };
     }
 
     function stopSources() {
       for (const s of app.sources) { try { s.stop(); } catch (_) {} }
       app.sources = [];
+      app.lipClips = [];
       app.nextTime = 0;
+      resetMouth();
     }
 
     function localBarge() {
-      if (app.phase !== 'speaking') return;
+      if (!['speaking', 'thinking'].includes(app.phase)) return;
+      const played = app.ctx && app.sources.length
+        ? Math.max(0, Math.round((app.ctx.currentTime - app.segStart) * 1000)) : 0;
       stopSources();
-      app.bargeMs = 0;
       app.dropAudio = true;
       app.bargeCount += 1;
       refreshStats();
       flashInterrupted();
-      const played = Math.max(0, Math.round((app.ctx.currentTime - app.segStart) * 1000));
       if (app.ws && app.ws.readyState === WebSocket.OPEN) {
         app.ws.send(JSON.stringify({ t: 'barge', played_ms: played }));
       }
@@ -355,10 +420,14 @@
     /* ------------------------------------------------ 消息 */
 
     function onMessage(ev) {
-      if (closed) return;
+      if (closed || ev.currentTarget !== app.ws) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (app.phase === 'disconnecting' && msg.t !== 'ended') return;
       switch (msg.t) {
+        case 'ended':
+          finishHangup();
+          break;
         case 'ready':
           app.conversationId = msg.conversation_id || app.conversationId;
           setPhase('listening');
@@ -383,6 +452,7 @@
           playAudio(msg);
           break;
         case 'barge':
+          if (msg.reason !== 'client') { app.bargeCount += 1; refreshStats(); }
           stopSources();
           app.dropAudio = true;
           flashInterrupted();
@@ -417,6 +487,28 @@
     function layerUrl(name) { return AVATAR_DIR + name; }
 
     function probeAvatar() {
+      const portrait = new Image();
+      portrait.onload = () => {
+        if (closed) return;
+        app.original = true;
+        app.hasAvatar = true;
+        app.hasEyes = true;
+        app.hasMouth = true;
+        el.avatarBody.src = portrait.src;
+        el.figure.hidden = false;
+        el.orb.hidden = true;
+        el.puppetHead.querySelector('img').src = portrait.src;
+        el.puppetHead.hidden = false;
+        el.stage.classList.add('has-avatar', 'avatar-original');
+        startBlink();
+        startMouthLoop();
+      };
+      portrait.onerror = probeLive2D;
+      portrait.src = layerUrl('original/portrait.png');
+    }
+
+    function probeLive2D() {
+      if (closed) return;
       // 优先真 Live2D（.moc3）；没有再回落 sprite 差分；再没有 orb。
       fetch(LIVE2D_DIR + 'model3.json', { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
@@ -466,7 +558,7 @@
 
     function setFace(emotion) {
       if (app.live2d) { setLive2DFace(emotion); return; }
-      if (!app.hasAvatar || !FACES.includes(emotion)) return;
+      if (!app.hasAvatar || app.original || !FACES.includes(emotion)) return;
       const file = app.model && app.model.layers.faces && app.model.layers.faces[emotion]
         ? app.model.layers.faces[emotion] : emotion + '.png';
       const img = new Image();
@@ -487,10 +579,14 @@
       const schedule = () => {
         app.blinkTimer = setTimeout(() => {
           if (closed) return;
-          el.avatarEyes.hidden = false;
-          el.avatarEyes.style.opacity = '1';
+          if (app.original) el.figure.classList.add('is-blinking');
+          else {
+            el.avatarEyes.hidden = false;
+            el.avatarEyes.style.opacity = '1';
+          }
           setTimeout(() => {
             if (closed) return;
+            el.figure.classList.remove('is-blinking');
             el.avatarEyes.style.opacity = '0';
             schedule();
           }, 120);
@@ -500,45 +596,68 @@
     }
     function stopBlink() { clearTimeout(app.blinkTimer); app.blinkTimer = 0; }
 
-    /* 口型：读播放能量（analyser），说话时嘴开/半/闭。 */
+    const LIP_FRAME_SECONDS = 0.02;
+
+    function analyseMouth(samples, sampleRate) {
+      const step = Math.max(1, Math.round(sampleRate * LIP_FRAME_SECONDS));
+      const frames = [];
+      for (let offset = 0; offset < samples.length; offset += step) {
+        const end = Math.min(offset + step, samples.length);
+        let energy = 0, upperEnergy = 0;
+        let low = samples[offset];
+        for (let i = offset; i < end; i++) {
+          const x = samples[i];
+          low += (x - low) * 0.2;
+          energy += x * x;
+          upperEnergy += (x - low) ** 2;
+        }
+        const rms = Math.sqrt(energy / (end - offset));
+        const open = Math.min(1, Math.max(0, (rms - 0.01) * 6));
+        // Relative high-band energy varies horizontal shape; it is not phoneme recognition.
+        const brightness = energy ? Math.min(1, 2 * Math.sqrt(upperEnergy / energy)) : 0;
+        frames.push({ open, width: 0.68 + brightness * 0.58 });
+      }
+      return frames;
+    }
+
     function startMouthLoop() {
       stopMouthLoop();
       if (!app.hasMouth && !app.live2d) return;
       const step = () => {
         if (closed) return;
         app.mouthRaf = requestAnimationFrame(step);
-        if (app.phase !== 'speaking') {
-          el.avatarMouth.style.opacity = '0';
-          if (app.live2d) setLive2DMouth(0);
-          return;
+        const clock = app.ctx?.currentTime;
+        const clip = clock == null ? null : app.lipClips.find(item => clock >= item.start && clock < item.end);
+        const frame = clip?.frames[Math.floor((clock - clip.start) / LIP_FRAME_SECONDS)];
+        const preview = opts.preview === 'speaking' && !app.ctx;
+        const t = performance.now() / 1000;
+        const target = frame?.open ?? (preview ? 0.9 * Math.max(0, Math.sin(t * 10)) : 0);
+        app.mouthOpen += (target - app.mouthOpen) * (target > app.mouthOpen ? 0.55 : 0.38);
+        app.mouthWidth += ((frame?.width ?? 1) - app.mouthWidth) * 0.36;
+        if (app.live2d) {
+          setLive2DMouth(app.mouthOpen);
+        } else if (app.original) {
+          el.puppetMouth.style.opacity = app.mouthOpen > 0.09 ? '1' : '0';
+          el.puppetMouth.style.setProperty('--mouth-open', Math.max(.12, app.mouthOpen));
+          el.puppetMouth.style.setProperty('--mouth-width', app.mouthWidth);
+        } else {
+          el.avatarMouth.style.opacity = app.mouthOpen > 0.4 ? '1' : app.mouthOpen > 0.12 ? '0.55' : '0';
         }
-        let rms = 0;
-        if (app.analyser) {
-          app.analyser.getByteTimeDomainData(app.analyserBuf);
-          let sum = 0;
-          for (let i = 0; i < app.analyserBuf.length; i++) {
-            const v = (app.analyserBuf[i] - 128) / 128;
-            sum += v * v;
-          }
-          rms = Math.sqrt(sum / app.analyserBuf.length);
-        }
-        // w0.16：预览没有音频、或真通话 analyser 意外静默但仍在播段时，用合成音节包络兜底，
-        // 保证"bot 在说话嘴就在动"可见；有真实能量时仍以真实能量为准。
-        const playing = app.sources && app.sources.length > 0;
-        if (opts.preview === 'speaking' || (playing && rms < 0.02)) {
-          const t = performance.now() / 1000;
-          rms = 0.3 + 0.25 * Math.abs(Math.sin(t * 7.3)) * (0.6 + 0.4 * Math.sin(t * 2.1));
-        }
-        if (app.live2d) { setLive2DMouth(rms); return; }
-        el.avatarMouth.style.opacity = rms > 0.16 ? '1' : rms > 0.05 ? '0.55' : '0';
       };
       step();
+    }
+
+    function resetMouth() {
+      app.mouthOpen = 0;
+      app.mouthWidth = 1;
+      el.avatarMouth.style.opacity = '0';
+      el.puppetMouth.style.opacity = '0';
+      if (app.live2d) setLive2DMouth(0);
     }
     function stopMouthLoop() {
       cancelAnimationFrame(app.mouthRaf);
       app.mouthRaf = 0;
-      if (el.avatarMouth) el.avatarMouth.style.opacity = '0';
-      if (app.live2d) setLive2DMouth(0);
+      resetMouth();
     }
 
     /* ------------------------------------------------ 真 Live2D（pixi-live2d-display-lipsyncpatch）
@@ -608,13 +727,11 @@
       });
     }
 
-    function setLive2DMouth(rms) {
+    function setLive2DMouth(opening) {
       const cm = app.live2d && app.live2d.internalModel.coreModel;
       if (!cm) return;
-      const target = app.phase === 'speaking' ? Math.max(0, Math.min(1, rms * 3.2)) : 0;
-      app.mouthVal = (app.mouthVal || 0) * 0.55 + target * 0.45;
       if (cm.getParameterIndex('ParamMouthOpenY') >= 0) {
-        cm.setParameterValueById('ParamMouthOpenY', app.mouthVal);
+        cm.setParameterValueById('ParamMouthOpenY', opening);
       }
     }
 
@@ -672,6 +789,9 @@
       el.orb.disabled = next !== 'idle';
       el.orb.setAttribute('aria-label', next === 'idle' ? '开始通话' : ui.word);
       el.dial.hidden = next !== 'idle';
+      $('voiceSettings').disabled = next !== 'idle' && next !== 'error';
+      el.mute.disabled = !['listening', 'thinking', 'speaking', 'interrupted'].includes(next);
+      el.interrupt.disabled = next !== 'thinking' && next !== 'speaking';
     }
 
     function flashInterrupted() {
@@ -766,11 +886,60 @@
     el.orb.addEventListener('click', () => { if (app.phase === 'idle') startCall(); });
     el.dial.addEventListener('click', () => { if (app.phase === 'idle') startCall(); });
     // 挂断 = 结束这一通但**留在陪伴**（回 idle）；退出陪伴走「通用」/「返回文字」。
-    el.hangup.addEventListener('click', () => {
-      const info = { conversationId: app.conversationId };
-      endCall();
-      onHangup(info);
+    el.hangup.addEventListener('click', hangUp);
+    el.mute.addEventListener('click', () => {
+      app.muted = !app.muted;
+      el.mute.setAttribute('aria-pressed', String(app.muted));
+      el.mute.textContent = app.muted ? '取消静音' : '静音';
     });
+    el.interrupt.addEventListener('click', localBarge);
+    $('toggleCaptions').addEventListener('click', () => {
+      const hidden = root.classList.toggle('captions-collapsed');
+      $('callCaptions').hidden = hidden;
+      $('toggleCaptions').setAttribute('aria-expanded', String(!hidden));
+    });
+    const voiceDialog = $('voiceDialog');
+    const voiceSample = $('voiceSample');
+    const voiceModel = $('voiceModel');
+    const previewBase = '/static/voice-previews/';
+    $('voiceSettings').addEventListener('click', async () => {
+      if (!['idle', 'error'].includes(app.phase) || voiceDialog.open) return;
+      const readPreviewManifest = name => fetch(previewBase + name, { cache: 'no-store' })
+        .then(response => response.ok ? response.json() : null)
+        .catch(() => null);
+      const [manifest, localPreviews] = await Promise.all([
+        readPreviewManifest('qwen-ready.json'), readPreviewManifest('qwen-local.json'),
+      ]);
+      if (closed || !['idle', 'error'].includes(app.phase) || voiceDialog.open) return;
+
+      const qwen = manifest?.model === 'Qwen3-TTS 1.7B VoiceDesign';
+      const choices = $('voiceChoices');
+      choices.replaceChildren();
+      const variants = [['轻柔', 'soft'], ['清亮 · 已选', 'clear'], ['活泼', 'bright']];
+      if (qwen && manifest.cute === true) variants.push(['萌妹音', 'cute']);
+      if (qwen && localPreviews?.audioReference === true) {
+        variants.push(['录音参考 A', 'reference-a'], ['录音参考 B', 'reference-b']);
+      } else if (qwen && localPreviews?.latiaoV2 === true) {
+        variants.push(['辣条风 A', 'latiao-v2a'], ['辣条风 B', 'latiao-v2b']);
+      } else if (qwen && localPreviews?.latiao === true) variants.push(['辣条风', 'latiao']);
+      const sourceLabel = qwen ? 'Qwen3-TTS · 原创中文声线' : 'macOS 系统音色 · 演示样片';
+      for (const [name, file] of variants) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'call-control';
+        button.textContent = name;
+        button.addEventListener('click', () => {
+          voiceModel.textContent = file.startsWith('reference-')
+            ? 'Qwen3-TTS Base · 以录音音频为参考' : sourceLabel;
+          voiceSample.src = `${previewBase}${qwen ? 'qwen-' : ''}${file}.wav`;
+          voiceSample.play().catch(() => {});
+        });
+        choices.appendChild(button);
+      }
+      voiceModel.textContent = sourceLabel;
+      voiceDialog.showModal();
+    });
+    voiceDialog.addEventListener('close', () => voiceSample.pause());
     el.exitText.addEventListener('click', () => exit('text'));
 
     const beforeUnload = () => {
@@ -800,7 +969,7 @@
 
     return {
       start: startCall,
-      end: endCall,
+      end: hangUp,
       destroy() {
         if (closed) return;
         closed = true;

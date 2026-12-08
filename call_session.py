@@ -113,6 +113,8 @@ class CallSession:
         self._turn_q: queue.Queue = queue.Queue(maxsize=1)
 
         self._barge_ms = 0
+        self._barge_frames: list[tuple[float, int]] = []
+        self._playback_rms = 0.0
         self._audio_started_at: float | None = None
         self._turn_open = False
         # 播放窗口：服务端发完 audio 不等于"说完了"，客户端还在按 sr 播。
@@ -143,7 +145,10 @@ class CallSession:
         self._closed = True
         self._abort.set()
         self._in_q.put(None)
-        self._turn_q.put(None)
+        try:
+            self._turn_q.put_nowait(None)
+        except queue.Full:
+            pass  # 待处理话轮本身会唤醒线程；挂断不能等待队列腾位置。
         for th in (self._audio_thread, self._dialog_thread):
             if th.is_alive():
                 th.join(timeout=2.0)
@@ -245,24 +250,30 @@ class CallSession:
         rms = float(np.sqrt(np.mean(np.square(block)))) if block.size else 0.0
         self._frame_ms += VAD_FRAME_MS
 
-        speaking_now = self._turn_open and (
-            self._state in ("speaking", "thinking")
-            or time.perf_counter() < self._play_until
-        )
-        if speaking_now:
-            elapsed = 0
-            if self._audio_started_at is not None:
-                elapsed = (time.perf_counter() - self._audio_started_at) * 1000
-            if prob >= BARGE_PROB and rms >= BARGE_RMS and elapsed >= BARGE_AFTER_MS:
+        now = time.perf_counter()
+        frames = [(prob, self._frame_ms)]
+        if self._turn_open and now < self._play_until:
+            elapsed = (now - self._audio_started_at) * 1000 if self._audio_started_at else 0
+            # Browser AEC removes most playback; raise the residual floor on loud output.
+            floor = max(BARGE_RMS, min(0.045, self._playback_rms * 0.15))
+            if prob >= BARGE_PROB and rms >= floor and elapsed >= BARGE_AFTER_MS:
+                self._barge_frames.append((prob, self._frame_ms))
                 self._barge_ms += VAD_FRAME_MS
-                if self._barge_ms >= BARGE_HOLD_MS:
-                    self._trigger_barge("vad", elapsed)
+                if self._barge_ms < BARGE_HOLD_MS:
+                    return
+                frames = self._barge_frames[:]
+                self._trigger_barge("vad", elapsed)
             else:
+                self._barge_frames.clear()
                 self._barge_ms = 0
+                frames = [(0.0, self._frame_ms)]
+        else:
+            self._barge_frames.clear()
+            self._barge_ms = 0
 
-        # 断句一直跑：被打断的那句话要能完整定稿，而不是从打断点截掉开头。
-        for seg in self._seg.push(prob, self._frame_ms):
-            self._on_segment(seg)
+        for probability, frame_ms in frames:
+            for seg in self._seg.push(probability, frame_ms):
+                self._on_segment(seg)
 
     def _on_segment(self, seg) -> None:
         start = max(0, int(seg.start_ms * SR / 1000))
@@ -295,10 +306,14 @@ class CallSession:
                 self._turn_q.get_nowait()
             except queue.Empty:
                 pass
-        self._turn_q.put(text)
+        try:
+            self._turn_q.put_nowait(text)
+        except queue.Full:
+            pass  # 挂断可能刚刚放入退出信号。
 
     def _trigger_barge(self, reason: str, played_ms: float | None = None) -> None:
         self._barge_ms = 0
+        self._barge_frames.clear()
         self._abort.set()
         self._turn_open = False
         self._audio_started_at = None
@@ -407,8 +422,14 @@ class CallSession:
             stats["first_audio_ms"] = round((time.perf_counter() - t_start) * 1000)
         stats["sentences"] += 1
         dur = (len(pcm) / 2.0) / max(1, sr)
-        self._play_until = max(self._play_until, time.perf_counter() + dur)
-        self._audio_started_at = time.perf_counter()
+        now = time.perf_counter()
+        if self._play_until <= now:
+            self._audio_started_at = now
+            self._playback_rms = 0.0
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        if samples.size:
+            self._playback_rms = max(self._playback_rms, float(np.sqrt(np.mean(np.square(samples)))))
+        self._play_until = max(self._play_until, now) + dur
         self._set_state("speaking")
         self._send(
             {

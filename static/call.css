@@ -535,3 +535,133 @@
     transition-duration: .001ms !important;
   }
 }
+
+.call-view {
+  --accent: #6556ce;
+  --accent-2: #5143b2;
+  --accent-soft: #f0eaff;
+  --accent-line: rgba(101, 86, 206, .28);
+}
+.call-view .stage {
+  background: radial-gradient(ellipse at 50% 44%, #fff2ec, #f1ecff 57%, #f7f6fc 84%);
+  min-height: 0;
+}
+.call-view .brand-state { display: none; }
+.call-view .topright { display: flex; align-items: center; gap: 12px; }
+.call-view .foot { gap: 10px; }
+.call-view .foot .note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.call-view .call-controls { display: flex; gap: 6px; align-items: center; flex: none; }
+.call-view .call-control {
+  font: inherit;
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.call-view .call-control:disabled { opacity: .45; cursor: default; }
+.call-view .call-control[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-2); }
+.call-view .voice-dialog {
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  color: var(--ink);
+  width: min(320px, 85vw);
+  padding: 22px;
+}
+.call-view .voice-dialog::backdrop { background: rgba(37, 31, 57, .38); }
+.call-view .voice-dialog form { float: right; }
+.call-view .voice-dialog audio { width: 100%; margin-top: 16px; }
+.call-view #voiceChoices { display: flex; flex-wrap: wrap; gap: 8px; }
+.call-view .transcript[hidden] { display: none; }
+.call-view.captions-collapsed .call-app {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 56px minmax(0, 1fr) 44px;
+  grid-template-areas: "top" "stage" "foot";
+}
+@media (max-width: 620px) {
+  .call-view .foot { padding: 0 8px; }
+  .call-view .foot .note { display: none; }
+  .call-view .call-control { padding-inline: 7px; }
+  .call-view .topright { gap: 8px; }
+}
+/* The original portrait uses two overlapping image regions at the collar seam. */
+.call-view .stage.avatar-original .figure {
+  inset: auto 0 0;
+  width: 100%;
+  aspect-ratio: 1268 / 1241;
+  animation: cv-portrait-breath 5.6s ease-in-out infinite;
+  transform-origin: 50% 100%;
+  filter: drop-shadow(0 14px 20px rgba(37, 22, 70, .19));
+}
+.call-view .stage.avatar-original #avatarBody,
+.call-view .stage.avatar-original .puppet-head-art {
+  width: 100%;
+  height: 100%;
+  filter: none;
+}
+.call-view .stage.avatar-original #avatarBody { clip-path: inset(63.4% 0 0); }
+.call-view .puppet-head[hidden] { display: none; }
+.call-view .puppet-head {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 64%;
+  rotate: var(--pose, 0deg);
+  transition: rotate .58s cubic-bezier(.2,.76,.24,1);
+  animation: cv-portrait-head 7.8s ease-in-out infinite;
+}
+.call-view .puppet-head-art { clip-path: inset(0 0 33%); }
+.call-view[data-state="listening"] .puppet-head { --pose: -4deg; }
+.call-view[data-state="thinking"] .puppet-head { --pose: 4deg; }
+.call-view[data-state="speaking"] .puppet-head { --pose: -1.6deg; }
+.call-view[data-state="interrupted"] .puppet-head { --pose: 3deg; }
+.call-view .puppet-eye, .call-view .puppet-mouth {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0;
+}
+.call-view .puppet-mouth {
+  left: 50%;
+  top: 56.25%;
+  width: 4.2%;
+  height: 2.6%;
+  border-radius: 45% 45% 52% 52% / 35% 35% 65% 65%;
+  background: radial-gradient(ellipse at 52% 100%, #da868e 0 25%, transparent 50%), #613242;
+  box-shadow: 0 0 0 1px #a45f63;
+  transform: translate(-50%, -47%) scale(var(--mouth-width, 1), var(--mouth-open, .12));
+}
+.call-view .puppet-eye {
+  top: 47.1%;
+  width: 10.2%;
+  height: 6.7%;
+  background: linear-gradient(#f8d2be, #ffd9c5);
+  border-radius: 44%;
+  transform: translate(-50%, -50%);
+}
+.call-view .puppet-eye::after {
+  content: "";
+  position: absolute;
+  width: 83%;
+  height: 27%;
+  left: 8%;
+  bottom: 20%;
+  border-bottom: 2px solid #3e2838;
+  border-radius: 50%;
+}
+.call-view .puppet-eye-left { left: 39.5%; }
+.call-view .puppet-eye-right { left: 59.5%; }
+.call-view .figure.is-blinking .puppet-eye { opacity: 1; }
+@keyframes cv-portrait-breath {
+  0%, 100% { scale: 1; }
+  48% { scale: 1.007 1.02; }
+}
+@keyframes cv-portrait-head {
+  0%, 100% { transform: translateY(0) rotate(-.6deg); }
+  30% { transform: translateY(-.55%) rotate(.9deg); }
+  56% { transform: translateY(.1%) rotate(.1deg); }
+  78% { transform: translateY(-.25%) rotate(-1.25deg); }
+}
+.call-view .topright .back:disabled { opacity: .45; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  .call-view .stage.avatar-original .figure, .call-view .puppet-head { transition: none; animation: none; }
+}

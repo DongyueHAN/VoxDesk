@@ -3,7 +3,8 @@
 | 类别 | 位置 | 说明 |
 | --- | --- | --- |
 | GLOSSARY | [GLOSSARY.md](../../GLOSSARY.md) | 唯一术语表：产品语言 + 工程词 |
-| ADR | [docs/adr/](../adr/) | 唯一活线：0001 单文件 SQLite CQRS、0002 会话边界学习、0003 事件库旁路与旧 JSON 共存、0004 隐式信号与判断器边界；续号 0005 |
+| ADR | [docs/adr/](../adr/) | 唯一活线：0001 单文件 SQLite CQRS、0002 会话边界学习、0003 事件库旁路与旧 JSON 共存、0004 隐式信号与判断器边界、0005 单一变更记录与统一版本线；续号 0006 |
+| 变更记录 | [CHANGELOG.md](../../CHANGELOG.md) | 唯一版本流水（统一 `vX.Y.Z` 线，ADR-0005；历史 w/旧 v 线随文件保留） |
 | 票板 | [docs/tickets.md](../tickets.md) | `.scratch/` 仅本地脚手架，不入库 |
 
 **治理**：

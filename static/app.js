@@ -362,6 +362,265 @@ async function submitDislike() {
 
 
 /* ============================================================
+ * 版本与规约（F2）：当前状态 / 单条 Policy 开关 / 版本回退
+ * ============================================================ */
+// reason 是后端稳定枚举（promote.py 的 REASON_*），只在这里做中文展示。
+const VERSION_REASON_LABELS = {
+  initial: "初始版本",
+  archive: "归档晋升",
+  context_window: "上下文边界",
+  boundary: "会话边界",
+  user_toggle: "规约开关",
+  user_rollback: "用户回退",
+};
+
+const PERSONA_PREVIEW_CHARS = 110;
+// 面板是懒加载的：只有打开时才发 /api/current、/api/versions。
+const versionsState = { busy: false, currentId: null, count: 0 };
+
+function versionReasonLabel(reason) {
+  const key = String(reason || "");
+  return VERSION_REASON_LABELS[key] || key || "未知";
+}
+
+// Persona 摘要：压平空白后截断；title 始终给全文（tooltip）。
+function personaPreview(text) {
+  const full = String(text || "").replace(/\s+/g, " ").trim();
+  if (!full) return { short: "（未设置）", full: "" };
+  const short = full.length > PERSONA_PREVIEW_CHARS
+    ? `${full.slice(0, PERSONA_PREVIEW_CHARS)}…`
+    : full;
+  return { short, full };
+}
+
+function setVersionsEmpty(container, text) {
+  container.replaceChildren();
+  const empty = document.createElement("div");
+  empty.className = "versions-empty";
+  empty.textContent = text;
+  container.appendChild(empty);
+}
+
+function renderVersionsPersona(data) {
+  const list = $("personaList");
+  list.replaceChildren();
+  const persona = data && data.persona && typeof data.persona === "object" ? data.persona : {};
+  [["general", "通用"], ["companion", "陪伴"]].forEach(([mode, labelText]) => {
+    const { short, full } = personaPreview((persona[mode] || {}).text);
+    const row = document.createElement("div");
+    row.className = "persona-row";
+    const label = document.createElement("span");
+    label.className = "persona-label";
+    label.textContent = labelText;
+    const text = document.createElement("div");
+    text.className = "persona-text";
+    text.textContent = short;
+    if (full) text.title = full;
+    row.append(label, text);
+    list.appendChild(row);
+  });
+}
+
+function policyRow(policy) {
+  const enabled = !!policy.enabled;
+  const row = document.createElement("div");
+  row.className = "policy-row";
+  row.dataset.policyId = policy.id;
+  const text = document.createElement("div");
+  text.className = "policy-text";
+  text.textContent = policy.text || policy.id || "";
+  const toggle = document.createElement("label");
+  toggle.className = "switch";
+  toggle.title = enabled ? "停用这条规约" : "启用这条规约";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.className = "policy-toggle";
+  input.checked = enabled;
+  input.setAttribute("aria-label", `${enabled ? "停用" : "启用"}规约：${policy.text || policy.id}`);
+  input.addEventListener("change", () => togglePolicy(policy, input));
+  const track = document.createElement("span");
+  track.className = "switch-track";
+  const stateText = document.createElement("span");
+  stateText.textContent = enabled ? "启用" : "停用";
+  toggle.append(input, track, stateText);
+  row.append(text, toggle);
+  return row;
+}
+
+function renderVersionsPolicies(data) {
+  const list = $("policyList");
+  list.replaceChildren();
+  const policies = data && Array.isArray(data.policies) ? data.policies : [];
+  if (!policies.length) {
+    setVersionsEmpty(list, "还没有 Policy（晋升后出现）");
+    return;
+  }
+  policies.forEach((policy) => list.appendChild(policyRow(policy)));
+}
+
+function versionRow(version) {
+  const current = version.id === versionsState.currentId;
+  const row = document.createElement("div");
+  row.className = "version-row" + (current ? " current" : "");
+  row.dataset.versionId = String(version.id);
+  const main = document.createElement("div");
+  main.className = "version-row-main";
+  const title = document.createElement("div");
+  title.className = "version-row-title";
+  const id = document.createElement("span");
+  id.className = "version-id";
+  id.textContent = `#${version.id}`;
+  const reason = document.createElement("span");
+  reason.className = "version-reason";
+  reason.textContent = versionReasonLabel(version.reason);
+  const time = document.createElement("span");
+  time.className = "version-time";
+  time.textContent = formatTime(version.created_at);
+  title.append(id, reason, time);
+  if (current) {
+    const badge = document.createElement("span");
+    badge.className = "version-current";
+    badge.textContent = "当前";
+    title.appendChild(badge);
+  }
+  const summary = document.createElement("div");
+  summary.className = "version-row-summary";
+  summary.textContent = version.summary || "";
+  main.append(title, summary);
+  row.appendChild(main);
+  if (!current) {
+    const rollback = document.createElement("button");
+    rollback.type = "button";
+    rollback.className = "ghost-btn version-rollback";
+    rollback.textContent = "回退到此版本";
+    rollback.title = `回退到版本 #${version.id}`;
+    rollback.addEventListener("click", () => rollbackToVersion(version.id));
+    row.appendChild(rollback);
+  }
+  return row;
+}
+
+function renderVersionList(data) {
+  const list = $("versionList");
+  list.replaceChildren();
+  const versions = data && Array.isArray(data.versions) ? data.versions : [];
+  versionsState.currentId = data && data.current_version_id != null
+    ? data.current_version_id : null;
+  versionsState.count = versions.length;
+  $("versionsCurrent").textContent = versionsState.currentId == null
+    ? "当前版本：尚无版本"
+    : `当前版本：#${versionsState.currentId}`;
+  if (!versions.length) {
+    setVersionsEmpty(list, "还没有版本（晋升后出现）");
+    return;
+  }
+  versions.forEach((version) => list.appendChild(versionRow(version)));
+}
+
+function syncVersionsControls() {
+  $("versionsRollbackLast").disabled = versionsState.busy || versionsState.currentId == null
+    || versionsState.count === 0;
+  document.querySelectorAll("#versionsDialog .version-rollback").forEach((btn) => {
+    btn.disabled = versionsState.busy;
+  });
+  document.querySelectorAll("#versionsDialog .policy-toggle").forEach((input) => {
+    input.disabled = versionsState.busy;
+  });
+}
+
+async function loadVersionsPanel() {
+  const [current, versionList] = await Promise.all([api("/api/current"), api("/api/versions")]);
+  renderVersionsPersona(current);
+  renderVersionsPolicies(current);
+  renderVersionList(versionList);
+}
+
+async function openVersionsDialog() {
+  const dialog = $("versionsDialog");
+  if (!dialog.hidden) return;
+  dialog.hidden = false;
+  setVersionsEmpty($("personaList"), "加载中…");
+  setVersionsEmpty($("policyList"), "加载中…");
+  setVersionsEmpty($("versionList"), "加载中…");
+  $("versionsCurrent").textContent = "当前版本：—";
+  versionsState.currentId = null;
+  versionsState.count = 0;
+  versionsState.busy = true;
+  syncVersionsControls();
+  $("versionsClose").focus();
+  try {
+    await loadVersionsPanel();
+  } catch (err) {
+    const message = `加载失败：${err.message || err}`;
+    setVersionsEmpty($("personaList"), message);
+    setVersionsEmpty($("policyList"), message);
+    setVersionsEmpty($("versionList"), message);
+    toast(err.message || String(err), true);
+  } finally {
+    versionsState.busy = false;
+    syncVersionsControls();
+  }
+}
+
+function closeVersionsDialog() {
+  const dialog = $("versionsDialog");
+  if (!dialog || dialog.hidden) return;
+  dialog.hidden = true;
+  versionsState.currentId = null;
+  versionsState.count = 0;
+  $("versionsBtn").focus();
+}
+
+async function togglePolicy(policy, input) {
+  if (versionsState.busy) {
+    input.checked = !!policy.enabled;
+    return;
+  }
+  const enabled = !!input.checked;
+  versionsState.busy = true;
+  syncVersionsControls();
+  try {
+    const result = await api(`/api/policies/${encodeURIComponent(policy.id)}/toggle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    toast(result.changed === false
+      ? "规约状态未变化"
+      : (enabled ? "已启用规约" : "已停用规约"));
+    await loadVersionsPanel();
+  } catch (err) {
+    input.checked = !!policy.enabled; // 失败时把开关拨回去
+    toast(err.message || String(err), true);
+  } finally {
+    versionsState.busy = false;
+    syncVersionsControls();
+  }
+}
+
+async function rollbackToVersion(versionId) {
+  if (versionsState.busy) return;
+  versionsState.busy = true;
+  syncVersionsControls();
+  try {
+    const result = await api("/api/versions/rollback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version_id: versionId }),
+    });
+    const target = result && result.restored_from != null ? result.restored_from : versionId;
+    toast(`已回退到版本 ${target}`);
+    await loadVersionsPanel();
+  } catch (err) {
+    toast(err.message || String(err), true);
+  } finally {
+    versionsState.busy = false;
+    syncVersionsControls();
+  }
+}
+
+
+/* ============================================================
  * 侧栏 / 会话列表
  * ============================================================ */
 function updateStats() {
@@ -1203,6 +1462,18 @@ function bind() {
     if (continuous.active) continuous.pause("播报已停止，点击恢复对话"); else stopAudio();
   });
   $("healthBtn").addEventListener("click", showHealth);
+  $("versionsBtn").addEventListener("click", openVersionsDialog);
+  $("versionsClose").addEventListener("click", closeVersionsDialog);
+  $("versionsRollbackLast").addEventListener("click", () => rollbackToVersion(null));
+  $("versionsDialog").addEventListener("click", (event) => {
+    if (event.target === $("versionsDialog")) closeVersionsDialog();
+  });
+  // Esc 关闭面板：挂在 document 上，按钮重渲染后焦点落回 body 也能关。
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || $("versionsDialog").hidden) return;
+    event.stopPropagation();
+    closeVersionsDialog();
+  });
   $("ttsToggle").addEventListener("change", (e) => {
     state.ttsOn = e.target.checked;
     localStorage.setItem(LS.tts, state.ttsOn ? "1" : "0");

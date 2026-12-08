@@ -31,6 +31,7 @@
       <div id="storageText">0 KB · 单会话上限 1MB</div>
       <div class="foot-links">
         <button id="healthBtn" class="link-btn">服务状态</button>
+        <button id="versionsBtn" class="link-btn">版本与规约</button>
       </div>
     </div>
   </aside>
@@ -115,6 +116,33 @@
       <div class="toast" id="toast" hidden></div>
     </footer>
   </main>
+</div>
+
+<div class="modal-backdrop" id="versionsDialog" hidden>
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="versionsTitle">
+    <div class="modal-head">
+      <h3 id="versionsTitle">版本与规约</h3>
+      <button type="button" class="icon-btn" id="versionsClose" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="versions-bar">
+      <button type="button" class="ghost-btn" id="versionsRollbackLast">回退到上一版</button>
+      <span class="versions-current" id="versionsCurrent">当前版本：—</span>
+    </div>
+    <div class="versions-body">
+      <section class="versions-section">
+        <div class="versions-section-title">Persona 摘要</div>
+        <div class="persona-list" id="personaList"></div>
+      </section>
+      <section class="versions-section">
+        <div class="versions-section-title">Policy 列表</div>
+        <div class="policy-list" id="policyList"></div>
+      </section>
+      <section class="versions-section">
+        <div class="versions-section-title">版本历史</div>
+        <div class="version-list" id="versionList"></div>
+      </section>
+    </div>
+  </div>
 </div>
 
 <audio id="player" preload="auto"></audio>

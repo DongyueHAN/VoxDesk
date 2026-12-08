@@ -302,7 +302,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
   background: #1f2937; color: #f9fafb; font-size: 12px; border-radius: 8px;
-  padding: 8px 13px; box-shadow: 0 10px 30px rgba(0,0,0,.18); z-index: 50; max-width: 80vw;
+  padding: 8px 13px; box-shadow: 0 10px 30px rgba(0,0,0,.18); z-index: 70; max-width: 80vw;
 }
 .toast.error { background: #7f1d1d; }
 .mobile-only { display: none; }
@@ -362,3 +362,68 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 #autoTurnStatus { flex: 1 1 240px; overflow-wrap: anywhere; opacity: .8; }
 #continuousStatus { margin: 0 0 8px; font-size: 12px; color: var(--dim); }
 .interrupted-badge { margin-top: 6px; font-size: 12px; color: var(--dim); }
+
+/* ---------------- 版本与规约（F2） ---------------- */
+/* 复用 .modal-backdrop/.modal/.ghost-btn/.switch 的既有视觉；面板比 dislike
+ * 弹窗宽，内容区独立滚动，头部与回退条常驻。 */
+.modal.modal-wide {
+  width: min(640px, 100%); max-height: min(88vh, 820px);
+  display: flex; flex-direction: column; padding: 16px 18px 14px;
+}
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.modal-head h3 { margin: 2px 0 0; }
+.modal-head .icon-btn { flex: none; margin: -4px -6px 0 0; }
+.versions-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0 2px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.versions-bar .ghost-btn:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+.versions-current { margin-left: auto; font: 10.5px var(--mono); color: var(--dim-2); }
+.versions-body { overflow-y: auto; min-height: 0; padding: 2px 2px 0 0; }
+.versions-section { margin-top: 12px; }
+.versions-section-title {
+  font-size: 10.5px; letter-spacing: .08em; color: var(--dim-2);
+  text-transform: uppercase; margin-bottom: 5px;
+}
+.versions-empty { color: var(--dim-2); font-size: 11.5px; padding: 3px 2px 5px; }
+.persona-row { display: flex; align-items: baseline; gap: 8px; padding: 3px 2px; }
+.persona-label {
+  flex: none; font-size: 10px; color: var(--accent-strong); background: var(--accent-soft);
+  border-radius: 99px; padding: 0 7px;
+}
+.persona-text {
+  min-width: 0; font-size: 11.5px; color: #3f4654; line-height: 1.55;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.policy-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 6px 8px;
+  border-radius: 8px;
+}
+.policy-row:hover { background: #f7f8fc; }
+.policy-row .switch { flex: none; margin-top: 2px; }
+.policy-row .switch input:disabled + .switch-track { opacity: .55; }
+.policy-text { flex: 1; min-width: 0; font-size: 12px; color: var(--text); word-break: break-word; }
+.version-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 8px;
+  border: 1px solid transparent; border-radius: 8px; margin-bottom: 3px;
+}
+.version-row.current { background: var(--accent-soft); border-color: #dfe5ff; }
+.version-row-main { flex: 1; min-width: 0; }
+.version-row-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.version-id { font: 11.5px var(--mono); font-weight: 600; color: #303749; }
+.version-reason {
+  font-size: 10px; color: var(--dim); background: #f1f3f8;
+  border-radius: 99px; padding: 0 6px; white-space: nowrap;
+}
+.version-row.current .version-reason { background: #fff; }
+.version-time { font: 10px var(--mono); color: var(--dim-2); }
+.version-current {
+  font-size: 10px; color: var(--accent-strong); border: 1px solid #c8d2ff;
+  border-radius: 99px; padding: 0 6px;
+}
+.version-row-summary {
+  font-size: 11px; color: var(--dim); margin-top: 1px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.version-rollback { flex: none; }
+.version-rollback:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }

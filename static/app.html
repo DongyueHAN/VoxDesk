@@ -145,6 +145,69 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="healthDialog" hidden>
+  <div class="modal modal-wide health-modal" role="dialog" aria-modal="true" aria-labelledby="healthTitle">
+    <div class="modal-head">
+      <h3 id="healthTitle">服务状态</h3>
+      <button type="button" class="icon-btn" id="healthClose" title="关闭" aria-label="关闭">×</button>
+    </div>
+    <div class="health-bar">
+      <button type="button" class="ghost-btn" id="healthRefresh">刷新</button>
+      <span class="health-updated" id="healthUpdated">未加载</span>
+    </div>
+    <div class="health-body">
+      <div class="health-empty" id="healthLoading">加载中…</div>
+      <div class="health-error" id="healthError" hidden></div>
+      <div id="healthContent" hidden>
+        <section class="health-section" data-section="speech">
+          <div class="health-section-title">识别与语音</div>
+          <div class="health-row">
+            <span class="health-label">语音识别</span>
+            <span class="health-value" id="healthAsr">—</span>
+          </div>
+          <div class="health-row">
+            <span class="health-label">语音合成</span>
+            <div class="health-value">
+              <span id="healthTtsStatus">—</span><span class="health-engine" id="healthTtsEngine"></span>
+              <div class="health-detail" id="healthTtsDetail" hidden></div>
+            </div>
+          </div>
+        </section>
+        <section class="health-section" data-section="service">
+          <div class="health-section-title">GSV 托管</div>
+          <div id="healthService"></div>
+        </section>
+        <section class="health-section" data-section="llm">
+          <div class="health-section-title">模型</div>
+          <div class="health-row">
+            <span class="health-label">当前模型</span>
+            <span class="health-value health-mono" id="healthModel">—</span>
+          </div>
+          <div class="health-row">
+            <span class="health-label">API key</span>
+            <span class="health-value" id="healthApiKey">—</span>
+          </div>
+        </section>
+        <section class="health-section" data-section="store">
+          <div class="health-section-title">存储</div>
+          <div class="health-row">
+            <span class="health-label">活跃会话</span>
+            <span class="health-value health-mono" id="healthStoreActive">—</span>
+          </div>
+          <div class="health-row">
+            <span class="health-label">归档</span>
+            <span class="health-value health-mono" id="healthStoreArchive">—</span>
+          </div>
+          <div class="health-row">
+            <span class="health-label">单会话上限</span>
+            <span class="health-value health-mono" id="healthStoreBytes">—</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+
 <audio id="player" preload="auto"></audio>
 <script src="/continuous-dialogue.js"></script>
 <script src="/auto-turn.js"></script>

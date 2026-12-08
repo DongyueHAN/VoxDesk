@@ -91,6 +91,19 @@ a:hover { text-decoration: underline; }
   margin-top: auto; padding: 12px 8px 2px; border-top: 1px solid var(--line);
   font-size: 10px; color: var(--dim-2); line-height: 1.7;
 }
+/* 常驻服务状态行（F3 修复 1）：侧栏底部的紧凑状态，点击手动刷新；状态点四态配色。 */
+.status-strip {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  border: 0; background: none; padding: 0 0 3px; margin: 0 0 3px;
+  font-size: 10px; color: var(--dim); line-height: 1.5; text-align: left;
+}
+.status-strip::after { content: "↻"; margin-left: auto; color: var(--dim-2); font-size: 10px; }
+.status-strip:hover, .status-strip:hover::after { color: var(--accent); }
+.status-dot { flex: none; width: 6px; height: 6px; border-radius: 99px; background: var(--dim-2); }
+.status-dot.ok { background: var(--ok); }
+.status-dot.warn { background: #d19a2a; }
+.status-dot.bad { background: var(--danger); }
+.status-dot.muted { background: var(--dim-2); }
 .foot-links { display: flex; justify-content: space-between; align-items: center; margin-top: 5px; }
 .link-btn { border: 0; background: none; color: var(--dim); font-size: 10px; padding: 0; }
 .link-btn:hover { color: var(--accent); }
@@ -302,7 +315,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 .toast {
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
   background: #1f2937; color: #f9fafb; font-size: 12px; border-radius: 8px;
-  padding: 8px 13px; box-shadow: 0 10px 30px rgba(0,0,0,.18); z-index: 50; max-width: 80vw;
+  padding: 8px 13px; box-shadow: 0 10px 30px rgba(0,0,0,.18); z-index: 70; max-width: 80vw;
 }
 .toast.error { background: #7f1d1d; }
 .mobile-only { display: none; }
@@ -362,3 +375,180 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 #autoTurnStatus { flex: 1 1 240px; overflow-wrap: anywhere; opacity: .8; }
 #continuousStatus { margin: 0 0 8px; font-size: 12px; color: var(--dim); }
 .interrupted-badge { margin-top: 6px; font-size: 12px; color: var(--dim); }
+
+/* ---------------- 版本与规约（F2） ---------------- */
+/* 复用 .modal-backdrop/.modal/.ghost-btn/.switch 的既有视觉；面板比 dislike
+ * 弹窗宽，内容区独立滚动，头部与回退条常驻。 */
+.modal.modal-wide {
+  width: min(640px, 100%); max-height: min(88vh, 820px);
+  display: flex; flex-direction: column; padding: 16px 18px 14px;
+}
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.modal-head h3 { margin: 2px 0 0; }
+.modal-head .icon-btn { flex: none; margin: -4px -6px 0 0; }
+.versions-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0 2px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.versions-bar .ghost-btn:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+.versions-current { margin-left: auto; font: 10.5px var(--mono); color: var(--dim-2); }
+.versions-body { overflow-y: auto; min-height: 0; padding: 2px 2px 0 0; }
+.versions-section { margin-top: 12px; }
+.versions-section-title {
+  font-size: 10.5px; letter-spacing: .08em; color: var(--dim-2);
+  text-transform: uppercase; margin-bottom: 5px;
+}
+.versions-empty { color: var(--dim-2); font-size: 11.5px; padding: 3px 2px 5px; }
+.persona-row { display: flex; align-items: baseline; gap: 8px; padding: 3px 2px; }
+.persona-label {
+  flex: none; font-size: 10px; color: var(--accent-strong); background: var(--accent-soft);
+  border-radius: 99px; padding: 0 7px;
+}
+.persona-text {
+  min-width: 0; font-size: 11.5px; color: #3f4654; line-height: 1.55;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.policy-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 6px 8px;
+  border-radius: 8px;
+}
+.policy-row:hover { background: #f7f8fc; }
+.policy-row .switch { flex: none; margin-top: 2px; }
+.policy-row .switch input:disabled + .switch-track { opacity: .55; }
+.policy-text { flex: 1; min-width: 0; font-size: 12px; color: var(--text); word-break: break-word; }
+.version-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 8px;
+  border: 1px solid transparent; border-radius: 8px; margin-bottom: 3px;
+  flex-wrap: wrap;
+}
+.version-row.current { background: var(--accent-soft); border-color: #dfe5ff; }
+.version-row-main { flex: 1; min-width: 0; }
+.version-row-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.version-id { font: 11.5px var(--mono); font-weight: 600; color: #303749; }
+.version-reason {
+  font-size: 10px; color: var(--dim); background: #f1f3f8;
+  border-radius: 99px; padding: 0 6px; white-space: nowrap;
+}
+.version-row.current .version-reason { background: #fff; }
+.version-time { font: 10px var(--mono); color: var(--dim-2); }
+.version-current {
+  font-size: 10px; color: var(--accent-strong); border: 1px solid #c8d2ff;
+  border-radius: 99px; padding: 0 6px;
+}
+.version-row-summary {
+  font-size: 11px; color: var(--dim); margin-top: 1px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.version-rollback { flex: none; }
+.version-rollback:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+/* 版本详情（F2 修复 2）：点「详情」就地展开 diff 摘要，整行宽度、不打断列表。 */
+.version-detail-btn { flex: none; }
+.version-detail-btn:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+.version-detail {
+  flex-basis: 100%; margin: 2px 0 3px; padding: 7px 10px;
+  border-left: 2px solid #c8d2ff; border-radius: 0 8px 8px 0;
+  background: #f7f8fc; color: var(--dim); font-size: 11px; line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.version-detail-reason { color: #303749; font-size: 11.5px; }
+.version-detail-compiled, .version-detail-note {
+  margin-top: 1px; font: 10.5px var(--mono); color: var(--dim-2);
+}
+
+/* ---------------- 服务状态（F3） ---------------- */
+/* 与 F2 面板共用 .modal-backdrop/.modal-wide/.modal-head/.ghost-btn；面板只读，
+ * GSV 明细按 supervisor.status() 原样展示，未知字段落「—」/「未托管」。 */
+.health-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin: 10px 0 2px; padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.health-updated { margin-left: auto; font: 10.5px var(--mono); color: var(--dim-2); }
+.health-body { overflow-y: auto; min-height: 0; padding: 2px 2px 0 0; }
+.health-section { margin-top: 12px; }
+.health-section-title {
+  font-size: 10.5px; letter-spacing: .08em; color: var(--dim-2);
+  text-transform: uppercase; margin-bottom: 5px;
+}
+.health-row {
+  display: flex; align-items: baseline; gap: 10px; padding: 5px 8px;
+  border-radius: 8px;
+}
+.health-row:hover { background: #f7f8fc; }
+.health-label { flex: none; width: 104px; font-size: 11px; color: var(--dim); }
+.health-value { flex: 1; min-width: 0; font-size: 12px; color: var(--text); word-break: break-word; }
+.health-mono { font: 11px var(--mono); }
+.health-engine { margin-left: 6px; font: 10.5px var(--mono); color: var(--dim-2); }
+.health-detail { margin-top: 2px; font-size: 11px; color: #8a5a00; overflow-wrap: anywhere; }
+.health-ok { color: var(--ok); }
+.health-warn { color: #8a5a00; }
+.health-bad { color: var(--danger); }
+.health-muted { color: var(--dim-2); }
+.health-empty { color: var(--dim-2); font-size: 11.5px; padding: 3px 2px 5px; }
+.health-error {
+  margin-top: 10px; padding: 8px 10px; border: 1px solid #ffd9d9;
+  background: #fff4f4; color: #a83232; border-radius: 8px; font-size: 11.5px;
+}
+
+/* ---------------- 受控演示（F1） ---------------- */
+/* 顶栏状态条：演示模式开关由 GET /api/deploy/status 决定，关闭时整个 chip 隐藏。 */
+.deploy-chip {
+  flex: none; white-space: nowrap; border: 1px solid #c8d2ff;
+  background: var(--accent-soft); color: var(--accent-strong);
+  border-radius: 99px; padding: 3px 10px; font-size: 10.5px; font-weight: 600;
+  transition: .15s;
+}
+.deploy-chip:hover { border-color: #aab8ff; background: #e6ebff; }
+.deploy-chip.byok { border-color: #ffe0a8; background: #fff8e8; color: #8a5a00; }
+.deploy-link {
+  flex: none; border: 0; background: none; color: var(--dim-2);
+  font-size: 10px; padding: 0; white-space: nowrap;
+}
+.deploy-link:hover { color: var(--accent); }
+
+/* BYOK 弹窗：复用 .modal/.modal-head/.modal-actions；key 输入只活在本弹窗与内存。 */
+.byok-modal { width: min(460px, 100%); }
+.byok-quota {
+  margin: 0 0 10px; padding: 7px 9px; border-radius: 8px;
+  background: #fff8ec; border: 1px solid #ffe5bf; color: #8a5a00;
+  font: 11px var(--mono); overflow-wrap: anywhere;
+}
+.byok-input {
+  width: 100%; border: 1px solid var(--line-strong); border-radius: 9px;
+  padding: 9px 11px; font-size: 13px; color: var(--text); outline: none;
+  background: #fff;
+}
+.byok-input:focus { border-color: #b9c4ff; box-shadow: 0 0 0 3px rgba(77, 107, 254, .1); }
+.auth-submit {
+  border: 0; background: var(--accent); color: #fff; border-radius: 9px;
+  height: 38px; padding: 0 16px; font-size: 13px; font-weight: 600;
+  transition: .15s;
+}
+.auth-submit:hover:not(:disabled) { background: var(--accent-strong); }
+.auth-submit:disabled { opacity: .5; cursor: default; }
+.byok-submit { height: 32px; padding: 0 14px; font-size: 12px; }
+
+/* 登录遮罩：全屏、z-index 高于面板；无关闭按钮，Esc / 点遮罩都不关。 */
+.auth-backdrop {
+  position: fixed; inset: 0; z-index: 90; display: flex; align-items: center;
+  justify-content: center; padding: 16px; background: rgba(15, 23, 42, .55);
+  backdrop-filter: blur(3px);
+}
+.auth-card {
+  width: min(360px, 100%); background: var(--panel); border-radius: 16px;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, .32); padding: 26px 24px 20px;
+}
+.auth-mark {
+  width: 34px; height: 34px; border-radius: 11px; margin-bottom: 14px;
+  background: conic-gradient(from 210deg, #8ea2ff, #4d6bfe, #3cc9d8, #8ea2ff);
+  box-shadow: 0 0 0 1px rgba(77, 107, 254, .18) inset;
+}
+.auth-card h2 { margin: 0 0 6px; font-size: 17px; font-weight: 650; }
+.auth-hint { margin: 0 0 16px; color: var(--dim); font-size: 12px; line-height: 1.6; }
+.auth-card input {
+  width: 100%; border: 1px solid var(--line-strong); border-radius: 9px;
+  padding: 9px 11px; font-size: 14px; color: var(--text); outline: none;
+  background: #fff;
+}
+.auth-card input:focus { border-color: #b9c4ff; box-shadow: 0 0 0 3px rgba(77, 107, 254, .1); }
+.auth-card .auth-submit { width: 100%; margin-top: 10px; }
+.auth-error { margin: 10px 0 0; color: var(--danger); font-size: 12px; }

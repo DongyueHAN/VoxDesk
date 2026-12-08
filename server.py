@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -23,14 +24,21 @@ OUT.mkdir(exist_ok=True)
 
 sys.path.insert(0, str(ROOT))
 
+import deploy  # noqa: E402
 import events  # noqa: E402
 import paths  # noqa: E402
 import promote  # noqa: E402
 import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
-from llm import DeepSeekError, load_env  # noqa: E402
-from providers import DeepSeekLLM, LLMError, SearchTools, SherpaASR  # noqa: E402
+from llm import DeepSeekError, active_template, load_env  # noqa: E402
+from providers import (  # noqa: E402
+    DeepSeekLLM,
+    LLMError,
+    SearchTools,
+    SherpaASR,
+    build_byok_llm,
+)
 from recall import RecallToolExecutor, recall_mode  # noqa: E402
 from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 from store import StoreError  # noqa: E402
@@ -47,6 +55,8 @@ from voxdesk_tts import (  # noqa: E402
 MAX_ASR_BYTES = 2 * 1024 * 1024
 MAX_TIMBRE_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 128 * 1024
+MAX_BYOK_KEY_CHARS = 512
+"""BYOK key 的长度上限（D2）：超长按 400 拒绝，不把巨型字符串带进上游。"""
 
 _TRUE_STRINGS = frozenset({"1", "true", "yes"})
 _FALSE_STRINGS = frozenset({"0", "false", "no"})
@@ -84,8 +94,11 @@ def _as_bool(value: object, default: bool) -> bool:
 
 
 APP: voice_app.VoiceApp | None = None
+DEPLOY: deploy.DeployState | None = None
+"""受控演示状态（D1）：`None` 表示尚未加载；测试可直接覆盖本模块变量。"""
 _wavs: dict[str, Path] = {}
 _wav_lock = threading.Lock()
+_deploy_lock = threading.Lock()
 
 
 def _build_tts_engine(config: TTSConfig):
@@ -197,8 +210,68 @@ def app(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, tts_service=supervisor,
             recall_mode=mode, promotion=promotion, skills=skill_store,
+            byok_llm_factory=build_byok_llm,
         )
     return APP
+
+
+def _deploy_state() -> deploy.DeployState:
+    """D1：惰性加载部署配置并缓存（`main()` 启动期也会先走一次做 fail-fast）。
+
+    文件不存在 → 演示模式关闭（`DeployState.disabled()`，行为与 v3.3.1 完全
+    一致）；文件存在但坏 → `deploy.DeployConfigError` 向上抛，不静默降级成
+    "不鉴权"。测试覆盖 `server.DEPLOY` 即可绕过磁盘配置。
+    """
+    global DEPLOY
+    if DEPLOY is None:
+        with _deploy_lock:
+            if DEPLOY is None:
+                config = deploy.load_deploy_config(paths.DEPLOY_CONFIG)
+                if config is None:
+                    DEPLOY = deploy.DeployState.disabled(active_template=active_template)
+                else:
+                    DEPLOY = deploy.DeployState(
+                        config,
+                        active_template=active_template,
+                        audit_root=paths.ROOT,  # D3：相对审计路径按仓根解析
+                    )
+    return DEPLOY
+
+
+def _cookie_token(cookie_header: str | None, name: str) -> str | None:
+    """从 `Cookie` 头取指定名字的 token；缺失/解析失败 → None。"""
+    if not cookie_header:
+        return None
+    try:
+        jar = SimpleCookie()
+        jar.load(cookie_header)
+    except (CookieError, ValueError):
+        return None
+    morsel = jar.get(name)
+    return morsel.value if morsel is not None else None
+
+
+def _deploy_set_cookie(name: str, value: str, *, max_age: int) -> str:
+    """`docs/spec/deployment-demo.md`「方案」鉴权条的 Cookie 属性：HttpOnly + SameSite=Lax + Path=/ + Max-Age。"""
+    return f"{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+
+
+def _parse_byok_key(body: dict) -> str | None:
+    """从 `/api/chat` body 取 BYOK key（D2）：缺失/None → 无 key。
+
+    显式校验形状：非字符串 / 空串 / 超过 512 字符 → `ValueError`（server 统一
+    400）。错误文案**不回显 key**；key 只在本请求内存里传给用户 key 的 LLM。
+    """
+    value = body.get("byok_key")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("byok_key 必须是字符串")
+    if not value:
+        raise ValueError("byok_key 不能为空")
+    if len(value) > MAX_BYOK_KEY_CHARS:
+        raise ValueError(f"byok_key 超过 {MAX_BYOK_KEY_CHARS} 字符")
+    return value
 
 
 @dataclass
@@ -404,6 +477,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        if self._deploy_gate(path):
+            return
         if path in ("/", "/index.html", "/app", "/app.html"):
             self._file(STATIC / "app.html", "text/html; charset=utf-8")
         elif path in ("/voice", "/voice.html"):
@@ -415,6 +490,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         elif path == "/api/health":
             self._json(app().status())
+        elif path == "/api/deploy/status":
+            # D3：传调用方 IP，让 rate_limit 反映该 IP 当前窗口的剩余次数。
+            self._json(_deploy_state().status(ip=self.client_address[0]))
         elif path == "/api/versions":
             promotion = app().promotion()
             self._json({
@@ -472,6 +550,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if self._deploy_gate(path):
+                return
+            if path == "/api/deploy/login":
+                self._deploy_login_post()
+                return
+            if path == "/api/deploy/logout":
+                self._deploy_logout_post()
+                return
             if path == "/api/playback/interrupted":
                 body = self._read_json()
                 if app().turns is None:
@@ -548,6 +634,8 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ PATCH / DELETE
     def do_PATCH(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if self._deploy_gate(path):
+            return
         if not path.startswith("/api/chats/"):
             self._json({"error": "not found"}, 404)
             return
@@ -563,6 +651,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if self._deploy_gate(path):
+            return
         if not path.startswith("/api/chats/"):
             self._json({"error": "not found"}, 404)
             return
@@ -619,6 +709,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chat_post(self) -> None:
         body = self._read_json()
+        # D2：BYOK 与免费额度都要在**解析 body 之后**判断——鉴权/限流门在
+        # 解析 body 前运行，看不到 byok_key（deploy.check_request 刻意不含额度）。
+        state = _deploy_state()
+        byok_key = _parse_byok_key(body)
+        # D3 审计：解析出 byok_key 后记 byok 与活动模板名（异常/未注入 → null）。
+        # key 本身绝不进审计字段。
+        self._deploy_audit_update(
+            byok=byok_key is not None, template=state.active_template_name()
+        )
+        if byok_key is not None and not state.supports_byok():
+            self._json(
+                {"error": "当前模型模板不支持 BYOK", "type": "DeployBYOKUnsupported"},
+                400,
+            )
+            return
+        if byok_key is None:
+            denial = state.quota_denial(byok=False)
+            if denial is not None:
+                self._json(denial.payload, denial.status, headers=denial.headers)
+                return
+        else:
+            # US4：BYOK 不扣免费池，但计入今日 BYOK 使用次数（通过额度检查后）。
+            state.note_byok_request()
         trace = None
         if body.get("turn_id"):
             if app().turns is None:
@@ -649,7 +762,13 @@ class Handler(BaseHTTPRequestHandler):
             turn_trace=trace,
             track_playback=_as_bool(body.get("track_playback"), False),
             regenerate_index=regenerate_index,
+            byok_key=byok_key,
         )
+        # 只在 chat **成功返回后**计量；BYOK 请求不扣免费池（record_usage 内判）。
+        self._deploy_audit_update(
+            model=result.get("model"), usage=result.get("usage")
+        )
+        state.record_usage(result.get("usage"), byok=byok_key is not None)
         name = result.get("audio")
         if name:
             register_wav(name)
@@ -725,6 +844,40 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("enabled 必须是布尔值")
         self._json({"ok": True, **app().promotion().set_policy_enabled(policy_id, enabled)})
 
+    # ---------------------------------------------------------- 部署路由
+    def _deploy_login_post(self) -> None:
+        """`POST /api/deploy/login`：口令 → HttpOnly 会话 Cookie（`docs/spec/deployment-demo.md`「方案」鉴权条）。
+
+        body 坏/非对象仍走既有 `ValueError` → 400；口令错/缺失 → 401
+        `DeployAuthError`。演示模式关闭时没有可校验口令，按错误口令处理。
+        """
+        state = _deploy_state()
+        body = self._read_json()
+        password = body.get("password")
+        session = state.login(password) if isinstance(password, str) else None
+        if session is None:
+            self._json({"error": "演示口令不正确", "type": "DeployAuthError"}, 401)
+            return
+        self._json(
+            {"ok": True, "expires_at": deploy.iso8601(session.expires_at)},
+            headers={
+                "Set-Cookie": _deploy_set_cookie(
+                    state.cookie_name,
+                    session.token,
+                    max_age=int(round(state.session_ttl_seconds)),
+                )
+            },
+        )
+
+    def _deploy_logout_post(self) -> None:
+        """`POST /api/deploy/logout`：注销会话并清 Cookie（`Max-Age=0`）。"""
+        state = _deploy_state()
+        state.logout(_cookie_token(self.headers.get("Cookie"), state.cookie_name))
+        self._json(
+            {"ok": True},
+            headers={"Set-Cookie": _deploy_set_cookie(state.cookie_name, "", max_age=0)},
+        )
+
     def _timbre_post(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0:
@@ -735,6 +888,91 @@ class Handler(BaseHTTPRequestHandler):
             return
         raw = self.rfile.read(length)
         self._json(timbre.analyze_pcm16(raw))
+
+    # ------------------------------------------------------------------ 部署门
+    def _deploy_gate(self, path: str) -> bool:
+        """D1 鉴权门（D3 的限流也挂在这条 `check_request` 链上）。
+
+        只拦 `/api/*`：静态页/资源不拦（页面能开，由前端弹登录框，F1）。
+        `POST /api/deploy/login` 的免鉴权在 `DeployState._check_auth` 里豁免，
+        所以它仍然会进 D3 的限流。返回 True 表示拒绝响应已写好。
+
+        启动期 `main()` 对坏配置 fail-fast（返回 2）；启动之后配置文件仍可能被
+        改坏，请求期 `_deploy_state()` 抛 `DeployConfigError` 时在这里兜底成
+        既有 `{error, type}` 形状的 500，不让连接直接断掉。
+
+        D3：通过门的 `/api/*` 请求在这里建立审计上下文（起点/ip，聊天字段后
+        填）；被 401/429 拒绝的请求不建立，`_json` 因而不会写审计行。
+        """
+        self._audit_context = None  # 同一 handler 复用（keep-alive）时清残留
+        if not path.startswith("/api/"):
+            return False
+        try:
+            state = _deploy_state()
+        except deploy.DeployConfigError as exc:
+            self._json({"error": str(exc), "type": "DeployConfigError"}, 500)
+            return True
+        denial = state.check_request(
+            deploy.RequestInfo(
+                ip=self.client_address[0],
+                path=path,
+                cookie_token=_cookie_token(
+                    self.headers.get("Cookie"), state.cookie_name
+                ),
+            )
+        )
+        if denial is None:
+            self._deploy_audit_start(self.client_address[0])
+            return False
+        self._json(denial.payload, denial.status, headers=denial.headers)
+        return True
+
+    # ------------------------------------------------------------------ 审计
+    def _deploy_audit_start(self, ip: str) -> None:
+        """D3：门放行后建立本请求的审计上下文（聊天字段先为 null/False）。"""
+        self._audit_context = {
+            "started": time.perf_counter(),
+            "ip": ip,
+            "template": None,
+            "model": None,
+            "usage": None,
+            "byok": False,
+            "written": False,
+        }
+
+    def _deploy_audit_update(self, **fields) -> None:
+        """把聊天上下文（模板/模型/usage/是否 BYOK）记进当前请求的审计行。"""
+        context = getattr(self, "_audit_context", None)
+        if context is None:
+            return
+        for name in ("template", "model", "usage", "byok"):
+            if name in fields:
+                context[name] = fields[name]
+
+    def _deploy_audit_finish(self) -> None:
+        """写一行审计（同一请求只写一次）；审计失败绝不冒泡影响响应。
+
+        `docs/spec/deployment-demo.md`「方案」审计条只记 7 个字段：状态码/路径/query/Cookie/正文/错误
+        文案一律不传给 `write_audit`。非 `/api/*` 无上下文 → no-op。
+        """
+        context = getattr(self, "_audit_context", None)
+        if context is None or context.get("written"):
+            return
+        context["written"] = True
+        try:
+            duration_ms = round((time.perf_counter() - context["started"]) * 1000, 1)
+            _deploy_state().write_audit(
+                {
+                    "ip": context["ip"],
+                    "template": context["template"],
+                    "model": context["model"],
+                    "usage": context["usage"],
+                    "byok": context["byok"],
+                    "duration_ms": duration_ms,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 - 审计是旁路，失败不拖垮响应
+            print(f"[deploy] 审计收尾失败（已忽略）：{type(exc).__name__}", flush=True)
 
     # ------------------------------------------------------------------ 工具
     def _read_json(self) -> dict:
@@ -750,12 +988,19 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("JSON 必须是对象")
         return body
 
-    def _json(self, obj: dict, code: int = 200) -> None:
+    def _json(
+        self, obj: dict, code: int = 200, headers: dict[str, str] | None = None
+    ) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # D3：审计先于写响应落盘——客户端一拿到响应，本请求的行已经写完
+        # （避免"响应已发出但审计还在写"的竞态；无上下文则 no-op）。
+        self._deploy_audit_finish()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -774,6 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": f"{path.name} 不存在"}, 404)
             return
         data = path.read_bytes()
+        self._deploy_audit_finish()  # D3：`/api/wav/*` 成功也记一行（先于响应）
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -790,6 +1036,12 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
     args = ap.parse_args()
+
+    try:
+        _deploy_state()  # 部署配置 fail-fast：坏配置启动即报，不静默关闭鉴权
+    except deploy.DeployConfigError as exc:
+        print(f"[startup] 部署配置错误：{exc}", flush=True)
+        return 2
 
     print("准备 TTS 运行时并预热模型…", flush=True)
     t0 = time.perf_counter()

@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from auto_turn import TurnManager
@@ -30,6 +30,7 @@ from promote import PERSONA_SECTION, PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
 from providers import (  # noqa: E402
     ASRProvider,
+    LLMError,
     LLMProvider,
     Reply,
     ToolExecutor,
@@ -87,6 +88,7 @@ class VoiceApp:
         recall_mode: str | None = None,
         promotion: PromotionStore | None = None,
         skills: SkillStore | None = None,
+        byok_llm_factory: Callable[[str], LLMProvider] | None = None,
     ) -> None:
         """四个依赖都经 Provider seam 注入（ADR-0012，ticket 05 contract）。
 
@@ -134,6 +136,11 @@ class VoiceApp:
         `compile_current(mode, skill_index=...)`），**正文**不进入前缀，由
         模型经 `read_skill` 工具按需取；技能索引读取失败只告警、退化为无
         技能段，不影响聊天主链路。
+        可选 byok_llm_factory（D2）由组合根注入（`providers.build_byok_llm`）：
+        `chat(byok_key=...)` 时 `_llm_for` 为**本请求**造一个 LLMProvider，本轮
+        **所有模型调用**（回答、情绪分类、晋升分类）共用它——用户 key 经服务器
+        中转，不落盘/不缓存，请求结束即丢；不传 key 时 `app.llm()` 是唯一 LLM，
+        行为逐字不变。工厂未注入却收到 key → `LLMError("BYOK 不受支持")`。
         """
         paths.ensure_dirs()
         self.store = ConversationStore()
@@ -146,6 +153,7 @@ class VoiceApp:
         self._recall_mode = resolve_recall_mode(recall_mode)
         self._promotion: PromotionStore | None = promotion
         self._skills: SkillStore | None = skills
+        self._byok_llm_factory: Callable[[str], LLMProvider] | None = byok_llm_factory
         self._context_promote_marks: dict[str, int] = {}
         self._context_promote_lock = threading.Lock()
         self._tts_lock = threading.Lock()
@@ -234,6 +242,21 @@ class VoiceApp:
             return self._llm_provider
         return providers.get_llm()
 
+    def _llm_for(self, byok_key: str | None = None) -> LLMProvider:
+        """本请求生命周期内**唯一**的 LLM：BYOK 有 key 用工厂实例，否则 `llm()`。
+
+        `chat()` / `_regenerate_turn()` 每次请求只调用本方法一次，并把返回的
+        同一个 provider 传给本轮所有模型调用（回答、情绪分类、隐式/上下文
+        晋升分类）——BYOK 请求因此不会在任何一步回落到部署者 key。
+        BYOK 实例由 `byok_llm_factory` 按请求构造，不写回 `self._llm_provider`，
+        请求结束即丢引用。工厂未注入却收到 key → `LLMError("BYOK 不受支持")`。
+        """
+        if not byok_key:
+            return self.llm()
+        if self._byok_llm_factory is None:
+            raise LLMError("BYOK 不受支持")
+        return self._byok_llm_factory(byok_key)
+
     def tools(self) -> ToolExecutor:
         """ToolExecutor seam：web=True 的工具执行经此 port（search adapter）。
 
@@ -319,11 +342,15 @@ class VoiceApp:
         turn_trace: dict | None = None,
         track_playback: bool = False,
         regenerate_index: int | None = None,
+        byok_key: str | None = None,
     ) -> dict:
         """一轮对话：解析会话 → 隐式阈值边界 → 组装消息 → LLM → 落库 → 播报。
 
         `regenerate_index` 给定时走**重新生成**分支（`_regenerate_turn`）：就地
         替换 store 里该下标的 assistant 回答、不追加 user；详见方法 docstring。
+        `byok_key`（D2）非空时本请求用 `byok_llm_factory` 造的用户 key LLM
+        （不改 `app.llm()` 状态）；None 时行为逐字不变。**一个请求生命周期内
+        所有模型调用共用同一 provider**（`_llm_for` 只解析一次，随请求结束丢弃）。
         """
         if regenerate_index is not None:
             # 重新生成 = 就地替换（design §事件与候选）：用历史重新生成一条回答
@@ -334,6 +361,7 @@ class VoiceApp:
                 web=web,
                 speak=speak,
                 regenerate_index=regenerate_index,
+                byok_key=byok_key,
             )
         text = str(text or "").strip()
         if not text:
@@ -342,6 +370,7 @@ class VoiceApp:
             raise ValueError(f"单条消息超过 {MAX_TEXT_CHARS} 字")
         mode = mode if mode in ("general", "companion") else "general"
 
+        llm = self._llm_for(byok_key)  # 本请求唯一 provider（BYOK 或注入的 seam）
         conversation_id, chat, mode, created_new = self._resolve_conversation(
             conversation_id, mode
         )
@@ -350,9 +379,9 @@ class VoiceApp:
             # ADR-0002「判断器认定」边界：聊天轮开始前尝试隐式阈值晋升。无 pending
             # 隐式信号时是纯本地检查、不调模型；有 pending 时分类最多一次。
             # 达到阈值的那一轮起 system 前缀含新规则（回复内容只因此改变）。
-            self._maybe_promote_implicit(conversation_id, mode)
+            self._maybe_promote_implicit(conversation_id, mode, llm=llm)
             messages = self._build_messages(chat, mode=mode, text=text, web=web)
-            reply, llm_ms = self._answer(messages, web=web)
+            reply, llm_ms = self._answer(messages, web=web, llm=llm)
         except Exception:
             if created_new:
                 try:
@@ -361,7 +390,7 @@ class VoiceApp:
                     pass
             raise
 
-        emotion, emotion_ms = self._express(reply.text, mode=mode)
+        emotion, emotion_ms = self._express(reply.text, mode=mode, llm=llm)
         response_id = uuid.uuid4().hex if track_playback else None
         self._persist(
             conversation_id,
@@ -383,7 +412,7 @@ class VoiceApp:
         )
         self._maybe_promote_context(
             conversation_id, mode, stored=chat.get("messages") or [],
-            text=text, reply_text=reply.text,
+            text=text, reply_text=reply.text, llm=llm,
         )
         audio, tts_ms, tts_error = self._speak(reply.text, speak=speak)
         return self._assemble(
@@ -412,6 +441,7 @@ class VoiceApp:
         web: bool,
         speak: bool,
         regenerate_index: int,
+        byok_key: str | None = None,
     ) -> dict:
         """重新生成：用历史重新生成一条回答，**就地替换**被顶掉的旧回答。
 
@@ -433,6 +463,8 @@ class VoiceApp:
           重新生成的消息**不**触发隐式纠正信号记录（不是用户新发言）。
         - 重新生成失败（LLM 错误/TTS 错误规则同 `chat`）不写存储：替换发生在
           生成成功之后。
+        - BYOK（D2）与 `chat` 同口径：`_llm_for` 在本请求只解析一次，回答、
+          情绪分类、晋升分类共用同一 provider，请求结束即丢。
 
         返回 `/api/chat` 响应 dict（形状同普通聊天，additive 带 `regenerated` /
         `regenerate_index`）。
@@ -461,15 +493,16 @@ class VoiceApp:
 
         mode = chat.get("mode") or mode
         mode = mode if mode in ("general", "companion") else "general"
+        llm = self._llm_for(byok_key)  # 本请求唯一 provider（重新生成同样口径）
         self.store.capacity_guard(conversation_id)
-        self._maybe_promote_implicit(conversation_id, mode)
+        self._maybe_promote_implicit(conversation_id, mode, llm=llm)
         history = dict(chat)
         history["messages"] = messages[:regenerate_index]
         request_messages = self._build_messages(
             history, mode=mode, text=question, web=web, include_user=False
         )
-        reply, llm_ms = self._answer(request_messages, web=web)
-        emotion, emotion_ms = self._express(reply.text, mode=mode)
+        reply, llm_ms = self._answer(request_messages, web=web, llm=llm)
+        emotion, emotion_ms = self._express(reply.text, mode=mode, llm=llm)
         assistant_msg = self._assistant_message(
             reply, llm_ms=llm_ms, emotion=emotion, speak=speak
         )
@@ -633,8 +666,15 @@ class VoiceApp:
             return ""
         return format_recall_injection(result)
 
-    def _answer(self, messages: list[dict], *, web: bool) -> tuple[Reply, float]:
+    def _answer(
+        self, messages: list[dict], *, web: bool, llm: LLMProvider | None = None
+    ) -> tuple[Reply, float]:
         """经 `LLMProvider` seam 单入口：工具视图按 web 开关过滤后交给共享工具循环。
+
+        **BYOK（D2）**：BYOK provider 由调用方（`chat` / `_regenerate_turn`）在
+        请求开始时经 `_llm_for` 解析一次，作为 `llm` 传入；本方法**不再自己造**
+        BYOK 客户端，`llm=None` 时回落 `self.llm()`（独立调用/向后兼容）。一个
+        请求内所有模型调用共用同一 provider，请求结束即丢引用。
 
         **工具可用性边界（code-review 修复）**：web 只过滤联网工具
         （`providers.WEB_TOOL_NAMES` = web_search / web_fetch）；本地工具
@@ -655,20 +695,26 @@ class VoiceApp:
             tools = None
         else:
             tools = providers.filter_tools_for_web(executor, web=web)
-        reply = self.llm().complete(messages, tools=tools, max_rounds=3)
+        provider = llm if llm is not None else self.llm()
+        reply = provider.complete(messages, tools=tools, max_rounds=3)
         llm_ms = (time.perf_counter() - t0) * 1000
         return reply, llm_ms
 
-    def _express(self, text: str, *, mode: str) -> tuple[str, float]:
-        """陪伴模式语气分类（失败兜底 neutral）+ IF-10 形象旁路。返回 (emotion, 耗时 ms)。"""
+    def _express(
+        self, text: str, *, mode: str, llm: LLMProvider | None = None
+    ) -> tuple[str, float]:
+        """陪伴模式语气分类（失败兜底 neutral）+ IF-10 形象旁路。返回 (emotion, 耗时 ms)。
+
+        `llm` 是调用方解析好的本请求 provider（BYOK 时为用户 key 实例）；
+        None 时分类回落 `self.llm()`。分类失败不阻断回答，按 neutral 处理。
+        """
         # 陪伴模式：用一次极短分类调用判断语气，供像素表情使用。
-        # 分类失败不阻断回答，按 neutral 处理。
         emotion = "neutral"
         emotion_ms = 0.0
         if mode == "companion":
             t_emotion = time.perf_counter()
             try:
-                emotion = self._classify_emotion(text)
+                emotion = self._classify_emotion(text, llm=llm)
             except Exception:  # noqa: BLE001 - 表情分类失败不影响主链路
                 emotion = "neutral"
             emotion_ms = (time.perf_counter() - t_emotion) * 1000
@@ -812,7 +858,9 @@ class VoiceApp:
                 return index, response_id if isinstance(response_id, str) else None
         return -1, None
 
-    def _maybe_promote_implicit(self, conversation_id: str, mode: str) -> None:
+    def _maybe_promote_implicit(
+        self, conversation_id: str, mode: str, *, llm: LLMProvider | None = None
+    ) -> None:
         """隐式阈值边界（ADR-0002「判断器认定」）：`_build_messages` 之前尝试晋升。
 
         分类器把「用户直接在聊天里说别用列表」这类信号的 facet 当**猜的属性**
@@ -820,6 +868,9 @@ class VoiceApp:
         2 条**后才应用，因此轮 1/2 记信号、轮 3 起 system 前缀才含新规则
         （M1 用户故事 1）。`implicit_only` 保证普通显式候选仍只在归档/上下文
         边界晋升（本钩子不提前动它们）。
+
+        `llm` 是调用方解析好的本请求 provider（BYOK 时为用户 key 实例）：
+        分类调用因此不会回落到部署者 key；None 时回落 `self.llm()`。
 
         无 pending 隐式信号时是**纯本地检查**、不调 LLM；有 pending 时分类
         最多一次（分类后候选已存在，下轮不再调用）。晋升是旁路：失败只告警、
@@ -838,7 +889,7 @@ class VoiceApp:
                     "implicit_threshold",
                     conversation_id=conversation_id,
                     store=self.events(),
-                    llm=self.llm(),
+                    llm=llm if llm is not None else self.llm(),
                     mode=mode,
                     implicit_only=True,
                 )
@@ -909,6 +960,7 @@ class VoiceApp:
         stored: list[dict],
         text: str,
         reply_text: str,
+        llm: LLMProvider | None = None,
     ) -> None:
         """上下文 80% 边界（ADR-0002）：晋升失败只告警，不影响本轮回复。
 
@@ -916,6 +968,8 @@ class VoiceApp:
         `promote(reason="context_window")`。同一会话在同一水位只触发一次，
         之后历史再涨 `CONTEXT_PROMOTE_STEP_CHARS` 才再次触发——避免越过边界
         后每轮都重复分类（无新候选时 promote 本身是纯本地检查，不调 LLM）。
+        `llm` 是调用方解析好的本请求 provider（BYOK 时为用户 key 实例）；
+        None 时回落 `self.llm()`。
         """
         try:
             history_chars = self._history_chars(stored) + len(text) + len(str(reply_text or ""))
@@ -930,7 +984,7 @@ class VoiceApp:
                 "context_window",
                 conversation_id=conversation_id,
                 store=self.events(),
-                llm=self.llm(),
+                llm=llm if llm is not None else self.llm(),
                 mode=mode,
             )
             if isinstance(result, dict) and result.get("changed"):
@@ -997,11 +1051,12 @@ class VoiceApp:
             result["response_id"] = response_id
         return result
 
-    def _classify_emotion(self, text: str) -> str:
+    def _classify_emotion(self, text: str, *, llm: LLMProvider | None = None) -> str:
         """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。
 
         复用 LLM seam 单入口 `complete(max_tokens=8, temperature=0.0)`
-        （tools=None 单轮；无第二方法，ADR-0012）。
+        （tools=None 单轮；无第二方法，ADR-0012）。`llm` 是调用方解析好的本
+        请求 provider（BYOK 时为用户 key 实例）；None 时回落 `self.llm()`。
         """
         messages = [
             {
@@ -1010,7 +1065,8 @@ class VoiceApp:
             },
             {"role": "user", "content": str(text)[:1200]},
         ]
-        reply = self.llm().complete(messages, max_tokens=8, temperature=0.0)
+        provider = llm if llm is not None else self.llm()
+        reply = provider.complete(messages, max_tokens=8, temperature=0.0)
         raw = (reply.text or "").strip().lower()
         for label in ("negative", "positive", "neutral"):
             if label in raw:

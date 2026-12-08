@@ -1,10 +1,14 @@
 # 票板
 
-三条线并行开发，按票任务图逐票实现并合入集成分支 `m1-integration`；每张票一个干净窗口，交付前必须**既有测试保持绿**。
+三条线并行开发，按票任务图逐票实现并合入集成分支；每张票一个干净窗口，交付前必须**既有测试保持绿**。M1（A/B/C/S 15 票）已完成；M2（D/F 线，受控演示）为当前待开工批次。
 
 ## M1 里程碑验收
 
 对它连说三次"别用列表"，第三轮起回答不再用列表；重启进程后规矩仍在；对一条回答点「不喜欢」并选"太长"，同类问题的回答变短；问它"我上次说过什么"，它调用回忆工具并答对。同期 TTS 默认走 GPT-SoVITS 的参考音色，**把它关掉之后对话仍然可用**（回落系统音色）。
+
+## M2 里程碑验收（受控演示）
+
+按 `docs/spec/deployment-demo.md`：未登录访客调 `/api/*` 被拒；凭演示口令登录后可用；免费额度（部署者 key）耗尽时页面提示填写自己的 API key，填写后对话恢复且 key 不落盘/不进浏览器存储/不进日志；部署者可见今日用量、剩余额度与被限流次数；版本列表/一键回退/编规约停用可在界面操作；TTS 引擎与降级状态在界面可见。公网生产级（账号/备案/内容审查）不在 M2。
 
 ## 票面
 
@@ -25,6 +29,12 @@
 | S1 | 路径穿越与 bool 强转修复 | S | — | `server.py` 静态路由与参数解析 |
 | S2 | SSRF 校验补全 | S | — | `search.py` fetch 校验 |
 | S3 | DSML 标记泄漏健壮性 | S | — | `providers.py` 工具循环、`llm.py` 响应解析 |
+| D1 | 部署口令鉴权与会话 | D | — | 新 deploy 模块、`server.py` 鉴权层 |
+| D2 | 免费额度与超限 BYOK | D | D1 | deploy 模块、`providers.py` 请求路径、新 BYOK 弹窗接口 |
+| D3 | 限流与 JSONL 审计 | D | D1 | deploy 模块、`server.py` 分发层 |
+| F1 | 登录 / BYOK / 额度前端 | F | D1、D2 | `static/app.js`、`static/app.html`、`static/app.css` |
+| F2 | 版本 / 回滚 / 当前状态 UI | F | — | `static/app.js`、`static/app.css`（复用 A4 已有 API） |
+| F3 | 服务状态面板 | F | — | `static/app.js`（复用 `/api/health` B3 字段） |
 
 ## A 线
 
@@ -73,11 +83,29 @@
 - A 线只改 `server.py` 的**路由分发区**、`voice_app.py` 的 `_build_messages` 与消息落库处。
 - B 线只改 `server.py` 的**引擎构造区**（`make_engine` 那一行）与 `voice_app.warmup`。
 - C 线只改 `llm.py` 与 `providers.py` 的**工厂区**；A3 分类器经 `providers.get_llm` 取客户端，不碰 `llm.py` 内部。
+- D 线只改 `server.py` 的**鉴权/限流中间层**与 `providers.py` 的请求路径；新增模块优先（`deploy.py`），不动 A/B/C 既有注入。
+- F 线只改 `static/`；不复用 `voice.html`（已退役）。
 - 冲突时后开工的线 rebase；同一文件的两处改动不得交叉。
+
+## D 线（受控演示 · 部署）
+
+**D1 部署口令鉴权与会话**：`data/deploy.json` 配置访问口令；`POST /api/deploy/login` 换 HttpOnly Cookie 会话；未登录 `/api/*` 401。默认配置缺失时保持现状（本地单用户不鉴权）。验收：无/错口令 401，登录后 200，伪造/过期 Cookie 401。
+
+**D2 免费额度与超限 BYOK**：免费池=部署者 key，按 C2 usage 本地累计 token；日预算耗尽 → 402 并允许用户提交自己的 key；BYOK 经服务器按请求中转、不落盘、不缓存、不进日志；v1 仅支持 DeepSeek 模板（条款允许中转），Anthropic/OpenAI 明确不支持。验收：超限 402、BYOK 放行且不扣免费池、key 不出现在响应/日志/磁盘。
+
+**D3 限流与 JSONL 审计**：单 IP 固定窗口 429 + `Retry-After`；JSONL 审计字段白名单（时间/IP/模板/模型/usage/是否 BYOK/耗时），不记正文与 key，滚动上限。验收：窗口/恢复/审计字段/无敏感内容。
+
+## F 线（受控演示 · 前端）
+
+**F1 登录 / BYOK / 额度前端**：登录框（口令）、演示状态条（剩余额度/限流提示）、402 时弹出 BYOK 输入框；key 只提交给服务端，禁止写 localStorage/sessionStorage/URL。验收：浏览器 CDP 走通未登录→登录→超限→填 key→继续对话。
+
+**F2 版本 / 回滚 / 当前状态 UI**：消费 A4 已有 `GET /api/versions`、`GET /api/versions/<id>`、`GET /api/current`、`POST /api/versions/rollback`、`POST /api/policies/<id>/toggle`（后端已全有、前端零调用）；侧栏或设置面板展示当前 Persona/Policy、版本列表、一键回退、单条规约停用。验收：CDP 点一遍回退后编译文本变化、单条停用生效。
+
+**F3 服务状态面板**：把 `/api/health` 的 `tts_engine`/`tts_degraded`/`tts_service`/`asr_loaded` 从 toast 升级为常驻状态面板（GSV 运行中/降级原因/模型加载）。验收：CDP 可见三态（running/degraded/disabled）。
 
 ## 状态
 
-2026-12-08：全部 15 票已实现并合入集成分支 `m1-integration`（基于 `main` @ `0a809e0`），状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。
+2026-12-08：全部 15 票已实现并合入 `main`，状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。同日 v3.3.0 完成变更记录治理（ADR-0005：单一 CHANGELOG、v 线续号）。**M2 的 D1–D3 / F1–F3 已立票（proposed），本轮不实现**；`static/voice.html` 旧页已随 v3.3.0 退役（302 到主应用）。
 
 | 票 | 状态 | 合入提交 | 验收证据摘要 |
 |---|---|---|---|
@@ -119,4 +147,4 @@
 
 ### 后续候选（M1 之外，未开票）
 
-候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重。
+候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重、TTS/技能/recall 配置 UI、部署配额持久化、其它厂商 BYOK（待条款核实）。

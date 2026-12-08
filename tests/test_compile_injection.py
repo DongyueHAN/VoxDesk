@@ -281,9 +281,9 @@ class FullChainBehaviourTests(CompileInjectionCase):
         self.assertIsNone(self.llm.calls[0]["tools"])
 
     def test_companion_mode_still_classifies_emotion_through_same_seam(self) -> None:
-        self.llm.script = [Reply(text="回答"), Reply(text="positive")]
+        self.llm.script = [Reply(text="回答"), Reply(text="happy")]
         result = self.chat(mode="companion")
-        self.assertEqual(result["emotion"], "positive")
+        self.assertEqual(result["emotion"], "happy")
         self.assertEqual(len(self.llm.calls), 2)
         classify = self.llm.calls[1]
         self.assertEqual(classify["max_tokens"], 8)

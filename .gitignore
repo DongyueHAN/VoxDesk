@@ -61,3 +61,11 @@ recordings/
 
 # ---- Agent 工作脚手架（local issue tracker / spec / tickets，不入库）----
 .scratch/
+# ---- 通话页皮套人/专有运行时（v1 移植：fan-art 与 Cubism Core 不入库）----
+static/vendor/live2dcubismcore.min.js
+static/avatar/live2d/
+static/avatar/*.png
+static/avatar/*.webp
+static/avatar/*.jpg
+static/avatar/*.jpeg
+static/avatar/model.json

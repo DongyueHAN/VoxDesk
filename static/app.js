@@ -18,6 +18,10 @@ const LS = {
 
 const state = {
   ready: false,
+  // 界面选择（文字 / 陪伴内嵌通话），与 mode 人格解耦（v1 w0.12 移植）：
+  // 打开旧陪伴会话只进文字区，不自动进通话；挂断只回 idle，仍留在陪伴界面。
+  view: "text",
+  inCall: false,
   mode: localStorage.getItem(LS.mode) === "companion" ? "companion" : "general",
   ttsOn: localStorage.getItem(LS.tts) !== "0",
   webOn: localStorage.getItem(LS.web) !== "0",
@@ -724,9 +728,7 @@ function applyMode(mode) {
   state.mode = mode === "companion" ? "companion" : "general";
   localStorage.setItem(LS.mode, state.mode);
   APP.classList.toggle("companion", state.mode === "companion");
-  document.querySelectorAll("#modeSwitch button").forEach((btn) => {
-    btn.classList.toggle("on", btn.dataset.mode === state.mode);
-  });
+  syncModeSwitch();   // 开关高亮跟界面（view），不跟人格（v1 w0.12 解耦）
   $("modeBadge").textContent = state.mode === "companion" ? "陪伴模式" : "通用模式";
   $("welcomeSub").textContent = state.mode === "companion"
     ? "按住 F2 说话，按 F3 开始/停止桌面音频。陪伴模式只支持语音输入，对话仍会保存。"
@@ -735,6 +737,80 @@ function applyMode(mode) {
     ? "陪伴模式仅支持语音输入"
     : "发消息，Enter 发送，Shift+Enter 换行…";
   if (state.mode === "companion") setEmote(state.emote || "default");
+}
+
+/* ---------------- 陪伴 = 主页面内嵌语音电话（v1 w0.12 移植，不跳页/不全屏） ----------------
+ * 开关 = 选界面（文字 / 陪伴内嵌通话）；badge = 会话人格。两者解耦：
+ * 打开旧陪伴会话只进文字区，不自动进通话；挂断只回 idle，仍留在陪伴界面。 */
+let callHandle = null;
+
+function syncModeSwitch() {
+  const view = state.view === "companion" ? "companion" : "general";
+  document.querySelectorAll("#modeSwitch button").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.mode === view);
+  });
+}
+
+function setView(view) {
+  state.view = view === "companion" ? "companion" : "text";
+  const companion = state.view === "companion";
+  $("companionView").hidden = !companion;
+  $("companionStage").hidden = companion;   // 像素表情台让位给内嵌通话皮套人
+  $("messages").hidden = companion;
+  document.querySelector(".composer-wrap").hidden = companion;
+  syncModeSwitch();
+}
+
+function enterCompanion() {
+  if (state.view === "companion") return;
+  stopAudio();                       // 别和文字 TTS 两路声音
+  continuous.stop();                 // M1 连续对话与通话麦克风互斥
+  autoTurn.cancel();
+  if (recorder.stream) stopRecording(false);   // 释放按住说话的麦克风
+  applyMode("companion");            // 人格 badge 跟陪伴
+  setView("companion");
+  if (!callHandle) {
+    callHandle = window.VoxCall.mount({
+      layout: "embedded",
+      autoStart: false,              // 进陪伴不自动拨号
+      parent: $("companionCallHost"),
+      onExit: exitCall,
+      onHangup: onHangup,
+    });
+  }
+}
+
+function exitCompanion() {
+  if (callHandle) { callHandle.destroy(); callHandle = null; }
+  state.inCall = false;
+  setView("text");
+}
+
+/* 「打电话」= 进陪伴并拨号；陪伴 idle 里的「拨打」/orb 也走组件 start。 */
+function enterCall() {
+  enterCompanion();
+  if (state.inCall || !callHandle) return;
+  callHandle.start();
+  state.inCall = true;
+}
+
+/* 挂断：结束这一通但**留在陪伴**（组件回 idle），不跳回通用。 */
+function onHangup(info) {
+  state.inCall = false;
+  refreshLists().catch(() => {});
+  toast(info && info.conversationId ? "通话已结束，仍留在陪伴" : "通话已结束");
+}
+
+/* 组件「通用」/「返回文字」：销毁组件、回通用文字页，并打开这通的 transcript。 */
+function exitCall(reason, info) {
+  const id = info && info.conversationId;
+  exitCompanion();
+  refreshLists().then(() => {
+    if (id && state.chats.some((c) => c.id === id)) return loadChat(id, false);
+    newChat();
+    return null;
+  }).catch(() => newChat());
+  toast(id ? "通话已结束，对话已保存" : "通话已结束");
 }
 
 function newChat() {
@@ -754,7 +830,7 @@ function newChat() {
   state.emote = "default";
   setEmote("default");
   $("sendBtn").disabled = true; // 空输入不可发送
-  $("textInput").focus();
+  if (state.view !== "companion") $("textInput").focus();
 }
 
 async function loadChat(id, archived = false) {
@@ -769,6 +845,8 @@ async function loadChat(id, archived = false) {
   state.archived = archived;
   state.readOnly = archived;
   applyMode(data.mode || "general");
+  // 在陪伴界面点了一条通用会话 → 回文字区；陪伴会话保持陪伴 idle（不自动拨号）。
+  if (state.view === "companion" && (data.mode || "general") !== "companion") exitCompanion();
   $("chatTitle").textContent = data.title || "对话";
   $("readonlyBadge").hidden = !archived;
   clearMessages(false);
@@ -1215,12 +1293,17 @@ function bind() {
   });
   document.querySelectorAll("#modeSwitch button").forEach((btn) => {
     btn.addEventListener("click", () => {
+      // 陪伴 = 内嵌通话界面（v1 w0.12）；通用 = 文字区。人格 badge 另由 applyMode 管。
+      if (btn.dataset.mode === "companion") { enterCompanion(); return; }
+      if (state.view === "companion") exitCompanion();
       if (btn.dataset.mode === state.mode) return;
       applyMode(btn.dataset.mode);
       newChat();
-      toast(btn.dataset.mode === "companion" ? "已切换到陪伴模式：只能用语音输入" : "已切换到通用模式");
+      toast("已切换到通用模式");
     });
   });
+  $("callEntrySide").addEventListener("click", enterCall);
+  $("callEntryTop").addEventListener("click", enterCall);
   $("openSidebar").addEventListener("click", () => $("sidebar").classList.add("open"));
   $("closeSidebar").addEventListener("click", () => $("sidebar").classList.remove("open"));
   $("suggestions").addEventListener("click", (e) => {
@@ -1231,6 +1314,16 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
+    if (state.inCall) {
+      // 通话中 F2/F3 不抢麦克风；Escape = 挂断但**留在陪伴**（v1 w0.12）。
+      if (e.key === "Escape") { e.preventDefault(); if (callHandle) callHandle.end(); state.inCall = false; }
+      return;
+    }
+    if (state.view === "companion") {
+      // 陪伴 idle：F2/F3 无意义；Escape 回文字区。
+      if (e.key === "Escape") { e.preventDefault(); exitCompanion(); }
+      return;
+    }
     if (e.key === "Escape") { continuous.stop(); autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
     if (e.key === "F3") {
       e.preventDefault();
@@ -1286,7 +1379,18 @@ async function init() {
   setComposerEnabled(!state.readOnly);
   state.ready = true;
   syncDialogueUI();
-  $("textInput").focus();
+  if (state.view !== "companion") $("textInput").focus();
+  // 开发/验收预览：?callpreview=1 → speaking 态；?callpreview=idle → 陪伴 idle（含拨打按钮）。
+  const preview = new URLSearchParams(location.search).get("callpreview");
+  if (preview) {
+    enterCompanion();
+    if (callHandle) { callHandle.destroy(); callHandle = null; }
+    callHandle = window.VoxCall.mount({
+      layout: "embedded", preview: preview === "1" ? "speaking" : null,
+      parent: $("companionCallHost"), onExit: exitCall, onHangup: onHangup,
+    });
+    state.inCall = preview === "1";
+  }
 }
 
 function syncDialogueUI() {

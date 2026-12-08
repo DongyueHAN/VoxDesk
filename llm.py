@@ -331,6 +331,67 @@ class OpenAIChat:
         )
 
 
+    def stream_chat(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int = 900,
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        """流式对话：逐段 yield `content` 增量（首段即"首 token"）。
+
+        与 `chat` 同一条 endpoint，只是 `stream: true`。**不承载工具调用**：
+        工具循环的唯一实现在 `providers.run_tool_loop`（非流式），流式这一路
+        是给通话页用的（`web=False`、单轮）。SSE 以 `data: [DONE]` 结束。
+        模板差异（如 deepseek 的 thinking disabled）走 `extra_payload`。
+        调用方负责计时（第一次 `next()` 的耗时就是首 token 延迟）。
+        """
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+            **self.template.extra_payload,
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "text/event-stream",
+            },
+            method="POST",
+        )
+        label = self.template.label
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 - 固定域名/可配端点
+                for raw in resp:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == "[DONE]":
+                        return
+                    try:
+                        obj = json.loads(chunk)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        yield piece
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:400]
+            raise DeepSeekError(f"{label} HTTP {exc.code}：{detail}") from exc
+        except urllib.error.URLError as exc:
+            raise DeepSeekError(f"{label} 网络错误：{exc.reason}") from exc
+
+
 class DeepSeekChat(OpenAIChat):
     """DeepSeek transport 兼容类：等价 `OpenAIChat(deepseek 模板)`。
 

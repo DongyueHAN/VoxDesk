@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from auto_turn import TurnManager
@@ -305,6 +305,91 @@ class VoiceApp:
         }
 
     # ------------------------------------------------------------------ 对话
+
+    def chat_stream(
+        self,
+        *,
+        conversation_id: str = "",
+        text: str = "",
+        mode: str = "general",
+        on_delta: Callable[[str], None] | None = None,
+        source: str = "text",
+        asr_ms: float | None = None,
+    ) -> dict:
+        """流式对话（通话页入口）：边生成边回调，本方法**不合成音频**。
+
+        与 `chat()` 的三点差异，都是通话页的硬需求（ADR-0006 additive seam）：
+        1. 不挂工具（`web=False` 固定）：工具循环要"整段回复"才能判 tool_calls，
+           而流式一旦开播就回不了头。
+        2. 不 `_speak`：通话页按句合成（一句话一个 AudioBuffer），整段合成会把
+           首音推迟到全文生成完。
+        3. 增量经 `on_delta` 回调，收到的是**累积文本**（不是增量差分），
+           前端整段替换即可，省掉客户端拼接与乱序风险。
+
+        落盘复用 `_persist`，与 `chat()` 共享同一会话存储（两种入口同一份历史）；
+        隐式阈值晋升边界与 `chat()` 一致（`_maybe_promote_implicit`）。
+        """
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("text 为空")
+        if len(text) > MAX_TEXT_CHARS:
+            raise ValueError(f"单条消息超过 {MAX_TEXT_CHARS} 字")
+        mode = mode if mode in ("general", "companion") else "general"
+
+        conversation_id, chat, mode, created_new = self._resolve_conversation(
+            conversation_id, mode
+        )
+        start = time.perf_counter()
+        try:
+            self.store.capacity_guard(conversation_id)
+            self._maybe_promote_implicit(conversation_id, mode)
+            messages = self._build_messages(chat, mode=mode, text=text, web=False)
+            pieces: list[str] = []
+            first_token_ms: float | None = None
+            for piece in self.llm().complete_stream(messages):
+                if first_token_ms is None:
+                    first_token_ms = (time.perf_counter() - start) * 1000
+                pieces.append(piece)
+                if on_delta is not None:
+                    on_delta("".join(pieces))
+            body = "".join(pieces).strip()
+            if not body:
+                raise providers.LLMError("模型没有返回文本")
+        except Exception:
+            if created_new:
+                try:
+                    self.store.delete(conversation_id)
+                except Exception:  # noqa: BLE001 - 清理失败不掩盖原始错误
+                    pass
+            raise
+
+        llm_ms = (time.perf_counter() - start) * 1000
+        reply = Reply(
+            text=body,
+            llm_ms=llm_ms,
+            first_token_ms=first_token_ms,
+            model=getattr(self.llm(), "model", None) or "",
+        )
+        emotion, emotion_ms = self._express(body, mode=mode)
+        self._persist(
+            conversation_id,
+            text=text,
+            source=source,
+            asr_ms=asr_ms,
+            reply=reply,
+            llm_ms=llm_ms,
+            emotion=emotion,
+            speak=False,
+        )
+        return {
+            "conversation_id": conversation_id,
+            "reply": body,
+            "mode": mode,
+            "emotion": emotion,
+            "emotion_ms": round(emotion_ms),
+            "llm_ms": round(llm_ms),
+            "first_token_ms": round(first_token_ms) if first_token_ms is not None else None,
+        }
 
     def chat(
         self,
@@ -998,21 +1083,24 @@ class VoiceApp:
         return result
 
     def _classify_emotion(self, text: str) -> str:
-        """极短语气分类：positive / neutral / negative；失败向上抛由调用方兜底。
+        """极短语气分类：neutral / happy / confused / angry / surprised。
 
-        复用 LLM seam 单入口 `complete(max_tokens=8, temperature=0.0)`
-        （tools=None 单轮；无第二方法，ADR-0012）。
+        词表必须与 avatar.EMOTIONS / 前端 FACES / Live2D expression 名一致，
+        否则 setFace 匹配不到、皮套人永远中性（v1 w0.14 修过的坑，移植时保留）。
+        失败向上抛由调用方兜底。复用 LLM seam 单入口
+        `complete(max_tokens=8, temperature=0.0)`（tools=None 单轮）。
         """
         messages = [
             {
                 "role": "system",
-                "content": "你是语气分类器。只判断助手回复的情绪倾向，只输出一个词：positive、neutral 或 negative。不要解释，不要标点。",
+                "content": "你是语气分类器。只判断助手回复的情绪倾向，只输出一个词："
+                           "neutral、happy、confused、angry 或 surprised。不要解释，不要标点。",
             },
             {"role": "user", "content": str(text)[:1200]},
         ]
         reply = self.llm().complete(messages, max_tokens=8, temperature=0.0)
         raw = (reply.text or "").strip().lower()
-        for label in ("negative", "positive", "neutral"):
+        for label in ("surprised", "confused", "angry", "happy", "neutral"):
             if label in raw:
                 return label
         return "neutral"

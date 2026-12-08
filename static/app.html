@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>VoxDesk · 语音对话</title>
 <link rel="stylesheet" href="/app.css" />
+<link rel="stylesheet" href="/call.css" />
 </head>
 <body>
 <div class="app" id="app">
@@ -30,6 +31,7 @@
     <div class="sidebar-foot">
       <div id="storageText">0 KB · 单会话上限 1MB</div>
       <div class="foot-links">
+        <button id="callEntrySide" class="link-btn">打电话</button>
         <button id="healthBtn" class="link-btn">服务状态</button>
       </div>
     </div>
@@ -51,8 +53,14 @@
           <input type="checkbox" id="ttsToggle" checked /><span class="switch-track"></span><span>朗读</span>
         </label>
         <button class="stop-btn" id="stopTTS" hidden>■ 停止</button>
+        <button class="call-entry" id="callEntryTop">打电话</button>
       </div>
     </header>
+
+    <!-- 陪伴 = 主页面内嵌语音电话（v1 w0.12 移植）；idle 不自动拨号 -->
+    <section class="companion-view" id="companionView" hidden>
+      <div class="call-host" id="companionCallHost"></div>
+    </section>
 
     <div class="companion-stage" id="companionStage" aria-live="polite">
       <canvas id="emoteCanvas" class="emote-canvas" width="372" height="316" aria-label="陪伴模式表情"></canvas>
@@ -120,6 +128,7 @@
 <audio id="player" preload="auto"></audio>
 <script src="/continuous-dialogue.js"></script>
 <script src="/auto-turn.js"></script>
+<script src="/call.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

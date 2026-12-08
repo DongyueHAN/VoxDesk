@@ -309,6 +309,7 @@ class CompositionRootFallbackTests(unittest.TestCase):
         self.addCleanup(app.events().close)
         return app
 
+    @unittest.skipUnless(sys.platform == "win32", "降级终点 SAPI 需 pywin32（Mac 移植跳过）")
     def test_not_ready_engine_starts_degraded_and_first_synth_uses_sapi(self) -> None:
         engines = {"http": FakeEngine("http"), "sapi": FakeEngine("sapi")}
         config = TTSConfig(engine="http")  # 用户尚未提供参考音频

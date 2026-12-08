@@ -4,6 +4,31 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.4.0] - 2026-12-08T17:05+08:00
+
+**通话页与皮套人并入主线（MINOR，ADR-0006）**：v1（w0.11–w0.16，独立副本已真机验收）的「陪伴 = 主页面内嵌全双工语音电话 + Live2D 皮套人」移植到 w0.9 M1 基座；M1 全部功能保留。
+
+### Added
+
+- 通话链：`call_ws.py`（独立 WS 端口，`--call-port`/`--no-call`）、`call_session.py`、`call_dev.py`（EchoLLM 等演示 adapter）、`static/call.{js,css,html}`；`/call` 开发壳路由。
+- 陪伴内嵌：`state.view` 与人格解耦、`enterCompanion/enterCall/onHangup/exitCall`、侧栏/顶栏「打电话」入口、`?callpreview=1|idle` 验收预览；陪伴态隐藏文字区/输入区/像素表情台；Escape 三分支与 F2/F3 屏蔽。
+- 流式 seam：`LLMProvider.complete_stream`、`OpenAIChat.stream_chat`（SSE）、`DeepSeekLLM.complete_stream`（无流式 transport 降级整段）、`VoiceApp.chat_stream`（通话固定不联网、metrics 带 `first_token_ms`）。
+- `SayEngine`（macOS say，零模型）＋ `make_engine("say")`；`VOXDESK_TTS` / `VOXDESK_LLM=echo` / `VOXDESK_DATA_DIR` 三个开发开关。
+- 皮套人运行时安装位 `static/avatar/live2d/`（帽比 v1 资产；完整菲比组装中）＋ vendor 三件套；`.gitignore` 登记专有 Core 与 fan-art 产物不入库。
+- `tests/test_call_session.py`（通话会话单测）；ADR-0006。
+
+### Changed
+
+- `_classify_emotion` 词表统一为 neutral/happy/confused/angry/surprised（与 avatar/前端/expression 一致）；三处旧 positive 断言改 happy。
+- `tts` 包 `sapi`/`winsound` 懒导入（Mac/Linux 可导入包）；Windows 专属测试 4 项 `skipUnless(win32)`；`main()` 单测 `--no-call` 不绑真实端口。
+
+### 校验
+
+- Mac 全量：**804 跑 / 793 过 / 11 平台跳过**（含移植通话单测）。
+- 通话 e2e 三轮（真 ASR+say 链路 / 服务端 VAD 打断 / 客户端打断）**PASS**，metrics 含 `first_token_ms` 与 `conversation_id`。
+- headless 截图：陪伴 idle 与 speaking 态皮套人渲染正常（本地归档 assets）。
+- 风险登记：Windows 交付路径（GSV/SAPI）未在本机验证。
+
 ## [v3.3.1] - 2026-12-08T13:52+08:00
 
 **事件迁移幂等修复（PATCH）**：修复「重启后迁移回填把已 live 落盘的消息重复计入事件流」的缺陷——表现为 timeline/Recall 里同一条消息出现两次、事件计数虚高。

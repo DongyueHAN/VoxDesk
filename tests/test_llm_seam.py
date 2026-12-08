@@ -475,9 +475,9 @@ class OrchestrationSeamTests(unittest.TestCase):
         self.assertEqual(assistant["emotion"], "neutral")
 
     def test_companion_emotion_reuses_complete_max_tokens_8(self) -> None:
-        self.llm.script = [Reply(text="回答"), Reply(text="positive")]
+        self.llm.script = [Reply(text="回答"), Reply(text="happy")]
         result = self.chat(mode="companion")
-        self.assertEqual(result["emotion"], "positive")
+        self.assertEqual(result["emotion"], "happy")
         self.assertEqual(len(self.llm.calls), 2)  # 无第二方法：同一 complete 入口
         classify = self.llm.calls[1]
         self.assertEqual(classify["max_tokens"], 8)

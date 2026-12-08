@@ -34,7 +34,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 import numpy as np
 
@@ -459,6 +459,21 @@ class LLMProvider(Protocol):
         temperature: float = 0.7,
     ) -> Reply: ...
 
+    def complete_stream(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int = 900,
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        """流式增量（通话页专用：单轮、不挂工具；ADR-0006 additive）。
+
+        与 `complete` 并列而不是合并：工具循环必须拿到**完整回复**才能判
+        `tool_calls`，而流式一旦开播就回不了头；两者语义不同。
+        实现方只产出纯文本增量，计时与断句由调用方负责。
+        """
+        ...
+
 
 class NullLLM:
     """默认实现：未注入即 fail-fast（不静默吞掉对话请求）。"""
@@ -473,6 +488,16 @@ class NullLLM:
         temperature: float = 0.7,  # noqa: ARG002
     ) -> Reply:
         raise ProviderNotConfigured("LLM provider 未注入（组合根 server.app() 负责构造）")
+
+    def complete_stream(
+        self,
+        messages: list[dict],  # noqa: ARG002 - 故意不回答
+        *,
+        max_tokens: int = 900,  # noqa: ARG002
+        temperature: float = 0.7,  # noqa: ARG002
+    ) -> Iterator[str]:
+        raise ProviderNotConfigured("LLM provider 未注入（组合根 server.app() 负责构造）")
+        yield ""  # pragma: no cover - 让函数成为生成器，签名与协议一致
 
 
 _llm: LLMProvider = NullLLM()
@@ -799,5 +824,32 @@ class DeepSeekLLM:
                 # 原始 usage 只在出口归一化一次；Reply 仍 frozen，replace 换字段。
                 reply = replace(reply, usage=normalize_usage(reply.usage, self._usage_template()))
             return reply
+        except DeepSeekError as exc:
+            raise LLMError(str(exc)) from exc
+
+    def complete_stream(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int = 900,
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        """流式：转给 transport 的 SSE 增量，错误翻译成 `LLMError`（502 契约不变）。
+
+        additive seam（ADR-0006）：通话页单轮、不挂工具。transport 没有
+        `stream_chat`（如 claude v1）时**降级为整段一次 yield**，语义不变、
+        只是首音推迟到全文生成完；不抛错。
+        """
+        from llm import DeepSeekError  # noqa: PLC0415 - 懒 import，port 保持轻
+
+        transport = self._ensure_transport()
+        stream = getattr(transport, "stream_chat", None)
+        if stream is None:
+            reply = self.complete(messages, max_tokens=max_tokens, temperature=temperature)
+            if reply.text:
+                yield reply.text
+            return
+        try:
+            yield from stream(messages, max_tokens=max_tokens, temperature=temperature)
         except DeepSeekError as exc:
             raise LLMError(str(exc)) from exc

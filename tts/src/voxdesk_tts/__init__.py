@@ -17,11 +17,28 @@ from typing import Any
 
 from .config import ENGINES, TTSConfig, load_config, make_engine_from_config
 from .console import enable_utf8
-from .engine import DEFAULT_PIPER_MODEL, EngineVoice, PiperEngine, SapiEngine, TTSEngine
+from .engine import (
+    DEFAULT_PIPER_MODEL,
+    EngineVoice,
+    PiperEngine,
+    SapiEngine,
+    SayEngine,
+    TTSEngine,
+)
 from .fallback import FallbackTTSEngine
 from .http_engine import HttpEngine
 from .player import WavPlayer, wav_seconds
-from .sapi import Voice, list_voices, speak, synth_to_wav
+# SAPI 仅 Windows（pywin32）：顶层 import 会让 Mac/Linux 连包都导入不了。
+# 用 PEP 562 懒导出保持 `from voxdesk_tts import speak` 等旧调用点不变。
+_LAZY_SAPI = ("Voice", "list_voices", "speak", "synth_to_wav")
+
+
+def __getattr__(name: str):
+    if name in _LAZY_SAPI:
+        from . import sapi  # noqa: PLC0415 - 仅 Windows 调用点才触发
+
+        return getattr(sapi, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 from .service import TTSService
 from .splitter import split
 from .supervisor import GSVSupervisor
@@ -79,6 +96,9 @@ def make_engine(
     参数始终优先于 config。`http` 分支的参考音频/提示文本/超时/地址也可直接传，
     便于脚本免配置文件试音。
     """
+    if name == "say":
+        # macOS 开发机兜底（v1 通话页移植）：零模型、构造即可用。
+        return SayEngine(voice=voice or "Tingting", rate=rate or 0)
     if name == "http":
         http_kwargs: dict[str, Any] = {}
         if config is not None:

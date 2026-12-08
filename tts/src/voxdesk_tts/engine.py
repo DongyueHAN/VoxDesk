@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from .sapi import Voice, list_voices, synth_to_wav
+# SAPI 的类型与函数只在 Windows 存在（pywin32）；这里不做顶层 import，
+# 否则 macOS/Linux 开发机装不上 pywin32，连 PiperEngine/SayEngine 都用不了
+# （v1 通话页移植回 Mac 开发机时踩到的同一坑）。注解不求值（future annotations）。
 
 DEFAULT_PIPER_MODEL = Path("models") / "zh_CN-huayan-medium.onnx"
 
@@ -70,9 +72,13 @@ class SapiEngine:
         return f"sapi|{self.voice or 'default'}|{self.rate}"
 
     def voices(self) -> list[Voice]:
+        from .sapi import list_voices  # noqa: PLC0415 - 仅 Windows 需要
+
         return list_voices()
 
     def synth(self, text: str, out_path: Path) -> None:
+        from .sapi import synth_to_wav  # noqa: PLC0415 - 仅 Windows 需要
+
         synth_to_wav(text, out_path, voice=self.voice, rate=self.rate)
 
     def __repr__(self) -> str:
@@ -167,3 +173,57 @@ class PiperEngine:
 
     def __repr__(self) -> str:
         return f"PiperEngine(model={self.model_path.stem!r}, rate={self.rate})"
+
+
+class SayEngine:
+    """macOS 自带 `say`（开发机兜底，不随 Windows 交付；v1 通话页移植）。
+
+    存在的理由：Piper 在 Mac 上要装 `piper-tts`（本机 Python 3.14 暂无轮子），
+    而通话页的调试只需要"有声音、延迟接近"；`say` 直接吐 16-bit PCM WAV，
+    零模型、零下载、合成 0.5–1.0 s，量级与 Piper 相当。
+
+    `signature` 带上音色与语速：换音色必须换缓存键（否则读到旧音频）。
+    """
+
+    name = "say"
+
+    def __init__(self, voice: str = "Tingting", rate: int = 0) -> None:
+        self.voice = voice
+        self.rate = rate
+
+    @property
+    def loaded(self) -> bool:
+        """系统组件，构造即可用。"""
+        return True
+
+    @property
+    def signature(self) -> str:
+        return f"say|{self.voice}|{self.rate}"
+
+    def voices(self) -> list[EngineVoice]:
+        return [EngineVoice(name=self.voice, lang="zh-CN", detail="macOS say")]
+
+    def synth(self, text: str, out_path: Path) -> None:
+        import subprocess
+
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.exists():
+            out_path.unlink()
+        # say 的 -r 是"词/分钟"，展示层用 0–10 的倍率，换算成 175 wpm 附近。
+        wpm = max(80, int(round(175 * (2 ** (self.rate / 10.0)))))
+        cmd = [
+            "say",
+            "-v",
+            self.voice,
+            "-r",
+            str(wpm),
+            "-o",
+            str(out_path),
+            "--data-format=LEI16@22050",
+            text,
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=60)
+
+    def __repr__(self) -> str:
+        return f"SayEngine(voice={self.voice!r}, rate={self.rate})"

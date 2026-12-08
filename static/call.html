@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>通话 · VoxDesk（开发入口）</title>
+<link rel="stylesheet" href="/static/call.css">
+</head>
+<body>
+<script src="/static/call.js"></script>
+<script>
+  // 开发/演示入口（整页 overlay）。产品入口在主页面 / 的「陪伴」（内嵌，不跳转）。
+  // 这里「通用」/「返回文字」= 跳回文字页；挂断只回 idle 留在本页。
+  // ?state= 只切视觉做设计预览，?autostart=1 自动接通。
+  var q = new URLSearchParams(location.search);
+  VoxCall.mount({
+    layout: 'overlay',
+    wsPort: Number(q.get('port')) || 8801,
+    preview: q.get('state') || null,
+    autoStart: q.get('autostart') === '1',
+    onExit: function () { location.href = '/'; },
+  });
+</script>
+</body>
+</html>

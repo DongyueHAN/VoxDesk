@@ -100,6 +100,7 @@ class ConfigDefaultsTests(unittest.TestCase):
         self.assertEqual(cfg.ref_audio_path, "")
         self.assertEqual(cfg.prompt_text, "")
 
+    @unittest.skipUnless(sys.platform == "win32", "权重钉的是 Windows 绝对路径（Mac 移植跳过）")
     def test_v5_weights_are_pinned_absolute_paths(self) -> None:
         cfg = self.load_defaults()
         self.assertEqual(cfg.gsv_version, "v5turbo")
@@ -406,6 +407,7 @@ class EngineReadyTests(unittest.TestCase):
         self.assertEqual(Path(described["gsv"]["vocoder_weights"]), PINNED_VOCODER)
 
 
+@unittest.skipUnless(sys.platform == "win32", "GSV yaml 钉的是 Windows 绝对路径（Mac 移植跳过）")
 class GsvYamlTests(unittest.TestCase):
     """gsv_yaml_text()：最小 v5 custom YAML（B3 写入 data/gsv/tts_infer.yaml）。"""
 

@@ -15,7 +15,10 @@ import wave
 from pathlib import Path
 from typing import Callable
 
-import winsound
+try:  # winsound 只在 Windows 有；Mac 开发机上服务端不播音频（浏览器播），只需 import 不炸
+    import winsound
+except ImportError:  # pragma: no cover - 非 Windows 分支
+    winsound = None  # type: ignore[assignment]
 
 
 def wav_seconds(wav_path: str | Path) -> float:
@@ -29,6 +32,8 @@ class WavPlayer:
     """基于 `winsound` 的单轨播放器。所有 PlaySound 调用都在播放线程里发生。"""
 
     def __init__(self, poll_interval: float = 0.01) -> None:
+        if winsound is None:  # pragma: no cover - 非 Windows 分支
+            raise RuntimeError("WavPlayer 只在 Windows 上可用；服务端不播音频（AGENTS §3.2）")
         self.poll_interval = poll_interval
         self._stop_at: float | None = None
         self.last_stop_latency_ms: float | None = None

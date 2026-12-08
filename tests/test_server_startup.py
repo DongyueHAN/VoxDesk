@@ -343,7 +343,8 @@ class MainLifecycleTests(unittest.TestCase):
         )
         patches = [
             mock.patch.object(server, "prepare", return_value=self.prepared),
-            mock.patch.object(server.sys, "argv", ["server.py"]),
+            # --no-call：单测不绑真实通话 WS 端口（开发机上 8801 常被运行中的实例占着）。
+            mock.patch.object(server.sys, "argv", ["server.py", "--no-call"]),
         ]
         for patch in patches:
             patch.start()

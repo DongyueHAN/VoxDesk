@@ -362,3 +362,16 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 #autoTurnStatus { flex: 1 1 240px; overflow-wrap: anywhere; opacity: .8; }
 #continuousStatus { margin: 0 0 8px; font-size: 12px; color: var(--dim); }
 .interrupted-badge { margin-top: 6px; font-size: 12px; color: var(--dim); }
+
+/* ---------------- 陪伴内嵌通话区（v1 w0.12 移植） ---------------- */
+/* 填满顶栏以下的主区域；通话组件 .call-view[data-layout=embedded] 绝对定位填 host */
+.companion-view { position: absolute; inset: 62px 0 0 0; z-index: 2; min-height: 0; }
+.companion-view[hidden] { display: none; }
+.call-host { position: relative; width: 100%; height: 100%; min-height: 0; }
+/* 陪伴态隐藏文字区/输入区/像素表情台（它们的 display 会盖掉 [hidden]） */
+.messages[hidden], .composer-wrap[hidden], .companion-stage[hidden] { display: none !important; }
+.call-entry {
+  border: 1px solid var(--line, #e7e9ef); background: #fff; color: var(--accent, #4d6bfe);
+  border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer;
+}
+.call-entry:hover { background: var(--accent-soft, #eef2ff); }

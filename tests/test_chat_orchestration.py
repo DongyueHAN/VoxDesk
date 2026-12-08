@@ -436,9 +436,9 @@ class CapacityGuardTests(OrchestrationCase):
 
 class EmotionTests(OrchestrationCase):
     def test_companion_classifies_emotion_and_avatar_frame_normalized(self) -> None:
-        self.llm.script = [Reply(text="回答"), Reply(text="positive")]
+        self.llm.script = [Reply(text="回答"), Reply(text="happy")]
         result = self.chat(mode="companion")
-        self.assertEqual(result["emotion"], "positive")
+        self.assertEqual(result["emotion"], "happy")
         self.assertGreaterEqual(result["emotion_ms"], 0.0)
         self.assertEqual(len(self.llm.calls), 2)
         classify = self.llm.calls[1]
@@ -446,10 +446,9 @@ class EmotionTests(OrchestrationCase):
         self.assertEqual(classify["temperature"], 0.0)
         self.assertIsNone(classify["tools"])
         self.assertEqual(classify["messages"][-1], {"role": "user", "content": "回答"})
-        # 现状 quirk：avatar.emit 只认 EMOTIONS(neutral/happy/...)，"positive"
-        # 不在其中 → 帧里被归一成 neutral；响应 dict 仍保留 "positive"。
-        # （emotion 词表统一是加深候选 #5，本票不动。）
-        self.assertEqual(self.frames, [("回答", "neutral")])
+        # w0.14/v3.4.0：emotion 词表统一为 neutral/happy/confused/angry/surprised，
+        # 与 avatar.EMOTIONS / 前端 FACES / Live2D expression 名一致 → 帧不再被归一。
+        self.assertEqual(self.frames, [("回答", "happy")])
 
     def test_emotion_classifier_error_falls_back_neutral(self) -> None:
         self.llm.script = [Reply(text="回答"), LLMError("分类失败")]

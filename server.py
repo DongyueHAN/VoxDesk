@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -97,6 +98,12 @@ def _build_tts_engine(config: TTSConfig):
     包装器**初始即降级**——首个 synth 直接走 SAPI，不干等 HTTP 超时。
     piper/sapi 引擎不做包装（它们进程内就绪，失败即失败）。
     """
+    # v1 通话页移植：VOXDESK_TTS 强制指定（piper/sapi/say）。Mac 开发机跑通话页
+    # 显式 VOXDESK_TTS=say（sapi/GSV 都只在 Windows 就绪）；不做平台自动兜底，
+    # 保持组合根契约测试（默认 http / 降级 sapi）跨平台不变。
+    override = (os.environ.get("VOXDESK_TTS") or "").strip().lower()
+    if override:
+        return make_engine(override, config=config, warmup=False)
     primary = make_engine(config.engine, config=config, warmup=False)
     if config.engine != "http" or not config.fallback_enabled:
         return primary
@@ -180,7 +187,13 @@ def app(
             config = load_config(paths.TTS_CONFIG)
         engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
-        llm = DeepSeekLLM()
+        # v1 通话页移植：VOXDESK_LLM=echo 时不连 DeepSeek（演示/无 key 的机器用）。
+        if (os.environ.get("VOXDESK_LLM") or "").strip().lower() == "echo":
+            from call_dev import EchoLLM  # noqa: PLC0415 - 只有演示模式才需要
+
+            llm = EchoLLM()
+        else:
+            llm = DeepSeekLLM()
         mode = recall_mode()
         skill_store = SkillStore()  # A7：索引常驻 + read_skill 按需取正文
         tools = SearchTools()
@@ -406,6 +419,9 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         if path in ("/", "/index.html", "/app", "/app.html"):
             self._file(STATIC / "app.html", "text/html; charset=utf-8")
+        elif path in ("/call", "/call.html"):
+            # 通话页独立壳（开发/预览用）；主入口是主页陪伴模式嵌入式。
+            self._file(STATIC / "call.html", "text/html; charset=utf-8")
         elif path in ("/voice", "/voice.html"):
             # 旧声纹页已于 v3.3.0 退役（w0.4 遗留、与主应用脱节）：302 到主应用。
             self._redirect("/")
@@ -458,9 +474,20 @@ class Handler(BaseHTTPRequestHandler):
                 # 越界、缺失与目录统一 404：不泄漏存在性、不回显路径（S1）
                 self._json({"error": "not found"}, 404)
                 return
-            ctype = "image/png" if target.suffix.lower() == ".png" else "application/octet-stream"
+            # 通话页/皮套人资产走 /static/：CSS/JS 必须给正确 MIME，否则浏览器拒用样式表。
+            ctype = {
+                ".png": "image/png",
+                ".webp": "image/webp",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".svg": "image/svg+xml",
+                ".css": "text/css; charset=utf-8",
+                ".js": "application/javascript; charset=utf-8",
+                ".json": "application/json; charset=utf-8",
+                ".html": "text/html; charset=utf-8",
+            }.get(target.suffix.lower(), "application/octet-stream")
             self._file(target, ctype)
-        elif path in ("/app.css", "/app.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
+        elif path in ("/app.css", "/app.js", "/call.css", "/call.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
             ctype = "text/css; charset=utf-8" if path.endswith(".css") else (
                 "application/javascript; charset=utf-8" if path.endswith(".js") else "image/x-icon"
             )
@@ -789,6 +816,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
+    # v1 通话页移植：全双工通话走独立 WS 端口（与 HTTP 同进程、不同监听）。
+    ap.add_argument("--call-port", type=int, default=8801)
+    ap.add_argument("--no-call", action="store_true", help="不启动通话 WS（只跑文字/HTTP）")
     args = ap.parse_args()
 
     print("准备 TTS 运行时并预热模型…", flush=True)
@@ -809,12 +839,23 @@ def main() -> int:
             f"总 {elapsed_ms:.0f}ms",
             flush=True,
         )
+    call_server = None
+    if not args.no_call:
+        import call_ws  # noqa: PLC0415 - 通话页移植，缺依赖只影响通话不影响文字
+
+        call_server = call_ws.start(prepared.app, host=args.host, port=args.call_port)
+        print(f"通话 WS：ws://{args.host}:{args.call_port}", flush=True)
     print(f"就绪：http://{args.host}:{args.port}", flush=True)
     ThreadingHTTPServer.daemon_threads = True
     try:
         ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
     finally:
-        # 退出清理：显式停托管器（atexit 是兜底），不让 GSV 子进程残留。
+        # 退出清理：先停通话 WS，再停托管器（atexit 是兜底），不让子进程残留。
+        if call_server is not None:
+            try:
+                call_server.close()
+            except Exception as exc:  # noqa: BLE001 - 退出清理不再抛
+                print(f"[startup] 停止通话 WS 失败：{type(exc).__name__}: {exc}", flush=True)
         supervisor = prepared.supervisor
         if supervisor is not None:
             try:

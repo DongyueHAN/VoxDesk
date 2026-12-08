@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -20,7 +21,9 @@ ASR_MODEL_DIR = ROOT / "audio" / "models" / "sherpa-onnx-streaming-paraformer-bi
 VAD_MODEL = ROOT / "audio" / "models" / "silero_vad.onnx"
 PIPER_MODEL = ROOT / "tts" / "models" / "zh_CN-huayan-medium.onnx"
 
-DATA_DIR = ROOT / "data"
+# 通话页 e2e / 多实例隔离：VOXDESK_DATA_DIR 指向临时目录时不碰真实 data/
+# （v1 w0.16 的坑：真实 data 满 30 活跃会话会让 e2e 全 409）。
+DATA_DIR = Path(os.environ.get("VOXDESK_DATA_DIR") or (ROOT / "data"))
 CHATS_DIR = DATA_DIR / "chats"
 ARCHIVE_DIR = DATA_DIR / "archive"
 KB_INDEX_DIR = DATA_DIR / "kb"

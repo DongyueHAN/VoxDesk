@@ -4,6 +4,10 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.5.1] - 2026-12-08
+
+- 菲比立绘 `static/avatar/original/portrait.png` 移出版本库（公开仓版权风险），仅留本地；`.gitignore` 忽略 `static/avatar/original/`。缺图时 puppet-head 回落 Live2D（call.js onerror→probeLive2D）。
+
 ## [v3.5.0] - 2026-12-08
 
 - 挂断后等待服务端释放通话位再开放重拨，结束时不等待已满的话轮队列。

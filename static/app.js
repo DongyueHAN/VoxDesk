@@ -621,6 +621,182 @@ async function rollbackToVersion(versionId) {
 
 
 /* ============================================================
+ * 服务状态面板（F3）：把 /api/health 从一次性 toast 升级为常驻面板。
+ * 面板只读，打开/刷新时各 fetch 一次；按钮语义不再弹 toast。
+ * ============================================================ */
+const TTS_ENGINE_LABELS = { http: "GSV", sapi: "系统音色", piper: "Piper" };
+// supervisor.status()["state"] 的取值（tts/src/voxdesk_tts/supervisor.py）。
+// reused 只为兼容旧字段形状保留：当前实现里复用外部服务记 external。
+const TTS_RUNNING_STATES = new Set(["running", "external", "reused"]);
+const TTS_STATE_LABELS = {
+  running: "运行中",
+  external: "运行中",
+  reused: "运行中",
+  starting: "启动中",
+  disabled: "未启用",
+  failed: "启动失败",
+  stopped: "已停止",
+};
+const HEALTH_SERVICE_FIELDS = [
+  ["state", "托管状态"],
+  ["pid", "进程 PID"],
+  ["port", "端口"],
+  ["restarts", "重启次数"],
+  ["last_error", "最近错误"],
+];
+const healthState = { busy: false, last: null };
+
+function ttsEngineLabel(name) {
+  const key = String(name || "");
+  if (!key) return "未知";
+  return TTS_ENGINE_LABELS[key] || key;
+}
+
+// 三态判定顺序（票面验收）：降级标记优先，其次看托管器状态，最后看引擎是否已加载。
+// 返回值 label 是面板中文态，detail 只在有原因时展示（降级/失败/未启用）。
+function ttsStatus(health) {
+  const service = health && health.tts_service && typeof health.tts_service === "object"
+    ? health.tts_service : null;
+  const state = service ? String(service.state || "") : "";
+  if (health && health.tts_degraded) {
+    return {
+      label: "已降级",
+      tone: "warn",
+      detail: service && service.last_error ? String(service.last_error) : "",
+    };
+  }
+  if (service) {
+    const label = TTS_STATE_LABELS[state];
+    if (label) {
+      const tone = TTS_RUNNING_STATES.has(state) ? "ok"
+        : state === "starting" ? "warn"
+        : state === "failed" || state === "stopped" ? "bad" : "muted";
+      let detail = service.last_error ? String(service.last_error) : "";
+      if (!detail && state === "external") detail = "复用外部服务，非本进程托管";
+      return { label, tone, detail };
+    }
+    return { label: "未知", tone: "muted", detail: state ? `state=${state}` : "" };
+  }
+  if (health && health.tts_loaded) return { label: "运行中", tone: "ok", detail: "" };
+  return { label: "未启用", tone: "muted", detail: "" };
+}
+
+function setHealthTone(el, tone) {
+  el.classList.remove("health-ok", "health-warn", "health-bad", "health-muted");
+  el.classList.add(`health-${tone || "muted"}`);
+}
+
+// GSV 明细：pid=null 表示本进程没有托管进程（外部服务/未启动），显示「未托管」；
+// 其余空值落「—」，last_error 空值落「无」。
+function healthServiceValue(field, value) {
+  if (field === "pid") return value == null ? "未托管" : String(value);
+  if (field === "last_error") return value ? String(value) : "无";
+  return value == null || value === "" ? "—" : String(value);
+}
+
+function renderHealthService(service) {
+  const box = $("healthService");
+  box.replaceChildren();
+  if (!service || typeof service !== "object") {
+    const empty = document.createElement("div");
+    empty.className = "health-empty";
+    empty.textContent = "未托管";
+    box.appendChild(empty);
+    return;
+  }
+  HEALTH_SERVICE_FIELDS.forEach(([field, labelText]) => {
+    const row = document.createElement("div");
+    row.className = "health-row";
+    row.dataset.serviceField = field;
+    const label = document.createElement("span");
+    label.className = "health-label";
+    label.textContent = labelText;
+    const value = document.createElement("span");
+    value.className = "health-value";
+    if (field !== "last_error") value.classList.add("health-mono");
+    value.textContent = healthServiceValue(field, service[field]);
+    row.append(label, value);
+    box.appendChild(row);
+  });
+}
+
+function healthClock() {
+  const now = new Date();
+  return [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+function renderHealth(health) {
+  const data = health && typeof health === "object" ? health : {};
+  healthState.last = data;
+
+  const tts = ttsStatus(data);
+  $("healthAsr").textContent = data.asr_loaded ? "已加载" : "未加载";
+  setHealthTone($("healthAsr"), data.asr_loaded ? "ok" : "muted");
+  $("healthTtsStatus").textContent = tts.label;
+  setHealthTone($("healthTtsStatus"), tts.tone);
+  $("healthTtsEngine").textContent = ttsEngineLabel(data.tts_engine);
+  $("healthTtsDetail").textContent = tts.detail;
+  $("healthTtsDetail").hidden = !tts.detail;
+  renderHealthService(data.tts_service);
+
+  $("healthModel").textContent = data.model || data.default_model || "—";
+  $("healthApiKey").textContent = data.api_key ? "已配置" : "未配置";
+
+  const store = data.store && typeof data.store === "object" ? data.store : {};
+  const limits = store.limits && typeof store.limits === "object" ? store.limits : {};
+  $("healthStoreActive").textContent = `${store.active ?? 0} / ${limits.active ?? "—"}`;
+  $("healthStoreArchive").textContent = `${store.archive ?? 0} / ${limits.archive ?? "—"}`;
+  $("healthStoreBytes").textContent = limits.bytes ? formatBytes(limits.bytes) : "—";
+  $("healthUpdated").textContent = `更新于 ${healthClock()}`;
+
+  $("healthLoading").hidden = true;
+  $("healthContent").hidden = false;
+}
+
+async function loadHealthPanel() {
+  if (healthState.busy) return;
+  healthState.busy = true;
+  $("healthRefresh").disabled = true;
+  $("healthError").hidden = true;
+  try {
+    renderHealth(await api("/api/health"));
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    $("healthError").textContent = `加载失败：${message}`;
+    $("healthError").hidden = false;
+    if (!healthState.last) $("healthLoading").hidden = true;
+    toast(message, true);
+  } finally {
+    healthState.busy = false;
+    $("healthRefresh").disabled = false;
+  }
+}
+
+function openHealthDialog() {
+  const dialog = $("healthDialog");
+  if (!dialog || !dialog.hidden) return;
+  dialog.hidden = false;
+  $("healthError").hidden = true;
+  if (healthState.last) {
+    // 先渲染缓存再刷新：面板不会在每次打开时闪一下「加载中」。
+    renderHealth(healthState.last);
+  } else {
+    $("healthLoading").hidden = false;
+    $("healthContent").hidden = true;
+  }
+  $("healthClose").focus();
+  loadHealthPanel();
+}
+
+function closeHealthDialog() {
+  const dialog = $("healthDialog");
+  if (!dialog || dialog.hidden) return;
+  dialog.hidden = true;
+  $("healthBtn").focus();
+}
+
+/* ============================================================
  * 侧栏 / 会话列表
  * ============================================================ */
 function updateStats() {
@@ -1412,19 +1588,6 @@ function syncSettingsUI() {
   $("connState").textContent = `联网工具 · ${state.webOn ? "开" : "关"}`;
 }
 
-async function showHealth() {
-  try {
-    const h = await api("/api/health");
-    const store = h.store || {};
-    // B3：TTS 活跃引擎与降级标记（缺这些字段的旧后端按未知/未降级显示）。
-    const engine = h.tts_engine === "http" ? "GSV"
-      : h.tts_engine === "sapi" ? "系统音色"
-      : h.tts_engine === "piper" ? "Piper" : "未知";
-    const ttsState = h.tts_degraded ? "降级" : (h.tts_loaded ? "✓" : "…");
-    toast(`ASR ${h.asr_loaded ? "✓" : "…"} · TTS ${ttsState} · ${engine} · 模型 ${h.model || h.default_model} · 会话 ${store.active || 0}/${(store.limits || {}).active || 30}`);
-  } catch (err) { toast(`服务不可用：${err.message}`, true); }
-}
-
 function bind() {
   $("autoTurnStart").addEventListener("click", () => {
     if (continuous.active) return;
@@ -1461,7 +1624,12 @@ function bind() {
   $("stopTTS").addEventListener("click", () => {
     if (continuous.active) continuous.pause("播报已停止，点击恢复对话"); else stopAudio();
   });
-  $("healthBtn").addEventListener("click", showHealth);
+  $("healthBtn").addEventListener("click", openHealthDialog);
+  $("healthClose").addEventListener("click", closeHealthDialog);
+  $("healthRefresh").addEventListener("click", () => loadHealthPanel());
+  $("healthDialog").addEventListener("click", (event) => {
+    if (event.target === $("healthDialog")) closeHealthDialog();
+  });
   $("versionsBtn").addEventListener("click", openVersionsDialog);
   $("versionsClose").addEventListener("click", closeVersionsDialog);
   $("versionsRollbackLast").addEventListener("click", () => rollbackToVersion(null));
@@ -1470,9 +1638,16 @@ function bind() {
   });
   // Esc 关闭面板：挂在 document 上，按钮重渲染后焦点落回 body 也能关。
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || $("versionsDialog").hidden) return;
-    event.stopPropagation();
-    closeVersionsDialog();
+    if (event.key !== "Escape") return;
+    if (!$("healthDialog").hidden) {
+      event.stopPropagation();
+      closeHealthDialog();
+      return;
+    }
+    if (!$("versionsDialog").hidden) {
+      event.stopPropagation();
+      closeVersionsDialog();
+    }
   });
   $("ttsToggle").addEventListener("change", (e) => {
     state.ttsOn = e.target.checked;

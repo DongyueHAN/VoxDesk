@@ -461,3 +461,67 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
   margin-top: 10px; padding: 8px 10px; border: 1px solid #ffd9d9;
   background: #fff4f4; color: #a83232; border-radius: 8px; font-size: 11.5px;
 }
+
+/* ---------------- 受控演示（F1） ---------------- */
+/* 顶栏状态条：演示模式开关由 GET /api/deploy/status 决定，关闭时整个 chip 隐藏。 */
+.deploy-chip {
+  flex: none; white-space: nowrap; border: 1px solid #c8d2ff;
+  background: var(--accent-soft); color: var(--accent-strong);
+  border-radius: 99px; padding: 3px 10px; font-size: 10.5px; font-weight: 600;
+  transition: .15s;
+}
+.deploy-chip:hover { border-color: #aab8ff; background: #e6ebff; }
+.deploy-chip.byok { border-color: #ffe0a8; background: #fff8e8; color: #8a5a00; }
+.deploy-link {
+  flex: none; border: 0; background: none; color: var(--dim-2);
+  font-size: 10px; padding: 0; white-space: nowrap;
+}
+.deploy-link:hover { color: var(--accent); }
+
+/* BYOK 弹窗：复用 .modal/.modal-head/.modal-actions；key 输入只活在本弹窗与内存。 */
+.byok-modal { width: min(460px, 100%); }
+.byok-quota {
+  margin: 0 0 10px; padding: 7px 9px; border-radius: 8px;
+  background: #fff8ec; border: 1px solid #ffe5bf; color: #8a5a00;
+  font: 11px var(--mono); overflow-wrap: anywhere;
+}
+.byok-input {
+  width: 100%; border: 1px solid var(--line-strong); border-radius: 9px;
+  padding: 9px 11px; font-size: 13px; color: var(--text); outline: none;
+  background: #fff;
+}
+.byok-input:focus { border-color: #b9c4ff; box-shadow: 0 0 0 3px rgba(77, 107, 254, .1); }
+.auth-submit {
+  border: 0; background: var(--accent); color: #fff; border-radius: 9px;
+  height: 38px; padding: 0 16px; font-size: 13px; font-weight: 600;
+  transition: .15s;
+}
+.auth-submit:hover:not(:disabled) { background: var(--accent-strong); }
+.auth-submit:disabled { opacity: .5; cursor: default; }
+.byok-submit { height: 32px; padding: 0 14px; font-size: 12px; }
+
+/* 登录遮罩：全屏、z-index 高于面板；无关闭按钮，Esc / 点遮罩都不关。 */
+.auth-backdrop {
+  position: fixed; inset: 0; z-index: 90; display: flex; align-items: center;
+  justify-content: center; padding: 16px; background: rgba(15, 23, 42, .55);
+  backdrop-filter: blur(3px);
+}
+.auth-card {
+  width: min(360px, 100%); background: var(--panel); border-radius: 16px;
+  box-shadow: 0 24px 70px rgba(15, 23, 42, .32); padding: 26px 24px 20px;
+}
+.auth-mark {
+  width: 34px; height: 34px; border-radius: 11px; margin-bottom: 14px;
+  background: conic-gradient(from 210deg, #8ea2ff, #4d6bfe, #3cc9d8, #8ea2ff);
+  box-shadow: 0 0 0 1px rgba(77, 107, 254, .18) inset;
+}
+.auth-card h2 { margin: 0 0 6px; font-size: 17px; font-weight: 650; }
+.auth-hint { margin: 0 0 16px; color: var(--dim); font-size: 12px; line-height: 1.6; }
+.auth-card input {
+  width: 100%; border: 1px solid var(--line-strong); border-radius: 9px;
+  padding: 9px 11px; font-size: 14px; color: var(--text); outline: none;
+  background: #fff;
+}
+.auth-card input:focus { border-color: #b9c4ff; box-shadow: 0 0 0 3px rgba(77, 107, 254, .1); }
+.auth-card .auth-submit { width: 100%; margin-top: 10px; }
+.auth-error { margin: 10px 0 0; color: var(--danger); font-size: 12px; }

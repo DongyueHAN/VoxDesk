@@ -32,6 +32,9 @@ const state = {
   stats: { active: 0, archive: 0, limits: { active: 30, archive: 100, bytes: 1048576 } },
   emote: "default",
   dislikeCtx: null,
+  // BYOK key 只活在本页 JS 内存里：不写 localStorage/sessionStorage/URL，
+  // 每次 /api/chat 随 body 带上，退出演示或清除时置 null（F1）。
+  byokKey: null,
 };
 
 const EMOTES = {
@@ -169,17 +172,324 @@ function toast(message, error = false) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
 }
 
-async function api(path, options = {}) {
-  const res = await fetch(path, options);
-  let data = {};
-  try { data = await res.json(); } catch { /* 非 JSON */ }
-  if (!res.ok || data.error) {
-    const err = new Error(data.error || `HTTP ${res.status}`);
-    err.status = res.status;
-    err.data = data;
-    throw err;
+/* ============================================================
+ * 受控演示（F1）：口令登录 / 免费额度 / BYOK / 限流提示
+ * ============================================================ */
+const demo = { enabled: false, info: null };
+const auth = { visible: false, promise: null, resolve: null, busy: false };
+const rateLimit = { until: 0, timer: null };
+const LOGIN_HINT = "这是受控演示环境，请输入部署者提供的口令。";
+let byokPending = null;
+
+function apiError(message, status, data) {
+  const err = new Error(message);
+  err.status = status;
+  err.data = data;
+  return err;
+}
+
+function rateLimitLeft() {
+  if (!rateLimit.until) return 0;
+  return Math.max(0, Math.ceil((rateLimit.until - Date.now()) / 1000));
+}
+
+function updateSendLabel() {
+  const left = rateLimitLeft();
+  $("sendBtn").textContent = left > 0 ? `发送（${left}s）` : "发送";
+}
+
+// 发送按钮的统一禁用条件（含登录遮罩与 429 冷却）；setComposerEnabled 与输入
+// 事件都走这里，避免倒计时期间被别的刷新重新点亮。
+function sendBlocked(base) {
+  return Boolean(base) || state.busy || auth.visible || rateLimitLeft() > 0
+    || !$("textInput").value.trim();
+}
+
+function retryAfterSeconds(res, data) {
+  const fromBody = data ? Number(data.retry_after) : NaN;
+  if (Number.isFinite(fromBody) && fromBody > 0) return Math.ceil(fromBody);
+  const fromHeader = Number(res.headers.get("Retry-After"));
+  if (Number.isFinite(fromHeader) && fromHeader > 0) return Math.ceil(fromHeader);
+  return 30;
+}
+
+function startRateLimitCooldown(seconds) {
+  const value = Number(seconds);
+  const safe = Number.isFinite(value) && value > 0 ? Math.ceil(value) : 30;
+  rateLimit.until = Date.now() + safe * 1000;
+  if (rateLimit.timer) clearTimeout(rateLimit.timer);
+  tickRateLimit();
+}
+
+function tickRateLimit() {
+  const left = rateLimitLeft();
+  if (left <= 0) {
+    rateLimit.until = 0;
+    rateLimit.timer = null;
+    updateSendLabel();
+    syncDialogueUI();
+    return;
   }
-  return data;
+  $("sendBtn").disabled = true;
+  updateSendLabel();
+  rateLimit.timer = setTimeout(tickRateLimit, 250);
+}
+
+function deployChipTitle(info) {
+  const value = (key) => (info && info[key] != null ? info[key] : "—");
+  return `已用 ${value("used_tokens")} / 预算 ${value("budget_tokens")} tokens`
+    + ` · 剩余 ${value("remaining_tokens")} tokens · 重置 ${value("resets_at")}`;
+}
+
+function renderDeployChrome() {
+  const chip = $("deployChip");
+  if (!chip) return;
+  const visible = demo.enabled && !auth.visible;
+  chip.hidden = !visible;
+  $("deployLogout").hidden = !visible;
+  $("byokClear").hidden = !(visible && state.byokKey);
+  if (!visible) return;
+  const info = demo.info || {};
+  if (state.byokKey) {
+    chip.textContent = "演示 · 自带 key";
+    chip.title = `${deployChipTitle(info)} · 当前使用你提供的 key（仅内存）`;
+    chip.classList.add("byok");
+    return;
+  }
+  chip.classList.remove("byok");
+  const used = typeof info.used_tokens === "number" ? info.used_tokens : null;
+  const budget = typeof info.budget_tokens === "number" ? info.budget_tokens : null;
+  if (used != null && budget != null && budget > 0) {
+    const percent = Math.max(0, Math.min(100, Math.round((used * 100) / budget)));
+    chip.textContent = `演示 · 额度已用 ${percent}%`;
+  } else {
+    chip.textContent = "演示模式";
+  }
+  chip.title = `${deployChipTitle(info)} · 点击刷新`;
+}
+
+function applyDeployStatus(info) {
+  demo.enabled = Boolean(info && info.enabled === true);
+  demo.info = demo.enabled ? info : null;
+  renderDeployChrome();
+}
+
+// 状态查询失败（含演示关闭、网络失败）静默：不打扰用户，也不阻塞页面。
+async function probeDeployStatus() {
+  try {
+    applyDeployStatus(await api("/api/deploy/status"));
+  } catch { /* 静默 */ }
+}
+
+// 每次聊天成功后刷新一次状态（演示模式关闭时不发这个请求，保持旧行为）。
+function refreshAfterChat() {
+  if (demo.enabled) void probeDeployStatus();
+}
+
+function clearByokKey({ silent = false } = {}) {
+  if (!state.byokKey) return;
+  state.byokKey = null;
+  renderDeployChrome();
+  if (!silent) {
+    toast("已清除自带 key，继续使用演示额度");
+    if (demo.enabled) void probeDeployStatus();
+  }
+}
+
+// ---------------------------------------------------------- BYOK 弹窗
+function renderByokQuota(data) {
+  const el = $("byokQuota");
+  const used = data && typeof data.used_tokens === "number" ? data.used_tokens : null;
+  const budget = data && typeof data.budget_tokens === "number" ? data.budget_tokens : null;
+  if (used == null || budget == null) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  const reset = data.resets_at ? ` · 重置 ${data.resets_at}` : "";
+  el.textContent = `已用 ${used} / 预算 ${budget} tokens${reset}`;
+  el.hidden = false;
+}
+
+function openByokDialog(data) {
+  if (byokPending) return byokPending.promise;
+  renderByokQuota(data);
+  $("byokKeyInput").value = "";
+  $("byokSubmit").disabled = true;
+  $("byokDialog").hidden = false;
+  $("byokKeyInput").focus();
+  byokPending = {};
+  byokPending.promise = new Promise((resolve) => { byokPending.resolve = resolve; });
+  return byokPending.promise;
+}
+
+function closeByokDialog(key) {
+  if (!byokPending) return;
+  const pending = byokPending;
+  byokPending = null;
+  $("byokDialog").hidden = true;
+  $("byokKeyInput").value = "";
+  $("byokSubmit").disabled = true;
+  $("byokQuota").hidden = true;
+  $("byokQuota").textContent = "";
+  pending.resolve(key || null);
+}
+
+// ---------------------------------------------------------- 登录遮罩
+function showLoginError(message) {
+  const el = $("loginError");
+  el.textContent = String(message || "");
+  el.hidden = false;
+}
+
+function showLogin(hint) {
+  if (auth.promise) return auth.promise;
+  auth.visible = true;
+  auth.busy = false;
+  $("loginHint").textContent = hint || LOGIN_HINT;
+  $("loginError").hidden = true;
+  $("loginError").textContent = "";
+  $("loginPassword").value = "";
+  $("loginSubmit").disabled = false;
+  $("loginSubmit").textContent = "进入演示";
+  $("loginOverlay").hidden = false;
+  APP.inert = true;
+  setComposerEnabled(false);
+  renderDeployChrome();
+  $("loginPassword").focus();
+  auth.promise = new Promise((resolve) => { auth.resolve = resolve; });
+  return auth.promise;
+}
+
+function finishLogin() {
+  const resolve = auth.resolve;
+  auth.resolve = null;
+  auth.promise = null;
+  auth.visible = false;
+  $("loginOverlay").hidden = true;
+  $("loginPassword").value = "";
+  APP.inert = false;
+  renderDeployChrome();
+  if (state.ready) syncDialogueUI();
+  if (resolve) resolve(true);
+}
+
+async function submitLogin() {
+  if (auth.busy || !auth.visible) return;
+  const input = $("loginPassword");
+  const password = input.value;
+  if (!password) {
+    showLoginError("请输入演示口令");
+    input.focus();
+    return;
+  }
+  auth.busy = true;
+  $("loginError").hidden = true;
+  $("loginSubmit").disabled = true;
+  $("loginSubmit").textContent = "登录中…";
+  try {
+    const res = await fetch("/api/deploy/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch { /* 非 JSON */ }
+    if (!res.ok) {
+      const fallback = res.status === 401 ? "演示口令不正确" : `登录失败（HTTP ${res.status}）`;
+      showLoginError(data.error || fallback);
+      input.value = "";
+      input.focus();
+      return;
+    }
+    const wasReady = state.ready;
+    finishLogin();
+    if (wasReady) void probeDeployStatus();
+  } catch {
+    showLoginError("网络异常，请重试");
+    input.focus();
+  } finally {
+    auth.busy = false;
+    if (auth.visible) {
+      $("loginSubmit").disabled = false;
+      $("loginSubmit").textContent = "进入演示";
+    }
+  }
+}
+
+async function logoutDemo() {
+  clearByokKey({ silent: true });
+  try {
+    await fetch("/api/deploy/logout", { method: "POST" });
+  } catch { /* 网络失败也按已退出处理 */ }
+  demo.enabled = false;
+  demo.info = null;
+  renderDeployChrome();
+  showLogin("已退出演示，请重新输入演示口令。");
+}
+
+// ---------------------------------------------------------- 请求层
+// BYOK 只走 POST body：重试时把 key 合并进原有 JSON body，绝不进 URL。
+function withByokKey(options, key) {
+  if (!options || typeof options.body !== "string") return options;
+  try {
+    const payload = JSON.parse(options.body);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return options;
+    payload.byok_key = key;
+    return { ...options, body: JSON.stringify(payload) };
+  } catch {
+    return options;
+  }
+}
+
+function chatPayload(payload) {
+  if (state.byokKey) payload.byok_key = state.byokKey;
+  return payload;
+}
+
+async function api(path, options = {}) {
+  let request = options;
+  let authRetried = false;
+  let byokRetried = false;
+  for (;;) {
+    const res = await fetch(path, request);
+    let data = {};
+    try { data = await res.json(); } catch { /* 非 JSON */ }
+    if (res.status === 401 && !authRetried) {
+      authRetried = true;
+      // 启动期（state.ready=false）是首次登录；会话中途才是登录过期。
+      await showLogin(state.ready ? "登录已过期，请重新输入演示口令。" : LOGIN_HINT);
+      continue; // 登录成功后原样重试这次请求
+    }
+    if (res.status === 402 && data.type === "DeployQuotaExceeded" && !byokRetried) {
+      const key = await openByokDialog(data);
+      if (!key) {
+        throw apiError(
+          data.error || "今日免费额度已用完，请填写自己的 API key 继续",
+          402,
+          data,
+        );
+      }
+      state.byokKey = key;
+      renderDeployChrome();
+      request = withByokKey(request, key);
+      byokRetried = true;
+      continue; // 用 key 自动重试刚才失败的请求一次
+    }
+    if (res.status === 429) {
+      const seconds = retryAfterSeconds(res, data);
+      startRateLimitCooldown(seconds);
+      const message = `请求过于频繁，请 ${seconds} 秒后再试`;
+      toast(message, true);
+      const err = apiError(message, 429, data);
+      err.handled = true; // api() 已 toast，调用方不要重复提示
+      throw err;
+    }
+    if (!res.ok || data.error) {
+      throw apiError(data.error || `HTTP ${res.status}`, res.status, data);
+    }
+    return data;
+  }
 }
 
 /* ============================================================
@@ -1015,6 +1325,7 @@ function assistantTools(wrap, text, msg) {
 // **就地替换** store 里的旧 assistant（不追加 user），界面用同一下标替换显示，
 // 刷新后不会重复（code-review 修复；design §事件与候选）。
 async function regenerateAnswer(row, msg, ctx) {
+  if (auth.visible) { toast("请先完成演示登录", true); return; }
   if (state.readOnly) { toast("已归档的对话只读，不能重新生成", true); return; }
   if (state.busy) { toast("请等当前回答完成", true); return; }
   if (continuous.active || autoTurn.active) { toast("连续对话进行中，暂不能重新生成", true); return; }
@@ -1033,7 +1344,7 @@ async function regenerateAnswer(row, msg, ctx) {
     const data = await api("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      body: JSON.stringify(chatPayload({
         conversation_id: conversationId,
         text: question,
         mode: state.mode,
@@ -1043,8 +1354,9 @@ async function regenerateAnswer(row, msg, ctx) {
         asr_ms: 0,
         track_playback: false,
         regenerate_index: ctx.index, // 就地替换该 assistant 消息（不追加 user）
-      }),
+      })),
     });
+    refreshAfterChat();
     const newRow = messageElement("assistant", data.reply || "（空回复）", assistantData(data, {
       question,
       index: ctx.index,
@@ -1058,7 +1370,7 @@ async function regenerateAnswer(row, msg, ctx) {
     toast("已重新生成");
   } catch (err) {
     row.classList.remove("regenerating");
-    toast(`重新生成失败：${err.message || err}`, true);
+    if (!err.handled) toast(`重新生成失败：${err.message || err}`, true);
   } finally {
     state.busy = false;
     syncDialogueUI();
@@ -1149,7 +1461,8 @@ function clearMessages(showWelcome = true) {
  * ============================================================ */
 function setComposerEnabled(enabled) {
   $("textInput").disabled = !enabled;
-  $("sendBtn").disabled = !enabled || state.busy || !$("textInput").value.trim();
+  $("sendBtn").disabled = sendBlocked(!enabled);
+  updateSendLabel();
   $("micBtn").disabled = !enabled;
   $("desktopBtn").disabled = !enabled;
   $("composer").classList.toggle("disabled", !enabled);
@@ -1173,6 +1486,7 @@ function applyMode(mode) {
 }
 
 function newChat() {
+  if (auth.visible) return; // 登录遮罩期间页面不可操作
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   closeDislikeDialog();
@@ -1261,6 +1575,7 @@ async function deleteChat(id, archived) {
  * 发送对话
  * ============================================================ */
 async function submit(text, source = "text", asrMs = 0, turnId = null, context = null) {
+  if (auth.visible) return { ok: false, error: "请先完成演示登录" };
   if (autoTurn.active || (continuous.active && !context)) return { ok: false, error: "当前正在连续对话" };
   const value = String(text || "").trim();
   if (!value || state.busy || state.readOnly) return { ok: false, error: "当前无法发送，请稍后恢复" };
@@ -1280,7 +1595,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: context ? AbortSignal.timeout(45000) : undefined,
-      body: JSON.stringify({
+      body: JSON.stringify(chatPayload({
         conversation_id: context ? context.conversationId : (state.currentId || ""),
         text: value,
         mode: state.mode,
@@ -1290,8 +1605,9 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
         asr_ms: asrMs || 0,
         turn_id: turnId,
         track_playback: Boolean(context?.headphone),
-      }),
+      })),
     });
+    refreshAfterChat();
     thinking.remove();
     if (context && !context.isCurrent()) return { cancelled: true };
     state.currentId = data.conversation_id;
@@ -1333,7 +1649,7 @@ async function submit(text, source = "text", asrMs = 0, turnId = null, context =
     setEmote("sorry");
     if (err.status === 409) toast("活跃对话已达 30 条，请先归档或删除", true);
     else if (err.status === 413) toast("单会话已达 1MB，请归档并新开", true);
-    else toast(err.message || "请求失败", true);
+    else if (!err.handled) toast(err.message || "请求失败", true);
     return { ok: false, error: err.message || "请求失败" };
   } finally {
     state.busy = false;
@@ -1603,6 +1919,7 @@ function bind() {
   $("continuousStop").addEventListener("click", () => continuous.stop());
   $("newChat").addEventListener("click", newChat);
   $("sendBtn").addEventListener("click", () => {
+    if (auth.visible || rateLimitLeft() > 0) return;
     const text = $("textInput").value.trim();
     if (!text) return;
     $("textInput").value = "";
@@ -1617,7 +1934,8 @@ function bind() {
   });
   $("textInput").addEventListener("input", () => {
     autoGrow();
-    $("sendBtn").disabled = state.readOnly || state.busy || !$("textInput").value.trim();
+    $("sendBtn").disabled = sendBlocked(state.readOnly);
+    updateSendLabel();
   });
   $("micBtn").addEventListener("click", () => toggleRecording("mic"));
   $("desktopBtn").addEventListener("click", () => toggleRecording("desktop"));
@@ -1636,9 +1954,45 @@ function bind() {
   $("versionsDialog").addEventListener("click", (event) => {
     if (event.target === $("versionsDialog")) closeVersionsDialog();
   });
+  // 受控演示（F1）：登录表单、BYOK 弹窗、状态条与退出入口。
+  $("loginForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitLogin();
+  });
+  $("byokSubmit").addEventListener("click", () => {
+    const key = $("byokKeyInput").value.trim();
+    if (!key) return;
+    closeByokDialog(key);
+  });
+  $("byokCancel").addEventListener("click", () => closeByokDialog(null));
+  $("byokClose").addEventListener("click", () => closeByokDialog(null));
+  $("byokDialog").addEventListener("click", (event) => {
+    if (event.target === $("byokDialog")) closeByokDialog(null);
+  });
+  $("byokKeyInput").addEventListener("input", () => {
+    $("byokSubmit").disabled = !$("byokKeyInput").value.trim();
+  });
+  $("byokKeyInput").addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    const key = $("byokKeyInput").value.trim();
+    if (!key) return;
+    event.preventDefault();
+    closeByokDialog(key);
+  });
+  $("deployChip").addEventListener("click", () => {
+    if (demo.enabled) void probeDeployStatus();
+  });
+  $("byokClear").addEventListener("click", () => clearByokKey());
+  $("deployLogout").addEventListener("click", () => { void logoutDemo(); });
   // Esc 关闭面板：挂在 document 上，按钮重渲染后焦点落回 body 也能关。
+  // 登录遮罩故意不响应 Esc（只能提交口令）。
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
+    if (!$("byokDialog").hidden) {
+      event.stopPropagation();
+      closeByokDialog(null);
+      return;
+    }
     if (!$("healthDialog").hidden) {
       event.stopPropagation();
       closeHealthDialog();
@@ -1677,6 +2031,7 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
+    if (auth.visible) return; // 登录遮罩期间不响应 F2/F3 等页面热键
     if (e.key === "Escape") { continuous.stop(); autoTurn.cancel(); stopAudio(); if (recorder.stream) stopRecording(false); return; }
     if (e.key === "F3") {
       e.preventDefault();
@@ -1721,6 +2076,9 @@ async function init() {
   applyMode(state.mode);
   bind();
   autoGrow();
+  // 先确认演示模式（401 → 登录遮罩并等待口令；关闭/网络失败 → 与旧版一致）。
+  setComposerEnabled(false);
+  await probeDeployStatus();
   await refreshLists();
   const last = localStorage.getItem(LS.last);
   if (last && state.chats.some((c) => c.id === last)) {

@@ -28,6 +28,10 @@
     <div class="chat-list archive" id="archiveList"></div>
 
     <div class="sidebar-foot">
+      <button type="button" class="status-strip" id="statusStrip" title="点击刷新服务状态">
+        <span class="status-dot muted" aria-hidden="true"></span>
+        <span id="statusStripText">服务状态 · 读取中…</span>
+      </button>
       <div id="storageText">0 KB · 单会话上限 1MB</div>
       <div class="foot-links">
         <button id="healthBtn" class="link-btn">服务状态</button>
@@ -37,7 +41,7 @@
   </aside>
 
   <main class="main">
-    <header class="topbar" id="topbar">
+    <header class="topbar">
       <div class="title-wrap">
         <button class="icon-btn mobile-only" id="openSidebar" title="会话列表">☰</button>
         <h1 id="chatTitle">新对话</h1>
@@ -219,8 +223,8 @@
       <h3 id="byokTitle">今日免费额度已用完</h3>
       <button type="button" class="icon-btn" id="byokClose" title="关闭" aria-label="关闭">×</button>
     </div>
-    <p class="modal-hint">
-      填你自己的 DeepSeek API key 继续；key 只用于本次请求，不写入浏览器存储/URL/日志。
+    <p class="modal-hint" id="byokHint">
+      填你自己的 DeepSeek API key 继续；key 只保存在本页面内存，用于本页之后的每次请求；不会写入浏览器存储、URL 或日志，退出演示/刷新即清空。
     </p>
     <div class="byok-quota" id="byokQuota" hidden></div>
     <input type="password" class="byok-input" id="byokKeyInput" autocomplete="off"

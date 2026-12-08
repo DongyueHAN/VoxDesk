@@ -91,6 +91,19 @@ a:hover { text-decoration: underline; }
   margin-top: auto; padding: 12px 8px 2px; border-top: 1px solid var(--line);
   font-size: 10px; color: var(--dim-2); line-height: 1.7;
 }
+/* 常驻服务状态行（F3 修复 1）：侧栏底部的紧凑状态，点击手动刷新；状态点四态配色。 */
+.status-strip {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  border: 0; background: none; padding: 0 0 3px; margin: 0 0 3px;
+  font-size: 10px; color: var(--dim); line-height: 1.5; text-align: left;
+}
+.status-strip::after { content: "↻"; margin-left: auto; color: var(--dim-2); font-size: 10px; }
+.status-strip:hover, .status-strip:hover::after { color: var(--accent); }
+.status-dot { flex: none; width: 6px; height: 6px; border-radius: 99px; background: var(--dim-2); }
+.status-dot.ok { background: var(--ok); }
+.status-dot.warn { background: #d19a2a; }
+.status-dot.bad { background: var(--danger); }
+.status-dot.muted { background: var(--dim-2); }
 .foot-links { display: flex; justify-content: space-between; align-items: center; margin-top: 5px; }
 .link-btn { border: 0; background: none; color: var(--dim); font-size: 10px; padding: 0; }
 .link-btn:hover { color: var(--accent); }
@@ -406,6 +419,7 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 .version-row {
   display: flex; align-items: center; gap: 8px; padding: 7px 8px;
   border: 1px solid transparent; border-radius: 8px; margin-bottom: 3px;
+  flex-wrap: wrap;
 }
 .version-row.current { background: var(--accent-soft); border-color: #dfe5ff; }
 .version-row-main { flex: 1; min-width: 0; }
@@ -427,6 +441,19 @@ h1 { margin: 0; font-size: 15px; font-weight: 650; white-space: nowrap; overflow
 }
 .version-rollback { flex: none; }
 .version-rollback:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+/* 版本详情（F2 修复 2）：点「详情」就地展开 diff 摘要，整行宽度、不打断列表。 */
+.version-detail-btn { flex: none; }
+.version-detail-btn:disabled { opacity: .5; cursor: default; color: var(--dim); border-color: var(--line); }
+.version-detail {
+  flex-basis: 100%; margin: 2px 0 3px; padding: 7px 10px;
+  border-left: 2px solid #c8d2ff; border-radius: 0 8px 8px 0;
+  background: #f7f8fc; color: var(--dim); font-size: 11px; line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.version-detail-reason { color: #303749; font-size: 11.5px; }
+.version-detail-compiled, .version-detail-note {
+  margin-top: 1px; font: 10.5px var(--mono); color: var(--dim-2);
+}
 
 /* ---------------- 服务状态（F3） ---------------- */
 /* 与 F2 面板共用 .modal-backdrop/.modal-wide/.modal-head/.ghost-btn；面板只读，

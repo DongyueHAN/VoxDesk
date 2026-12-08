@@ -4,6 +4,14 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.5.3] - 2026-12-09
+
+- `bootstrap_clone.sh` 网络自适应：探测本机代理端口（7890/1087/8118/10809），仅给下载步骤挂代理；
+  hf-mirror 大文件走 xet CDN 不可达时回落 sherpa-onnx release；ASR/VAD 默认 hf-mirror 逐文件下载。
+- 克隆验证实测：fresh clone `--check` 仅报 ASR/VAD 缺 → 全量自举后起 18844/18845、复用 18836 清亮 TTS；
+  ws 探针 ASR 识别「这个项目的目标是什么」、3 段音频 441600B PCM、first_audio_ms=2685；
+  原创立绘 `/static/avatar/original/portrait.png` 200（1392715B）。收克隆 app 不影响共享 TTS。
+
 ## [v3.5.2] - 2026-12-09
 
 - 原创角色立绘 `static/avatar/original/portrait.png` 回库（v3.5.1 误按同人素材移除；实为原创角色，克隆者应看到同一形象）。

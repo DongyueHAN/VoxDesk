@@ -15,7 +15,29 @@ VAD=audio/models/silero_vad.onnx
 HF_REPO=mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit
 ASR_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2
 VAD_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
-export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
+
+# 网络自适应：hf-mirror 的大文件走 xet CDN、github 直连在部分网络不可达。
+# 探测本机常见代理端口；探到就只给下载步骤挂代理（不改全局 git/系统配置）。
+PROXY=""
+for p in 7890 1087 8118 10809; do
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -x "http://127.0.0.1:$p" https://api.github.com/ 2>/dev/null)" = 200 ]; then
+        PROXY="http://127.0.0.1:$p"
+        break
+    fi
+done
+if [ -n "$PROXY" ]; then
+    printf '[网] 检测到本地代理 %s，下载走代理\n' "$PROXY"
+    export HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co}
+else
+    export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
+fi
+dl() { # dl <url> <out> [max-time]
+    if [ -n "$PROXY" ]; then
+        curl -fL --retry 2 --max-time "${3:-300}" -x "$PROXY" -o "$2" "$1"
+    else
+        curl -fL --retry 2 --max-time "${3:-300}" -o "$2" "$1"
+    fi
+}
 
 CHECK=0
 if [ "${1:-}" = "--check" ]; then CHECK=1; shift; fi
@@ -47,24 +69,34 @@ fi
 if [ ! -f "$MODEL/model.safetensors" ]; then
     note "Qwen3-TTS 权重：$MODEL（约 1.9G，来自 $HF_REPO）"
     if [ "$CHECK" = 0 ]; then
+        if [ -n "$PROXY" ]; then export HTTPS_PROXY="$PROXY" HTTP_PROXY="$PROXY"; fi
         "$QWEN_PY" -c "from huggingface_hub import snapshot_download; snapshot_download('$HF_REPO', local_dir='$MODEL')"
     fi
 fi
 
-# 4) ASR / VAD 模型（gitignore 不入库）
+# 4) ASR / VAD 模型（gitignore 不入库）。默认 hf-mirror（国内可达），
+#    失败再回落 sherpa-onnx 官方 release（github 直连或被墙时用代理）。
+ASR_HF=https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/main
+VAD_HF=https://hf-mirror.com/onnx-community/silero-vad/resolve/main/onnx/model.onnx
 if [ ! -d "$ASR_DIR" ]; then
     note "ASR 模型：$ASR_DIR"
     if [ "$CHECK" = 0 ]; then
-        mkdir -p audio/models
-        curl -fL --retry 3 -o /tmp/vox_asr.tar.bz2 "$ASR_URL"
-        tar -xjf /tmp/vox_asr.tar.bz2 -C audio/models
+        mkdir -p "$ASR_DIR"
+        if ! { dl "$ASR_HF/encoder.int8.onnx" "$ASR_DIR/encoder.int8.onnx" 300 &&
+               dl "$ASR_HF/decoder.int8.onnx" "$ASR_DIR/decoder.int8.onnx" 300 &&
+               dl "$ASR_HF/tokens.txt" "$ASR_DIR/tokens.txt" 60; }; then
+            dl "$ASR_URL" /tmp/vox_asr.tar.bz2 600
+            tar -xjf /tmp/vox_asr.tar.bz2 -C audio/models
+        fi
     fi
 fi
 if [ ! -f "$VAD" ]; then
     note "VAD 模型：$VAD"
     if [ "$CHECK" = 0 ]; then
         mkdir -p audio/models
-        curl -fL --retry 3 -o "$VAD" "$VAD_URL"
+        if ! dl "$VAD_HF" "$VAD" 120; then
+            dl "$VAD_URL" "$VAD" 120
+        fi
     fi
 fi
 

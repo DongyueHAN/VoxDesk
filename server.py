@@ -573,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
                 ".html": "text/html; charset=utf-8",
             }.get(target.suffix.lower(), "application/octet-stream")
             self._file(target, ctype)
-        elif path in ("/app.css", "/app.js", "/call.css", "/call.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
+        elif path in ("/app.css", "/app.js", "/call.css", "/call.js", "/call-capture.js", "/auto-turn.js", "/continuous-dialogue.js", "/turn-worklet.js", "/turn-resampler.js", "/favicon.ico"):
             ctype = "text/css; charset=utf-8" if path.endswith(".css") else (
                 "application/javascript; charset=utf-8" if path.endswith(".js") else "image/x-icon"
             )

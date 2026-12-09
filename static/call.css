@@ -665,3 +665,19 @@
 @media (prefers-reduced-motion: reduce) {
   .call-view .stage.avatar-original .figure, .call-view .puppet-head { transition: none; animation: none; }
 }
+
+/* Local team recording controls: only shown after explicit arming on localhost. */
+.capture-dialog { width: min(640px, calc(100vw - 30px)); max-height: min(85vh, 760px); overflow: auto; }
+.capture-dialog label { display: block; margin: .65em 0; }
+.capture-dialog label[hidden], .capture-dialog section[hidden], .capture-dialog button[hidden] { display: none !important; }
+.capture-dialog input:not([type=checkbox]), .capture-dialog textarea, .capture-dialog select {
+  display: block; width: 100%; max-width: 100%; padding: .35em .5em; color: inherit;
+  background: rgba(0,0,0,.25); border: 1px solid rgba(180,180,180,.55); border-radius: .4em;
+}
+.capture-dialog select option { color: #eee; background: #28223b; }
+.capture-dialog audio { display: block; max-width: 100%; margin: .6em 0; }
+.capture-dialog button { margin: .25em; }
+#captureButton.capture-active { color: #ff848e; }
+.capture-toast { display: block; min-height: 1em; font-size: .8rem; text-align: center; }
+#captureButton[hidden], #captureMark[hidden] { display: none !important; }
+#captureMark:not([hidden]) { min-width: 88px; padding-inline: .6em; }

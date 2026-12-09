@@ -67,8 +67,9 @@
       <select id="endpointPolicy" class="back" aria-label="通话话轮判断策略">
         <option value="segmenter">原版断句</option>
         <option value="fixed1376">固定 1376ms · 耳机</option>
-        <option value="frozenB">冻结 B · 耳机</option>
+        <option value="frozenB">语音判断结束 · 耳机</option>
       </select>
+      <button id="captureButton" class="back" type="button" hidden>组内测试</button>
       <button id="toggleCaptions" class="back" type="button" aria-expanded="true" aria-controls="callCaptions">字幕</button>
       <button id="voiceSettings" class="back" type="button">音色</button>
     </div>
@@ -127,12 +128,53 @@
   <footer class="foot">
     <span class="note" id="note" role="status">准备通话</span>
     <div class="call-controls" aria-label="通话控制">
+      <button id="captureMark" class="call-control" type="button" hidden>刚才抢答了</button>
       <button id="mute" class="call-control" type="button" aria-pressed="false" disabled>静音</button>
       <button id="interrupt" class="call-control" type="button" disabled>打断</button>
       <button id="hangup" class="hangup" type="button" disabled>挂断</button>
     </div>
     <button class="back" id="exitText" type="button">返回文字</button>
   </footer>
+  <span role="status" class="capture-toast" id="captureToast"></span>
+  <dialog class="voice-dialog capture-dialog" id="captureDialog" aria-labelledby="captureTitle">
+    <form method="dialog"><button type="submit" class="back">关闭</button></form>
+    <h2 id="captureTitle">组内通话测试</h2>
+    <section id="captureSetup">
+      <p>开启后，每轮保存本机麦克风音频（静音时只留零值）、转写和时序。不会额外上传录音。正常通话的文字仍按原流程发送给所选模型。</p>
+      <label>测试员代号 <input id="captureTester" maxlength="24" autocomplete="off" placeholder="例如 T03"></label>
+      <label><input type="checkbox" id="captureConsent"> 我同意本轮录音，并知道导出后由测试组织者接收</label>
+      <p id="captureSetupStatus" role="status"></p>
+      <button type="button" class="call-control" id="captureArm">开启下一通采集</button>
+      <button type="button" class="back" id="captureDisarm">取消开启</button>
+    </section>
+    <section id="captureActive" hidden>
+      <p id="captureActiveInfo"></p>
+      <button type="button" class="call-control" id="captureStop">停止采集，继续通话</button>
+    </section>
+    <section id="captureReview" hidden>
+      <p id="captureStatus" role="status"></p>
+      <label>复核轮次 <select id="captureRows"></select></label><p id="captureRange"></p>
+      <button type="button" class="call-control" id="captureListen">试听这一段</button>
+      <button type="button" class="call-control" id="captureListenPair">连听这一段和下一段</button>
+      <audio id="captureAudio" controls preload="none"></audio>
+      <label>关联书签（可选） <select id="captureBookmark"></select></label>
+      <label>选择标签 <select id="captureLabel">
+        <option value="">请选择</option><option value="unfinished">我还没说完</option>
+        <option value="changed">后来改口或插话</option><option value="playback">旧回复没停／播放异常</option>
+        <option value="unsure">不确定</option><option value="normal">正常对照</option>
+      </select></label>
+      <label id="captureNoteLabel" hidden>如果没被打断，原本想怎么把这句话说完？（可只写后半句）
+        <textarea id="captureNote" maxlength="1000" rows="3"></textarea>
+      </label>
+      <button type="button" class="call-control" id="captureSaveLabel">保存本轮标注</button>
+      <button type="button" class="back" id="captureOmit">排除这一段</button>
+      <p>不会自动上传。先确认导出的文件可用，再清空这次采集。</p>
+      <button type="button" class="call-control" id="captureFolder">导出到本机文件夹</button>
+      <button type="button" class="call-control" id="captureZip">下载 ZIP</button>
+      <button type="button" class="back" id="captureZipConfirm" hidden>我已确认 ZIP 下载完成</button>
+      <button type="button" class="back" id="captureClear">清空本次采集</button>
+    </section>
+  </dialog>
   <dialog class="voice-dialog" id="voiceDialog">
     <form method="dialog"><button class="back" aria-label="关闭音色试听">关闭</button></form>
     <h2>音色试听</h2>
@@ -205,10 +247,239 @@
     let closed = false;
     let exited = false;
 
+    // Explicitly kept to localhost: this is not a remote recording/collection service.
+    const localCapture = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)
+      && !!window.VoxCallCapture && !!window.crypto?.randomUUID;
+    let capture = null, armedTester = null, listenUrl = null, exportBusy = false, annotationDirty = false;
+    let pendingZip = false, selectedReviewRow = "";
+    const captureClips = new Map();
+    const captureDialog = $('captureDialog');
+    const captureButton = $('captureButton');
+    const captureMark = $('captureMark');
+    const captureStatus = $('captureStatus');
+    const captureRows = $('captureRows');
+    const captureAudio = $('captureAudio');
+    const captureNote = $('captureNote');
+    captureButton.hidden = !localCapture;
+
+    function refreshCapture() {
+      const recording = !!(capture?.build && !capture.closed);
+      const pending = !!(capture?.closed && capture.samples);
+      captureButton.textContent = recording ? '● 录音中' : pending ? '查看测试记录'
+        : capture && !capture.closed ? '准备录音' : armedTester ? '本轮已开启采集' : '组内测试';
+      captureButton.classList.toggle('capture-active', recording);
+      captureMark.hidden = !recording;
+      captureMark.disabled = !recording;
+    }
+
+    function finishCapture(reason) {
+      if (capture && !capture.closed) capture.finish(reason);
+      if (capture && !capture.samples) {
+        capture.dispose();
+        capture = null;
+      }
+      refreshCapture();
+    }
+
+    function clearListening() {
+      captureAudio.pause();
+      captureAudio.removeAttribute('src');
+      captureAudio.load();
+      if (listenUrl) URL.revokeObjectURL(listenUrl);
+      listenUrl = null;
+    }
+
+    function reviewCapture() {
+      const reviewing = !!(capture?.closed && capture.samples && !app.ws);
+      const active = !!(capture && (!capture.closed || app.ws));
+      $('captureStop').hidden = !!capture?.closed;
+      $('captureActiveInfo').textContent = capture?.closed ? '采集已停止，挂断后可复核和导出。'
+        : '采集仅在本机。可随时停止采集，通话不受影响。通话中用「刚才抢答了」打书签，挂断后复核。';
+      $('captureSetup').hidden = reviewing || active;
+      $('captureActive').hidden = !active;
+      $('captureReview').hidden = !reviewing;
+      if (!reviewing) return;
+      const selected = captureRows.value;
+      captureRows.replaceChildren();
+      const rows = capture.rows();
+      for (const row of rows) {
+        const info = row.display_asr || row.decision_text || (row.turn_id ? '无识别文字' : '未提交尾段');
+        const option = new Option('第 ' + row.index + ' 段 · ' + info.slice(0, 42) + (row.audio ? '' : '（已排除）'), row.id);
+        option.disabled = !row.audio;
+        captureRows.add(option);
+      }
+      if (rows.some(r => r.id === selected && r.audio)) captureRows.value = selected;
+      $('captureZipConfirm').hidden = !pendingZip;
+      captureStatus.textContent = rows.length + ' 段，' + rows.filter(r => r.audio).length + ' 个 WAV，' +
+        capture.bookmarks.length + ' 枚书签。' + (capture.exported ? '已发起导出。' : '');
+      syncCaptureAnnotation();
+    }
+
+    function syncCaptureAnnotation() {
+      const mark = $('captureBookmark');
+      const tag = $('captureLabel');
+      const note = capture.notes.get(captureRows.value);
+      const row = capture.rows().find(r => r.id === captureRows.value);
+      const next = row && capture.rows()[row.index];
+      mark.replaceChildren(new Option('不关联书签', ''));
+      for (const b of capture.bookmarks) {
+        mark.add(new Option(b.id + ' · 录音 ' + (b.mic_sample / SR).toFixed(1) + ' 秒', b.id));
+      }
+      mark.value = note?.bookmark_id || '';
+      tag.value = note?.tag || '';
+      captureNote.value = note?.intended_utterance || '';
+      annotationDirty = false;
+      selectedReviewRow = captureRows.value;
+      $('captureNoteLabel').hidden = tag.value !== 'unfinished';
+      $('captureListen').disabled = !row?.audio;
+      $('captureListenPair').disabled = !row?.audio || !next?.audio;
+      $('captureSaveLabel').disabled = !row?.audio;
+      $('captureOmit').disabled = !row?.audio;
+      $('captureRange').textContent = row?.audio ? '原始采集 ' + (row.start_sample / SR).toFixed(2) + '–' +
+        (row.end_sample / SR).toFixed(2) + ' 秒' : '没有可选音频';
+    }
+
+    function listenCapture(pair) {
+      const rows = capture.rows();
+      const row = rows.find(r => r.id === captureRows.value);
+      if (!row?.audio) return;
+      const next = rows[row.index];
+      if (pair && !next?.audio) return;
+      clearListening();
+      // Join adjacent, unedited PCM ranges. There is no inserted pause.
+      const wav = capture.wav(pair ? {...row, end_sample: next.end_sample} : row);
+      listenUrl = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
+      captureAudio.src = listenUrl;
+      captureAudio.play().catch(() => {});
+    }
+
+    async function exportCapture(asZip) {
+      const rec = capture;
+      if (!rec?.closed || !rec.samples || app.ws || exportBusy) return;
+      if (annotationDirty) {
+        captureStatus.textContent = '先保存当前标注，或重新选择轮次放弃编辑，再导出。';
+        return;
+      }
+      exportBusy = true;
+      const folder = 'voxdesk-test-' + rec.id + '-' + crypto.randomUUID().slice(0, 8);
+      try {
+        // Obtain the handle while still in the click gesture; no permission is cached.
+        const parent = asZip ? null : await window.showDirectoryPicker({mode: 'readwrite'});
+        const files = rec.files();
+        if (parent) {
+          const dir = await parent.getDirectoryHandle(folder, {create:true});
+          for (const {name, bytes} of files) {
+            const file = await dir.getFileHandle(name, {create:true});
+            const stream = await file.createWritable();
+            try { await stream.write(bytes); await stream.close(); }
+            catch (e) { try { await stream.abort(); } catch (_) {} throw e; }
+          }
+          pendingZip = false;
+          $('captureZipConfirm').hidden = true;
+          rec.exported = true;
+          captureStatus.textContent = '已保存到子文件夹 ' + folder + '，共 ' + files.length + ' 个文件。';
+        } else {
+          const url = URL.createObjectURL(window.VoxCallCapture.zipFiles(files));
+          const a = document.createElement('a');
+          a.href = url; a.download = folder + '.zip'; document.body.appendChild(a);
+          a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 30000);
+          pendingZip = true;
+          $('captureZipConfirm').hidden = false;
+          captureStatus.textContent = '已发起 ZIP 下载。核对完整后，再点「我已确认 ZIP 下载完成」。';
+        }
+      } catch (err) {
+        captureStatus.textContent = err.name === 'AbortError' ? '已取消导出，录音仍保留。'
+          : '导出未完成，录音仍保留；若已写出部分文件夹，请勿交接。也可选择下载 ZIP。';
+      } finally { exportBusy = false; }
+    }
+
+    captureButton.addEventListener('click', () => { reviewCapture(); captureDialog.showModal(); });
+    captureDialog.addEventListener('close', clearListening);
+    captureNote.addEventListener('input', () => { annotationDirty = true; });
+    $('captureBookmark').addEventListener('change', () => { annotationDirty = true; });
+    $('captureLabel').addEventListener('change', () => {
+      annotationDirty = true;
+      $('captureNoteLabel').hidden = $('captureLabel').value !== 'unfinished';
+    });
+    $('captureArm').addEventListener('click', () => {
+      const tester = $('captureTester').value.trim();
+      if (!/^[A-Za-z0-9_-]{1,24}$/.test(tester) || !$('captureConsent').checked) {
+        $('captureSetupStatus').textContent = '填写不含姓名的代号（字母、数字、下划线或连字符），并主动确认。';
+        return;
+      }
+      armedTester = tester;
+      $('captureConsent').checked = false;
+      $('captureSetupStatus').textContent = '';
+      captureDialog.close(); refreshCapture();
+    });
+    $('captureDisarm').addEventListener('click', () => {
+      armedTester = null; $('captureConsent').checked = false; captureDialog.close(); refreshCapture();
+    });
+    $('captureStop').addEventListener('click', () => {
+      finishCapture('tester_stopped'); reviewCapture();
+    });
+    captureMark.addEventListener('click', () => {
+      if (!capture?.build || capture.closed) return;
+      const id = capture.mark();
+      $('captureToast').textContent = '已标记 ' + id + '，挂断后确认是哪一轮。';
+    });
+    captureRows.addEventListener('change', () => {
+      if (annotationDirty && !window.confirm('切换轮次会放弃当前未保存的标注。继续吗？')) {
+        captureRows.value = selectedReviewRow; return;
+      }
+      clearListening(); syncCaptureAnnotation();
+    });
+    $('captureListen').addEventListener('click', () => listenCapture(false));
+    $('captureListenPair').addEventListener('click', () => listenCapture(true));
+    $('captureSaveLabel').addEventListener('click', () => {
+      if (exportBusy) return;
+      try {
+        capture.label(captureRows.value, $('captureLabel').value, captureNote.value, $('captureBookmark').value);
+        annotationDirty = false;
+        pendingZip = false; $('captureZipConfirm').hidden = true;
+        captureStatus.textContent = '已保存本人的补记，可以继续标其他轮次。';
+      } catch (e) { captureStatus.textContent = e.message; }
+    });
+    $('captureOmit').addEventListener('click', () => {
+      if (exportBusy || !window.confirm('从本次待导出的包中删除这一段的音频和文字？已经导出的副本不会改变。')) return;
+      pendingZip = false; clearListening(); capture.omit(captureRows.value); reviewCapture();
+    });
+    $('captureFolder').hidden = typeof window.showDirectoryPicker !== 'function';
+    $('captureFolder').addEventListener('click', () => exportCapture(false));
+    $('captureZip').addEventListener('click', () => exportCapture(true));
+    $('captureZipConfirm').addEventListener('click', () => {
+      if (!pendingZip || !capture?.closed || annotationDirty || exportBusy) return;
+      capture.exported = true; pendingZip = false; $('captureZipConfirm').hidden = true;
+      captureStatus.textContent = '已确认 ZIP 下载完成，可开始新通话。';
+    });
+    $('captureClear').addEventListener('click', () => {
+      if (exportBusy || !window.confirm('清空浏览器里的本次测试录音和标注？已导出的文件不会删除。')) return;
+      clearListening(); capture.dispose(); capture = null; captureRows.replaceChildren();
+      captureNote.value = ''; captureStatus.textContent = ''; annotationDirty = false; pendingZip = false;
+      captureDialog.close(); refreshCapture();
+    });
+
+    function trackPcm(pcm) { if (capture?.build && !capture.closed) capture.pcm(pcm, app.muted); }
+
+
+
     /* ------------------------------------------------ 启动/挂断/退出 */
 
+    function canLeave() {
+      if (capture?.samples && (!capture.exported || annotationDirty)) {
+        if (!capture.closed) {
+          setNote('请先挂断，再决定是否导出测试录音。');
+        } else if (!captureDialog.open) {
+          reviewCapture(); captureDialog.showModal();
+        }
+        return false;
+      }
+      return !exportBusy;
+    }
+
     function exit(reason) {
-      if (exited || closed) return;
+      if (exited || closed || !canLeave()) return;
       exited = true;
       endCall();
       onExit(reason, { conversationId: app.conversationId });
@@ -216,7 +487,21 @@
 
     async function startCall() {
       if (closed || (app.phase !== 'idle' && app.phase !== 'error')) return;
+      if (capture?.samples && (!capture.exported || annotationDirty)) {
+        if (!captureDialog.open) { reviewCapture(); captureDialog.showModal(); }
+        return;
+      }
+      if (capture && exportBusy) return;
+      if (capture) { clearListening(); capture.dispose(); capture = null; pendingZip = false; }
       app.endpointPolicy = el.endpointPolicy.value;
+      if (localCapture && armedTester) {
+        capture = new window.VoxCallCapture.Capture({
+          id: crypto.randomUUID(), tester: armedTester, policy: app.endpointPolicy,
+        });
+        armedTester = null;
+      }
+      $('captureToast').textContent = '';
+      refreshCapture();
       el.endpointPolicy.disabled = true;
       app.endpointSeq = 0;
       app.endpointClock = null;
@@ -259,15 +544,16 @@
         });
         if (app.ctx !== ctx) return;
         const online = app.endpointPolicy !== 'segmenter';
-        if (online) {
+        if (online || capture) {
           const ready = await new Promise(resolve => {
             const socket = app.ws;
             const timer = setTimeout(() => resolve(false), 45000);
             app.readyWait = ok => { clearTimeout(timer); app.readyWait = null; resolve(ok); };
-            socket.send(JSON.stringify({ t: 'start', mode: app.mode, endpoint_policy: app.endpointPolicy }));
+            socket.send(JSON.stringify({ t: 'start', mode: app.mode, endpoint_policy: app.endpointPolicy,
+              ...(capture ? {capture_feedback: true} : {}) }));
           });
           if (app.ctx !== ctx) return;
-          if (!ready) throw new Error('未能启用所选耳机话轮策略');
+          if (!ready) throw new Error(capture ? '组内测试协议未就绪，未开始录音' : '未能启用所选耳机话轮策略');
         } else {
           app.ws.send(JSON.stringify({ t: 'start', mode: app.mode }));
         }
@@ -278,7 +564,7 @@
         app.timerId = setInterval(tick, 500);
       } catch (err) {
         if (ctx && app.ctx !== ctx) return;
-        endCall();
+        endCall(true, 'start_error');
         setNote(`启动失败：${err.message}`);
         setPhase('error');
         el.hangup.disabled = false;   // 让用户能退出错误态
@@ -298,10 +584,11 @@
       if (app.ctx) { try { app.ctx.close(); } catch (_) {} app.ctx = null; }
     }
 
-    function endCall(notifyServer = true) {
+    function endCall(notifyServer = true, reason = "hangup") {
       clearTimeout(app.hangupTimer);
       app.hangupTimer = 0;
       releaseAudio();
+      finishCapture(reason);
       if (app.ws) {
         try { if (notifyServer && app.ws.readyState === WebSocket.OPEN) app.ws.send(JSON.stringify({ t: 'hangup' })); } catch (_) {}
         try { app.ws.close(); } catch (_) {}
@@ -318,9 +605,10 @@
       setNote('准备通话');
     }
 
-    function finishHangup(note) {
+    function finishHangup(note, reason = "hangup") {
       const info = { conversationId: app.conversationId };
-      endCall(false);
+      endCall(false, reason);
+      if (captureDialog.open) reviewCapture();
       if (note) setNote(note);
       onHangup(info);
     }
@@ -337,7 +625,7 @@
       el.hangup.disabled = true;
       setNote('正在结束通话，结束后即可重拨。');
       app.hangupTimer = setTimeout(() => {
-        if (app.ws === socket) finishHangup('通话已结束，可以重拨。');
+        if (app.ws === socket) finishHangup('通话已结束，可以重拨。', 'hangup_ack_timeout');
       }, 6000);
       try {
         socket.send(JSON.stringify({ t: 'hangup' }));
@@ -350,8 +638,9 @@
       if (event.currentTarget !== app.ws) return;
       const note = app.phase === 'disconnecting' ? undefined
         : app.phase === 'error' ? el.note.textContent : '通话已断开，可以重拨。';
+      const why = app.phase === "disconnecting" ? "hangup" : "disconnect";
       app.ws = null;
-      finishHangup(note);
+      finishHangup(note, why);
     }
 
     /* ------------------------------------------------ 麦克风 */
@@ -385,7 +674,7 @@
     function onOnlineFrame(ctx, data) {
       if (closed || app.ctx !== ctx || !app.ws || app.ws.readyState !== WebSocket.OPEN) return;
       if (app.ws.bufferedAmount > 16 * 1024) {
-        endCall();
+        endCall(true, 'uplink_overload');
         setPhase('error');
         setNote('上行音频积压，已结束本次通话，请重试。');
         return;
@@ -400,6 +689,7 @@
       for (const value of pcm) energy += (value / 32768) ** 2;
       paintLevel(Math.sqrt(energy / pcm.length));
       app.ws.send(JSON.stringify({ t: 'audio', pcm: b64FromInt16(pcm), seq, sent_ms: sentMs }));
+      trackPcm(pcm);
     }
 
     function onAudio(ev) {
@@ -413,12 +703,16 @@
       const samples = resample16k(input, ev.inputBuffer.sampleRate);
       const pcm = app.muted ? new Int16Array(samples.length) : toPcm16(samples);
       app.ws.send(JSON.stringify({ t: 'audio', pcm: b64FromInt16(pcm) }));
+      trackPcm(pcm);
     }
 
     /* ------------------------------------------------ 播放 */
 
     function playAudio(msg) {
-      if (app.dropAudio || !app.ctx) return;
+      if (app.dropAudio || !app.ctx) {
+        if (capture && msg.reply_id) capture.event('audio_not_scheduled', {reply_id: msg.reply_id, sid: msg.sid});
+        return;
+      }
       let bytes;
       try { bytes = atob(msg.pcm); } catch (_) { return; }
       const n = bytes.length >> 1;
@@ -440,16 +734,38 @@
       app.segStart = at;
       app.nextTime = at + buf.duration;
       app.sources.push(src);
+      if (capture?.build && !capture.closed && msg.reply_id) {
+        const stamp = app.ctx.getOutputTimestamp?.();
+        const estimate = stamp?.performanceTime > 0
+          ? stamp.performanceTime + (at - stamp.contextTime) * 1000 - capture.origin : null;
+        const ref = {reply_id: msg.reply_id, sid: msg.sid, scheduled_context_s: at,
+          scheduled_end_context_s: app.nextTime, output_start_est_client_ms: estimate};
+        captureClips.set(src, ref);
+        capture.event('audio_scheduled', ref);
+      }
       const clip = { start: at, end: app.nextTime, frames: analyseMouth(ch, buf.sampleRate) };
       app.lipClips.push(clip);
       src.onended = () => {
+        const ref = captureClips.get(src);
+        if (ref) capture?.event('audio_source_ended', ref);
+        captureClips.delete(src);
         app.sources = app.sources.filter((source) => source !== src);
         app.lipClips = app.lipClips.filter((item) => item !== clip);
       };
     }
 
     function stopSources() {
-      for (const s of app.sources) { try { s.stop(); } catch (_) {} }
+      for (const s of app.sources) {
+        const ref = captureClips.get(s);
+        if (ref) {
+          const scheduled = ref.scheduled_context_s;
+          const now = app.ctx?.currentTime ?? null;
+          capture?.event('audio_stop_requested', {...ref, stop_context_s: now,
+            cancelled_before_scheduled_start: now === null ? null : now < scheduled});
+          captureClips.delete(s);
+        }
+        try { s.stop(); } catch (_) {}
+      }
       app.sources = [];
       app.lipClips = [];
       app.nextTime = 0;
@@ -476,6 +792,7 @@
       if (closed || ev.currentTarget !== app.ws) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      if (capture && msg.t !== 'ready') capture.server(msg);
       if (app.phase === 'disconnecting' && msg.t !== 'ended') return;
       switch (msg.t) {
         case 'ended':
@@ -483,11 +800,12 @@
           break;
         case 'ready':
           if (app.readyWait) {
-            if (msg.endpoint_policy !== app.endpointPolicy) {
+            if (msg.endpoint_policy !== app.endpointPolicy || (capture && !capture.ready(msg))) {
               app.readyWait(false);
               return;
             }
             app.readyWait(true);
+            refreshCapture();
           }
           app.conversationId = msg.conversation_id || app.conversationId;
           setPhase('listening');
@@ -534,7 +852,7 @@
           break;
         case 'error':
           if (msg.code === 'endpoint') {
-            finishHangup(msg.msg || '在线话轮失败，已挂断');
+            finishHangup(msg.msg || '在线话轮失败，已挂断', 'endpoint_error');
             break;
           }
           if (['busy', 'start'].includes(msg.code)) setPhase('error');
@@ -958,6 +1276,7 @@
     el.hangup.addEventListener('click', hangUp);
     el.mute.addEventListener('click', () => {
       app.muted = !app.muted;
+      if (capture?.build) capture.event('mute_toggle', {muted: app.muted});
       el.mute.setAttribute('aria-pressed', String(app.muted));
       el.mute.textContent = app.muted ? '取消静音' : '静音';
     });
@@ -1011,7 +1330,11 @@
     voiceDialog.addEventListener('close', () => voiceSample.pause());
     el.exitText.addEventListener('click', () => exit('text'));
 
-    const beforeUnload = () => {
+    const beforeUnload = (ev) => {
+      if (capture?.samples && (!capture.exported || annotationDirty)) {
+        ev.preventDefault(); ev.returnValue = '';
+        return;
+      }
       if (app.ws && app.ws.readyState === WebSocket.OPEN) app.ws.send(JSON.stringify({ t: 'hangup' }));
     };
     window.addEventListener('beforeunload', beforeUnload);
@@ -1039,10 +1362,14 @@
     return {
       start: startCall,
       end: hangUp,
+      canLeave,
       destroy() {
         if (closed) return;
         closed = true;
-        endCall();
+        endCall(true, "component_closed");
+        clearListening();
+        capture?.dispose();
+        capture = null;
         stopBlink();
         stopMouthLoop();
         stopMicroLoop();

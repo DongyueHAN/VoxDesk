@@ -18,7 +18,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
+from pathlib import Path
+from urllib.parse import urlsplit
 import threading
 
 import call_session
@@ -34,6 +38,33 @@ ALLOWED_ORIGINS = frozenset(
 )
 
 _call_lock = threading.Lock()
+
+
+def _capture_build():
+    # Fingerprint the actual capture, endpoint and protocol sources. Works without .git.
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for name in ("call_ws.py", "call_session.py", "call_endpoint.py", "auto_turn.py",
+                 "turn_policy.py", "turn_scorer.py", "providers.py",
+                 "static/call.js", "static/call-capture.js", "static/turn-worklet.js",
+                 "static/turn-resampler.js"):
+        digest.update(name.encode())
+        digest.update((root / name).read_bytes().replace(b"\r\n", b"\n"))
+    return digest.hexdigest()
+
+
+
+def _local_capture_peer(conn):
+    """Allow local test telemetry only, even on an explicitly LAN-bound server."""
+    try:
+        origin = conn.request.headers.get("Origin")
+        if origin and urlsplit(origin).hostname not in {"localhost", "127.0.0.1", "::1"}:
+            return False
+        peer = ipaddress.ip_address(conn.remote_address[0])
+        return bool(peer.is_loopback or getattr(peer, "ipv4_mapped", None)
+                    and peer.ipv4_mapped.is_loopback)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
 
 
 def start(app, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, origins=None):
@@ -138,9 +169,15 @@ def _open(conn, app, send) -> call_session.CallSession | None:
         send({"t": "error", "code": "start", "msg": "未知通话端点策略"})
         conn.close()
         return None
+    capture_requested = message.get("capture_feedback") is True
+    if capture_requested and not _local_capture_peer(conn):
+        send({"t": "error", "code": "start", "msg": "组内采集只支持本机连接"})
+        conn.close()
+        return None
     try:
+        capture = _capture_build() if capture_requested else None
         session = call_session.CallSession(app, send, mode=mode, conversation_id=conversation_id,
-                                           endpoint_policy=policy)
+                                           endpoint_policy=policy, capture_build=capture)
         session.start()
     except Exception as exc:  # noqa: BLE001 - 模型加载失败要能看见原因
         print(f"[call] start failed {type(exc).__name__}: {str(exc)[:200]}", flush=True)

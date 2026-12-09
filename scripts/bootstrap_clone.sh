@@ -14,7 +14,7 @@ ASR_DIR=audio/models/sherpa-onnx-streaming-paraformer-bilingual-zh-en
 VAD=audio/models/silero_vad.onnx
 HF_REPO=mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit
 ASR_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2
-VAD_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
+VAD_URL=https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx
 
 # 网络自适应：hf-mirror 的大文件走 xet CDN、github 直连在部分网络不可达。
 # 探测本机常见代理端口；探到就只给下载步骤挂代理（不改全局 git/系统配置）。
@@ -75,7 +75,7 @@ if [ ! -f "$MODEL/model.safetensors" ]; then
 fi
 
 # 4) ASR / VAD 模型（gitignore 不入库）。默认 hf-mirror（国内可达），
-#    失败再回落 sherpa-onnx 官方 release（github 直连或被墙时用代理）。
+#    ASR 回落 sherpa-onnx release，VAD 回落 Silero v5.1.2（github 直连或被墙时用代理）。
 ASR_HF=https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/main
 VAD_HF=https://hf-mirror.com/onnx-community/silero-vad/resolve/main/onnx/model.onnx
 if [ ! -d "$ASR_DIR" ]; then

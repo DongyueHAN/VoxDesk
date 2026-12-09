@@ -92,7 +92,8 @@ def _handle(conn, app, allowed_origins) -> None:  # noqa: ANN001
                 continue
             kind = message.get("t")
             if kind == "audio":
-                session.feed(_b64(message.get("pcm")))
+                session.feed(_b64(message.get("pcm")), sequence=message.get("seq"),
+                             sent_ms=message.get("sent_ms"))
             elif kind == "barge":
                 session.barge(message.get("played_ms"))
             elif kind == "mode":
@@ -132,8 +133,14 @@ def _open(conn, app, send) -> call_session.CallSession | None:
 
     mode = message.get("mode") or "general"
     conversation_id = message.get("conversation_id") or ""
-    session = call_session.CallSession(app, send, mode=mode, conversation_id=conversation_id)
+    policy = message.get("endpoint_policy", "segmenter")
+    if policy not in call_session.POLICIES:
+        send({"t": "error", "code": "start", "msg": "未知通话端点策略"})
+        conn.close()
+        return None
     try:
+        session = call_session.CallSession(app, send, mode=mode, conversation_id=conversation_id,
+                                           endpoint_policy=policy)
         session.start()
     except Exception as exc:  # noqa: BLE001 - 模型加载失败要能看见原因
         print(f"[call] start failed {type(exc).__name__}: {str(exc)[:200]}", flush=True)

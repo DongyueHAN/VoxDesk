@@ -64,6 +64,11 @@
     </div>
     <div class="topright">
       <span class="timer" id="timer">00:00</span>
+      <select id="endpointPolicy" class="back" aria-label="通话话轮判断策略">
+        <option value="segmenter">原版断句</option>
+        <option value="fixed1376">固定 1376ms · 耳机</option>
+        <option value="frozenB">冻结 B · 耳机</option>
+      </select>
       <button id="toggleCaptions" class="back" type="button" aria-expanded="true" aria-controls="callCaptions">字幕</button>
       <button id="voiceSettings" class="back" type="button">音色</button>
     </div>
@@ -169,6 +174,7 @@
       stateWord: $('stateWord'),
       stateHint: $('stateHint'),
       timer: $('timer'),
+      endpointPolicy: $('endpointPolicy'),
       modes: $('modes'),
       modeBtns: Array.from(root.querySelectorAll('.mode')),
       userText: $('userText'),
@@ -185,6 +191,7 @@
 
     const app = {
       ws: null, ctx: null, mic: null, proc: null, playGain: null,
+      endpointPolicy: 'segmenter', endpointSeq: 0, endpointClock: null, readyWait: null,
       sources: [], nextTime: 0, segStart: 0,
       phase: 'idle',
       mode: 'companion',
@@ -209,6 +216,10 @@
 
     async function startCall() {
       if (closed || (app.phase !== 'idle' && app.phase !== 'error')) return;
+      app.endpointPolicy = el.endpointPolicy.value;
+      el.endpointPolicy.disabled = true;
+      app.endpointSeq = 0;
+      app.endpointClock = null;
       setPhase('connecting');
       el.hangup.disabled = false;
       app.bargeCount = 0;
@@ -247,7 +258,19 @@
           setTimeout(() => reject(new Error('ws timeout')), 4000);
         });
         if (app.ctx !== ctx) return;
-        app.ws.send(JSON.stringify({ t: 'start', mode: app.mode }));
+        const online = app.endpointPolicy !== 'segmenter';
+        if (online) {
+          const ready = await new Promise(resolve => {
+            const socket = app.ws;
+            const timer = setTimeout(() => resolve(false), 45000);
+            app.readyWait = ok => { clearTimeout(timer); app.readyWait = null; resolve(ok); };
+            socket.send(JSON.stringify({ t: 'start', mode: app.mode, endpoint_policy: app.endpointPolicy }));
+          });
+          if (app.ctx !== ctx) return;
+          if (!ready) throw new Error('未能启用所选耳机话轮策略');
+        } else {
+          app.ws.send(JSON.stringify({ t: 'start', mode: app.mode }));
+        }
 
         await openMic(ctx);
         if (app.ctx !== ctx) return;
@@ -263,11 +286,14 @@
     }
 
     function releaseAudio() {
+      if (app.readyWait) app.readyWait(false);
+      el.endpointPolicy.disabled = false;
       clearInterval(app.timerId);
       app.timerId = 0;
       stopSources();
       stopMouthLoop();
-      if (app.proc) { try { app.proc.disconnect(); } catch (_) {} app.proc.onaudioprocess = null; app.proc = null; }
+      if (app.proc) { try { app.proc.disconnect(); } catch (_) {} if (app.proc.port) { app.proc.port.onmessage = null; app.proc.port.close(); }
+        else app.proc.onaudioprocess = null; app.proc = null; }
       if (app.mic) { app.mic.getTracks().forEach((t) => t.stop()); app.mic = null; }
       if (app.ctx) { try { app.ctx.close(); } catch (_) {} app.ctx = null; }
     }
@@ -331,6 +357,12 @@
     /* ------------------------------------------------ 麦克风 */
 
     async function openMic(ctx) {
+      const online = app.endpointPolicy !== 'segmenter';
+      if (online) {
+        if (!ctx.audioWorklet) throw new Error('耳机策略需要支持 AudioWorklet 的 localhost 或 HTTPS 页面');
+        await ctx.audioWorklet.addModule('/turn-worklet.js');
+        if (app.ctx !== ctx) return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
@@ -340,13 +372,34 @@
       }
       app.mic = stream;
       const src = ctx.createMediaStreamSource(stream);
-      app.proc = app.ctx.createScriptProcessor(FRAME, 1, 1);
+      app.proc = online ? new AudioWorkletNode(ctx, 'turn-capture') : ctx.createScriptProcessor(FRAME, 1, 1);
       const sink = app.ctx.createGain();
       sink.gain.value = CAPTURE_OFF;   // 必须接到 destination，否则某些浏览器不回调
       src.connect(app.proc);
       app.proc.connect(sink);
       sink.connect(app.ctx.destination);
-      app.proc.onaudioprocess = onAudio;
+      if (online) app.proc.port.onmessage = ev => onOnlineFrame(ctx, ev.data);
+      else app.proc.onaudioprocess = onAudio;
+    }
+
+    function onOnlineFrame(ctx, data) {
+      if (closed || app.ctx !== ctx || !app.ws || app.ws.readyState !== WebSocket.OPEN) return;
+      if (app.ws.bufferedAmount > 16 * 1024) {
+        endCall();
+        setPhase('error');
+        setNote('上行音频积压，已结束本次通话，请重试。');
+        return;
+      }
+      const pcm = new Int16Array(data.pcm);
+      const seq = ++app.endpointSeq;
+      if (app.endpointClock === null) app.endpointClock = data.endContextTime - 0.032;
+      // Retain O(1) capture framing and reflect delayed worklet delivery in the send clock.
+      const sentMs = Math.max(seq * 32, (ctx.currentTime - app.endpointClock) * 1000);
+      if (app.muted) pcm.fill(0);
+      let energy = 0;
+      for (const value of pcm) energy += (value / 32768) ** 2;
+      paintLevel(Math.sqrt(energy / pcm.length));
+      app.ws.send(JSON.stringify({ t: 'audio', pcm: b64FromInt16(pcm), seq, sent_ms: sentMs }));
     }
 
     function onAudio(ev) {
@@ -429,14 +482,26 @@
           finishHangup();
           break;
         case 'ready':
+          if (app.readyWait) {
+            if (msg.endpoint_policy !== app.endpointPolicy) {
+              app.readyWait(false);
+              return;
+            }
+            app.readyWait(true);
+          }
           app.conversationId = msg.conversation_id || app.conversationId;
           setPhase('listening');
           setNote('接通了。说完一句，我接话。');
           break;
         case 'state':
+          if (app.phase === 'error') return;
           if (performance.now() < app.holdUntil) return;  // "已打断"还在闪，别被 listening 顶掉
           if (msg.v === 'thinking' || msg.v === 'listening') app.dropAudio = false;
           setPhase(msg.v);
+          break;
+        case 'partial':
+          el.userText.textContent = msg.text || '—';
+          hideEmptyHint();
           break;
         case 'asr':
           el.userText.textContent = msg.text || '（没听清）';
@@ -468,7 +533,11 @@
           refreshStats(msg);
           break;
         case 'error':
-          if (msg.code === 'busy') setPhase('error');
+          if (msg.code === 'endpoint') {
+            finishHangup(msg.msg || '在线话轮失败，已挂断');
+            break;
+          }
+          if (['busy', 'start'].includes(msg.code)) setPhase('error');
           setNote(msg.msg || '出错了');
           el.hangup.disabled = false;   // 错误态也要能退出
           break;

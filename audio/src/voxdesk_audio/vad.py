@@ -37,6 +37,7 @@ class SileroVAD:
         model_path: str | Path = DEFAULT_MODEL_PATH,
         sample_rate: int = 16000,
         providers: list[str] | None = None,
+        num_threads: int | None = None,
     ) -> None:
         path = Path(model_path)
         if not path.exists():
@@ -47,8 +48,12 @@ class SileroVAD:
             )
         self.model_path = path
         self.sample_rate = sample_rate
+        options = None
+        if num_threads is not None:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = options.inter_op_num_threads = num_threads
         self.session = ort.InferenceSession(
-            str(path), providers=providers or ["CPUExecutionProvider"]
+            str(path), sess_options=options, providers=providers or ["CPUExecutionProvider"]
         )
         self._names = {i.name for i in self.session.get_inputs()}
         self._state = np.zeros(STATE_SHAPE, dtype=np.float32)

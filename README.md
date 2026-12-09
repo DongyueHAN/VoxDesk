@@ -33,6 +33,24 @@
 
 Windows 11 + PowerShell：仓根 `.\start.ps1`。
 
+### 陪伴通话：耳机话轮策略
+
+在本机网页进入「陪伴」，接通前选「原版断句」「固定 1376ms · 耳机」或「冻结 B · 耳机」。
+原版是默认；后两种先戴耳机测试，沿用通话的打断和播放逻辑，只替换输入端什么时候提交。
+在线策略使用现有流式 Paraformer 和 Silero VAD，不能用录音完成后的整段转写替代动作文本。
+挂断后才能切换策略。不要将此本地通话 WebSocket 直接暴露到公网。
+
+冻结 B 复用原始 Smart Turn v3.2 CPU 模型（非 SmoothConv 版）。
+评分环境用独立 Python 3.11 安装 `requirements-auto-turn.txt`：
+设置 `VOXDESK_TURN_PYTHON` 为该环境的 Python 路径；把原模型放到
+`audio/models/smart-turn-v3.2-cpu.onnx`，也可用 `VOXDESK_TURN_MODEL` 指向现有文件。
+原模型 SHA‑256 为 `2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f`。
+固定 1376ms 不需要评分环境。两种在线模式需要支持 AudioWorklet 的本地页面。
+
+验证命令：`python -m unittest discover -s tests -p "test_call_endpoint.py" -v`。
+真耳机联调时重点检查：停顿续说、播报中插话首字、两轮不串话，以及挂断不提交剩余音频。
+这次接入不改变模型、阈值、打断策略或原版默认值。
+
 ### macOS 清亮通话版
 
 - 安装项目依赖后，通过 `VOXDESK_APP_PYTHON` 指向项目的 Python 环境。

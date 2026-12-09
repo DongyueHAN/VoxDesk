@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 
 import paths
+from call_endpoint import CallEndpoint, POLICIES
 
 paths.install_sys_path()
 
@@ -83,8 +84,15 @@ class CallSession:
         mode: str = "general",
         conversation_id: str = "",
         use_vad: bool = True,
+        endpoint_policy: str = "segmenter",
         vad=None,
     ) -> None:
+        if endpoint_policy not in POLICIES:
+            raise ValueError("未知通话端点策略")
+        self._endpoint_policy = endpoint_policy
+        self._endpoint = None
+        self._endpoint_failed = threading.Event()
+        self._endpoint_lock = threading.RLock()
         self._app = app
         self._send = send
         self._mode = mode if mode in ("general", "companion") else "general"
@@ -99,7 +107,12 @@ class CallSession:
         if vad is not None:
             self._vad = vad
         elif use_vad:
-            self._vad = SileroVAD(paths.VAD_MODEL)
+            # Online input already has its own VAD and recognizer. Keep this
+            # independent barge-in monitor from competing via another ORT pool.
+            if endpoint_policy == "segmenter":
+                self._vad = SileroVAD(paths.VAD_MODEL)
+            else:
+                self._vad = SileroVAD(paths.VAD_MODEL, num_threads=1)
         else:
             self._vad = None
         self._seg = Segmenter()
@@ -109,7 +122,7 @@ class CallSession:
         self._samples_seen = 0
         self._frame_ms = 0
 
-        self._in_q: queue.Queue = queue.Queue()
+        self._in_q: queue.Queue = queue.Queue(maxsize=8 if endpoint_policy != "segmenter" else 0)
         self._turn_q: queue.Queue = queue.Queue(maxsize=1)
 
         self._barge_ms = 0
@@ -131,8 +144,16 @@ class CallSession:
     # ------------------------------------------------------------------ 生命周期
 
     def start(self) -> None:
+        if self._endpoint_policy != "segmenter":
+            manager = getattr(self._app, "turns", None)
+            if manager is None:
+                raise ValueError("未配置在线话轮")
+            self._endpoint = CallEndpoint(manager, self._endpoint_policy,
+                                          self._submit_online, self._partial_online)
+            self._endpoint.start()
         self._send(
-            {"t": "ready", "sr": SR, "mode": self._mode, "conversation_id": self._conversation_id}
+            {"t": "ready", "sr": SR, "mode": self._mode, "conversation_id": self._conversation_id,
+             "endpoint_policy": self._endpoint_policy}
         )
         self._set_state("listening")
         self._audio_thread.start()
@@ -144,7 +165,13 @@ class CallSession:
             return
         self._closed = True
         self._abort.set()
-        self._in_q.put(None)
+        try:
+            self._in_q.put_nowait(None)
+        except queue.Full:
+            pass
+        with self._endpoint_lock:
+            if self._endpoint is not None:
+                self._endpoint.cancel()
         try:
             self._turn_q.put_nowait(None)
         except queue.Full:
@@ -156,14 +183,21 @@ class CallSession:
 
     # ------------------------------------------------------------------ 外部输入
 
-    def feed(self, pcm16: bytes) -> None:
+    def feed(self, pcm16: bytes, *, sequence=None, sent_ms=None) -> None:
         """收一块客户端 16k PCM16（长度任意，内部按 20ms 重组由 VAD 决定）。"""
         if self._closed:
             return
         if (time.perf_counter() - self._started_at) > MAX_CALL_SECONDS:
             self._send({"t": "error", "code": "timeout", "msg": "通话超过 10 分钟"})
-            self._closed = True
-            self._in_q.put(None)
+            self.close()
+            return
+        if self._endpoint is not None:
+            if self._endpoint_failed.is_set():
+                return
+            try:
+                self._in_q.put_nowait((pcm16, sequence, sent_ms, time.perf_counter()))
+            except queue.Full:
+                self._fail_endpoint("overload_call_queue")
             return
         data = bytes(pcm16)
         if len(data) % 2:
@@ -190,6 +224,9 @@ class CallSession:
         切换时立刻停播并中止当前轮，语义与"用户打断"一致（reason="mode"）。
         """
         wanted = mode if mode in ("general", "companion") else "general"
+        if self._endpoint is not None and wanted != self._mode:
+            self._send({"t": "error", "code": "endpoint_mode", "msg": "请先挂断再切换人格"})
+            return
 
         if not self._closed and wanted != self._mode:
             self._mode = wanted
@@ -229,7 +266,38 @@ class CallSession:
 
     # ------------------------------------------------------------------ 音频线程
 
+    def _fail_endpoint(self, reason):
+        with self._endpoint_lock:
+            if self._endpoint_failed.is_set():
+                return
+            self._endpoint_failed.set()
+            self._endpoint.cancel()
+            self._send({"t": "error", "code": "endpoint", "msg": "在线话轮已停止，请挂断后重试",
+                        "detail": reason})
+
+    def _partial_online(self, state):
+        if not self._closed:
+            self._send({"t": "partial", "text": state["partial"], "turn_id": state["turn_id"]})
+
+    def _submit_online(self, action):
+        if self._closed:
+            return
+        self._send({"t": "asr", "text": action["text"], "turn_id": action["turn_id"],
+                    "endpoint_policy": self._endpoint_policy, "reason": action["reason"],
+                    "audio_cutoff_ms": action["call_audio_cutoff_ms"],
+                    "turn_audio_cutoff_ms": action["audio_cutoff_ms"],
+                    "decision_elapsed_ms": action["decision_elapsed_ms"],
+                    "silence_ms": action["silence_ms"], "scores": action["scores"]})
+        try:
+            self._turn_q.put_nowait(action["text"])
+        except queue.Full:
+            self._send({"t": "error", "code": "reply_backlog", "turn_id": action["turn_id"],
+                        "msg": "上一轮回复尚未结束，这一轮未发送，请重说"})
+
     def _audio_loop(self) -> None:
+        if self._endpoint is not None:
+            self._online_audio_loop()
+            return
         pending = np.zeros(0, dtype=np.float32)
         while not self._closed:
             item = self._in_q.get()
@@ -244,6 +312,30 @@ class CallSession:
                 except Exception as exc:  # noqa: BLE001 - 单帧失败不该杀整通电话
                     _log("block error", type(exc).__name__, str(exc)[:120])
                     self._send({"t": "error", "code": "audio", "msg": "音频处理失败"})
+
+    def _online_audio_loop(self):
+        while not self._closed and not self._endpoint_failed.is_set():
+            try:
+                packet = self._in_q.get(timeout=.032)
+            except queue.Empty:
+                packet = ()
+            if packet is None:
+                return
+            with self._endpoint_lock:
+                if self._closed or self._endpoint_failed.is_set():
+                    return
+                try:
+                    if packet:
+                        raw, sequence, sent_ms, arrival = packet
+                        if len(raw) == VAD_FRAME * 2:
+                            block = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                            # Keep the existing playback interruption detector independent.
+                            self._process_block(block)
+                        self._endpoint.feed(raw, sequence, sent_ms, arrival)
+                    else:
+                        self._endpoint.poll()
+                except Exception as exc:
+                    self._fail_endpoint(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
 
     def _process_block(self, block: np.ndarray) -> None:
         prob = self._vad.prob(block) if self._vad is not None else 0.0
@@ -271,6 +363,8 @@ class CallSession:
             self._barge_frames.clear()
             self._barge_ms = 0
 
+        if self._endpoint is not None:
+            return
         for probability, frame_ms in frames:
             for seg in self._seg.push(probability, frame_ms):
                 self._on_segment(seg)
@@ -300,6 +394,9 @@ class CallSession:
         )
         if len(text) < MIN_SENTENCE_CHARS:
             return
+        self._enqueue_text(text)
+
+    def _enqueue_text(self, text):
         # 打断进行中的那轮：新句子排进去，dialog 线程处理完被中止的轮就会接上
         if self._turn_q.full():
             try:

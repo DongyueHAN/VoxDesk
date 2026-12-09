@@ -107,13 +107,13 @@ class Turn:
             self._close("cancelled")
             return self.snapshot()
 
-    def feed(self, raw, sequence, sent_ms):
+    def feed(self, raw, sequence, sent_ms, *, include_events=True):
         count = len(raw) // 1024
         if not 1 <= count <= 8 or len(raw) % 1024 or not math.isfinite(sent_ms):
             raise TurnError("需要 1–8 个 512 点 PCM16 帧及有效发送时钟", 400)
         with self.condition:
             if self.phase != "listening":
-                return self.snapshot()
+                return self.snapshot(include_events=include_events)
             if sequence != self.received + 1:
                 self._close("failed", "audio_sequence_gap_or_duplicate")
                 raise TurnError("音频帧序号不连续", 400)
@@ -129,21 +129,21 @@ class Turn:
             self.received += count
             if len(self.queue) + count > 8:
                 self._close("failed", "overload_queue_full")
-                return self.snapshot()
+                return self.snapshot(include_events=include_events)
             # Enqueue the entire transport burst before the consumer observes it.
             for i in range(count):
                 index = sequence+i
                 self.queue.append((index, raw[i*1024:(i+1)*1024], now))
             self.condition.notify_all()
-            return self.snapshot()
+            return self.snapshot(include_events=include_events)
 
-    def snapshot(self):
+    def snapshot(self, *, include_events=True):
         with self.condition:
             return dict(turn_id=self.id, version=VERSION, policy=self.kind, phase=self.phase,
                         partial=self.policy.text, first=copy.deepcopy(self.policy.first), error=self.error,
                         audio_ms=self.processed*32, received_frames=self.received,
                         unprocessed_frames=self.received-self.processed, claimed=self.claimed,
-                        events=copy.deepcopy(self.events), capture_mode=self.capture_mode,
+                        events=copy.deepcopy(self.events) if include_events else [], capture_mode=self.capture_mode,
                         speech_started=copy.deepcopy(self.speech_started),
                         playback_ref=copy.deepcopy(self.playback_ref), events_dropped=self.events_dropped)
 
@@ -284,7 +284,7 @@ class TurnManager:
         self.scorer = None
         self.turns = {}
 
-    def start(self, kind, capture_mode="single", playback_ref=None):
+    def start(self, kind, capture_mode="single", playback_ref=None, *, vad_instance=None):
         if kind not in ("fixed1376", "frozenB"):
             raise TurnError("未知自动话轮策略", 400)
         if capture_mode not in ("single", "headphone"):
@@ -307,9 +307,11 @@ class TurnManager:
                 if self.scorer_factory is None:
                     raise TurnError("未配置动态话轮检测评分器", 503)
                 self.scorer = self.scorer_factory()
-            if self.vad_factory is None:
+            if vad_instance is None and self.vad_factory is None:
                 raise TurnError("未配置自动话轮 VAD", 503)
-            vad = self.vad_factory()
+            # A continuous call can reuse its own loaded VAD after the prior
+            # worker has stopped. Rewarm/reset below; no hidden state survives.
+            vad = vad_instance if vad_instance is not None else self.vad_factory()
             for _ in range(3):
                 vad.prob(np.zeros(512,np.float32))
             vad.reset()

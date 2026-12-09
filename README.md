@@ -50,7 +50,7 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 | 10 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
 | 11 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
 | 12 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
-| 13 | [docs/tickets.md](docs/tickets.md) | 票板：M1（A/B/C/S）与 M2（D/F）均已完成 + 阻塞边、碰撞面、已知偏差 |
+| 13 | [docs/tickets.md](docs/tickets.md) | 票板：M1（A/B/C/S）与 M2（D/F）已交付；M2 范围重开讨论中 |
 | 14 | [CHANGELOG.md](CHANGELOG.md) | 唯一变更记录（统一 v 版本线；历史 w 线与旧文档 v 线随文件保留） |
 
 > 治理硬规定与文档取舍原则见 [AGENTS.md](AGENTS.md)；术语 / ADR 消费规则见 [docs/agents/domain.md](docs/agents/domain.md)；票板与脚手架分工见 [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)。

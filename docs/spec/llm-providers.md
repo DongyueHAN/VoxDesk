@@ -44,4 +44,4 @@
 
 ## Out of scope
 
-密钥管理界面（v2 由 [deployment-demo.md](deployment-demo.md) 接管）、流式输出、跨厂商工具调用对齐、自动故障转移、金额估算。
+密钥管理界面（**无人接管**：deployment-demo 只交付 BYOK 单次输入；缺口登记见 [tickets](../tickets.md) 后续候选「用户配置模块」）、流式输出、跨厂商工具调用对齐、自动故障转移、金额估算。

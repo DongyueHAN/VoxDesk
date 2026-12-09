@@ -4,7 +4,7 @@
 
 M1 后端能力齐全，但部署面为零：服务没有鉴权、没有限流、没有 token 预算，用户自带 key（BYOK）没有入口。把链接发给别人演示时，只能靠"地址不外传"这种弱边界；一旦分享出去，任何拿到地址的人都能消耗部署者的 API 额度。
 
-同时，`docs/spec/llm-providers.md` 把「密钥管理界面」列为 v1 Out of scope，本 spec 接管该范围。
+`docs/spec/llm-providers.md` 的「密钥管理界面」仍为 Out of scope：本 spec 只提供 BYOK 单次输入，**不接管**密钥管理；缺口见 [tickets](../tickets.md) 后续候选「用户配置模块」。
 
 ## 方案
 

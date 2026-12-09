@@ -33,7 +33,7 @@
 ## 指针
 
 - **术语**：根 `GLOSSARY.md` 是唯一术语表；消费规则见 `docs/agents/domain.md`。
-- **ADR**：`docs/adr/` 是唯一活线（0001–0008，续号 0009）；ID 永不复用；推翻生效 ADR → 新开 ADR 取代，不改写旧结论。
+- **ADR**：`docs/adr/` 是唯一活线（0001–0009，续号 0010）；ID 永不复用；推翻生效 ADR → 新开 ADR 取代，不改写旧结论。
 - **票板**：`docs/tickets.md`；`.scratch/` 仅本地脚手架（gitignored），分工见 `docs/agents/domain.md`。
 - **变更记录**：根 `CHANGELOG.md` 是唯一版本流水（版本线治理见 ADR-0005）。规范/代码改动都在根 CHANGELOG 顶部追加条目 → 显式 `git add` → 提交；发布点打 annotated tag（MINOR 及以上强制，PATCH 建议打）。
 - **提交格式**（全仓）：`<type>(<scope>): 中文摘要 [vX.Y.Z] @ ISO8601`（Asia/Shanghai）；一次 commit 只做一件事；禁止 `git add -A` / `git add .`。

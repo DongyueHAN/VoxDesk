@@ -25,7 +25,7 @@
 
 ## 边界与承诺
 
-- **隐私**：音频全程不出本机；文字与搜索 query 发云端模型；不存音频。
+- **隐私**：音频默认不出本机、不存音频；仅显式 opt-in 例外（音色注册/云语音档/电话形态，逐次告知，见 ADR-0009）；文字与搜索 query 发云端模型；知识原件云解析须独立 opt-in。
 - **非目标**：唤醒词常驻（作为唯一入口）、多渠道接入、多 Agent 编排、沙箱隔离、设备生态 / 智能家居。
 - 当前阶段的规范与票板见下方文档地图；**现状以代码为唯一事实依据**，文档不复制现状。
 
@@ -46,13 +46,14 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 | 6 | [docs/adr/0006-demo-mode-defaults-and-byok-passthrough.md](docs/adr/0006-demo-mode-defaults-and-byok-passthrough.md) | 部署决策：受控演示默认值与 BYOK 透传形态 |
 | 7 | [docs/adr/0007-borrow-openviking-paradigm-single-file.md](docs/adr/0007-borrow-openviking-paradigm-single-file.md) | 数据架构：借 OpenViking 范式自实现，单文件载体 |
 | 8 | [docs/adr/0008-data-carrier-single-file-typed-projections.md](docs/adr/0008-data-carrier-single-file-typed-projections.md) | 数据载体：单文件 + 类型化投影 + 资产清单 |
-| 9 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
-| 10 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
-| 11 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
-| 12 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
-| 13 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
-| 14 | [docs/tickets.md](docs/tickets.md) | 票板：M1/M2 已交付（M2 范围重开讨论中）；已知偏差、未验证项、后续候选 |
-| 15 | [CHANGELOG.md](CHANGELOG.md) | 唯一变更记录（版本线治理见 ADR-0005） |
+| 9 | [docs/adr/0009-audio-leave-machine-explicit-opt-in.md](docs/adr/0009-audio-leave-machine-explicit-opt-in.md) | 隐私决策：音频默认不出机，显式 opt-in 例外 |
+| 10 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
+| 11 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
+| 12 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
+| 13 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
+| 14 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
+| 15 | [docs/tickets.md](docs/tickets.md) | 票板：M1/M2 已交付（M2 范围重开讨论中）；已知偏差、未验证项、后续候选 |
+| 16 | [CHANGELOG.md](CHANGELOG.md) | 唯一变更记录（版本线治理见 ADR-0005） |
 
 > 治理硬规定与文档取舍原则见 [AGENTS.md](AGENTS.md)；术语 / ADR 消费规则与票板 / 脚手架分工见 [docs/agents/domain.md](docs/agents/domain.md)。
 

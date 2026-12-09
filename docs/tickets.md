@@ -177,4 +177,4 @@ M2 收尾修复（代码评审双轴）：`62a69fd` BYOK 请求内所有模型�
 
 ### 后续候选（M1/M2 之外，未开票）
 
-候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重、TTS/技能/recall 配置 UI、部署配额持久化、审计保留期可配/多进程安全、其他厂商 BYOK（待条款核实）、公网生产形态（账号/备案/内容审查）、部署编排/容器化。
+候选确认 UI（猜出的属性供用户确认）、TTS/Recall 路由自动落地、`promote.py`/`server.prepare` 大函数拆分、`RecallToolExecutor`/`SkillsToolExecutor` 合并、`make_engine` 参数收敛、隐式规则按 facet 归一化去重、TTS/技能/recall 配置 UI、部署配额持久化、审计保留期可配/多进程安全、其他厂商 BYOK（待条款核实）、公网生产形态（账号/备案/内容审查）、部署编排/容器化、**用户配置模块完整 spec**（密钥管理/云账号登录/音色与模型选择 UI——现状：key 走 `.env`、演示口令走 `data/deploy.json`、TTS 配置走 `data/tts_config.json`，无面向用户的配置界面；云账号登录与云音色注册适配本轮明确不实现，2026-12-09 Q16 裁决）。

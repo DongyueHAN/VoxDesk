@@ -1,6 +1,6 @@
 # Spec：GPT-SoVITS 后端与 TTS 生命周期
 
-## 问题
+## 问题（立项时点；现状以代码为唯一事实依据）
 
 音色只有内置的 SAPI 与 Piper 两种。目标是把音色换成 GPT-SoVITS v5（`D:\Models\GPT-SoVITS-v5-20261006`），同时不破坏现有的引擎接口——调用方一行都不用改。
 

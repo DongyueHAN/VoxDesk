@@ -28,13 +28,13 @@
 
 ## 文档地图
 
-见 `README.md` 的「文档地图（阅读顺序）」节：GLOSSARY → `docs/adr/` → `docs/spec/` → `docs/design/` → `docs/tickets.md` → `CHANGELOG.md`（唯一变更记录）。
+见 `README.md` 的「文档地图（阅读顺序）」节；阅读顺序以 README 为权威。
 
 ## 指针
 
 - **术语**：根 `GLOSSARY.md` 是唯一术语表；消费规则见 `docs/agents/domain.md`。
 - **ADR**：`docs/adr/` 是唯一活线（0001–0007，续号 0008）；ID 永不复用；推翻生效 ADR → 新开 ADR 取代，不改写旧结论。
-- **票板**：`docs/tickets.md`；`.scratch/` 仅本地脚手架（gitignored），见 `docs/agents/issue-tracker.md`。
-- **变更记录**：根 `CHANGELOG.md` 是唯一版本流水（统一 `vX.Y.Z` 线，v3.3.0 起续号，见 ADR-0005）。规范/代码改动都在根 CHANGELOG 顶部追加条目 → 显式 `git add` → 提交；发布点打 annotated tag（MINOR 及以上强制，PATCH 建议打）。
+- **票板**：`docs/tickets.md`；`.scratch/` 仅本地脚手架（gitignored），分工见 `docs/agents/domain.md`。
+- **变更记录**：根 `CHANGELOG.md` 是唯一版本流水（版本线治理见 ADR-0005）。规范/代码改动都在根 CHANGELOG 顶部追加条目 → 显式 `git add` → 提交；发布点打 annotated tag（MINOR 及以上强制，PATCH 建议打）。
 - **提交格式**（全仓）：`<type>(<scope>): 中文摘要 [vX.Y.Z] @ ISO8601`（Asia/Shanghai）；一次 commit 只做一件事；禁止 `git add -A` / `git add .`。
-- **历史版本线**：`w0.x`（VoxDesk-Web 应用线）与 `v0.x–v2.x`（合并前旧文档仓线）已冻结；历史条目随根 CHANGELOG 保留且永不改写；`docs/CHANGELOG.md` 已退役删除（ADR-0005）。
+- **历史版本线**：已冻结（见 ADR-0005）；历史条目随根 CHANGELOG 保留且永不改写。

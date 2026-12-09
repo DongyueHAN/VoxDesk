@@ -4,6 +4,25 @@
 版本线统一为 `vX.Y.Z`（v3.3.0 起续号）；历史线已冻结：`w0.1–w0.9` 为 VoxDesk-Web 应用线，`v0.1.0–v2.4.3` 为合并前旧文档仓规范线（仅存 git 历史/tag）。
 历史条目永不改写；2026-12-08 一次性删除重复/失效条目作为该规则的具名例外（ADR-0005）。
 
+## [v3.4.7] - 2026-12-09T18:55+08:00
+
+**文档收缩 + 合并（PATCH）**：Q20 批B（称重审计，开发者批准）；无代码改动；规定 0 原文未动。
+
+### Changed
+
+- GLOSSARY：8 词条（Implicit Signal / Template / 受控演示 / 演示口令 / 免费额度 / BYOK / 审计 / 差距优先）去数值与实现细节，留词义 + Avoid + 指针；数值权威归 ADR-0004/0006，契约归 spec。
+- user-signals：删被代码证伪的现状段与按钮表「现状」列；分类器边界、候选晋升、显式/隐式阈值分工指针化 ADR-0002/0004。
+- conditioning / llm-providers / tts-gsv：问题节标「立项时点」；conditioning Recall 时间字段指回 ADR-0003；llm-providers usage 显示规则指回 user-signals。
+- deployment-demo：数值默认 / fail-fast / 日界 / 审计白名单 / BYOK 合规理由以 ADR-0006 为唯一权威，默认值表指针化；状态面板删现状句。
+- tickets：删票面详情、各线详情与碰撞面（过程沉积，git 可追溯）；里程碑验收指针化 spec；已知偏差去重（额度口径 / BYOK 驻留 / 内存态 / 失败策略归 ADR-0006）。
+- AGENTS：文档地图、变更记录、历史版本线三处复述指针化；票板指针改指 domain.md。
+- domain.md：ADR 枚举改范围式；版本线复述指针化；治理重抄句合并，保留独有增量（需求方批准、票 ID 永不重排）。
+- README：地图票板 / CHANGELOG 描述同步；脚注合并。
+
+### Removed
+
+- docs/agents/issue-tracker.md：独有内容（.scratch 不承载 durable 决策）并入 domain.md 票板行。
+
 ## [v3.4.6] - 2026-12-09T18:53+08:00
 
 **文档事实修正（PATCH）**：Q20 批A（称重审计 .scratch/docs-weighing-20261209.md，开发者批准）；无代码改动。

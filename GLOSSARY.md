@@ -33,7 +33,7 @@ _Avoid_: 工具、插件、模板、技能包
 _Avoid_: 反馈、评价数据、打分、点赞
 
 **Implicit Signal**:
-用户对话文本里出现的纠正性语句（如「别用列表」「太长了」）被自动记为的 **Signal**；同一 **Facet** 累计 ≥2 次才允许晋升（ADR-0004）。
+用户对话文本里出现的纠正性语句（如「别用列表」「太长了」）被自动记为的 **Signal**；晋升阈值见 ADR-0004。
 _Avoid_: 隐式反馈、自动打分
 
 **Tail Note**:
@@ -69,7 +69,7 @@ _Avoid_: 记忆、回忆录、知识库
 _Avoid_: 记忆库、长期记忆、人设记忆
 
 **Template**:
-一家 LLM 厂商的协议族、端点与鉴权方式的预设；当前只有 OpenAI 兼容与 Anthropic 两个协议族。
+一家 LLM 厂商的协议族、端点与鉴权方式的预设；模板契约见 `docs/spec/llm-providers.md`。
 _Avoid_: preset、厂商配置、渠道
 
 **Key**:
@@ -81,24 +81,24 @@ _Avoid_: secret、token、API 字符串
 _Avoid_: 测试集、评测集、回归集
 
 **受控演示**:
-把本机服务临时分享给他人试用的一层薄边界：演示口令会话、单 IP 限流、部署者 key 的全局日 **免费额度**、超额 **BYOK**、**审计**；它不是公网生产形态，不做账号体系与内容审查。
+把本机服务临时分享给他人试用的一层薄边界；不是公网生产形态。边界构成与默认值见 ADR-0006 与 `docs/spec/deployment-demo.md`。
 _Avoid_: 公网部署、上线、SaaS
 _Avoid_: demo mode、演示环境
 
 **演示口令**:
-部署者写在 `data/deploy.json` 里的访问口令，访客用它换一个 HttpOnly 会话 Cookie；口令不落前端存储，由部署者线下分发。
+部署者线下分发的访问口令，访客用它换取登录会话；配置位置与 session 形态见 ADR-0006。
 _Avoid_: 密码、admin 密码、token
 
 **免费额度**:
-受控演示里由部署者 key 承担的每日 token 预算（默认 20 万，日界 00:00 Asia/Shanghai，单进程内存计数）；用尽后请求返回 402，提示改用 **BYOK**。
+受控演示里由部署者 key 承担的每日 token 预算；用尽后提示改用 **BYOK**。默认值与计量口径见 ADR-0006。
 _Avoid_: 配额、quota、限额
 
 **BYOK**:
-Bring Your Own Key：访客自带 **Key**，随单次聊天请求经服务器中转给厂商，用后即弃、不落盘、不缓存、不进日志；v1 只接受 DeepSeek。
+Bring Your Own Key：访客自带 **Key**，随单次聊天请求经服务器中转给厂商，用后即弃、不落盘、不缓存、不进日志；可接受的模板范围见 ADR-0006。
 _Avoid_: 自带密钥、用户 key、自带账号
 
 **审计**:
-受控演示的一行一请求 JSONL 记录，字段白名单为时间 / IP / **Template** / 模型 / usage / 是否 **BYOK** / 耗时；不含正文与 **Key**。
+受控演示的一行一请求 JSONL 记录，只记白名单字段，不含正文与 **Key**；白名单见 ADR-0006。
 _Avoid_: 日志、access log、埋点
 
 ## Engineering
@@ -130,5 +130,5 @@ _Avoid_: 边界、boundary
 _Avoid_: 文件列表、资源表
 
 **差距优先（mind the gap）**:
-治理原则：所有现状（实现）都可以更改，从 intent 出发、依据事实判断；更改优先级 = 理想与现实差距的降序。agent 供料（grilling 讨论理想、可视化现状、复述 intent 以明确不变量），开发者感受差距并排序。硬规定见 AGENTS.md。
+治理原则：更改优先级 = 理想与现实差距的降序；agent 供料，开发者排序。硬规定见 AGENTS.md。
 _Avoid_: 现状豁免、技术债优先、实现惯性

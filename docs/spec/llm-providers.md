@@ -1,6 +1,6 @@
 # Spec：密钥接入模块（五厂商模板）
 
-## 问题
+## 问题（立项时点；现状以代码为唯一事实依据）
 
 对话路径只有一个写死的 DeepSeek 客户端（`llm.py`）：协议、端点、key 的环境变量名全部写在代码里，换厂商等于改代码。分类器与对话共用这个客户端，厂商差异会直接漏到上层。
 
@@ -18,7 +18,7 @@
 
 - OpenAI 兼容族共用一套请求与响应实现，四个模板之间只是数据差异。
 - claude 走独立 adapter：`/messages` 路径、`x-api-key` 与 `anthropic-version` 头、system 为顶层字段、usage 字段名不同。
-- usage 归一化为 `{prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens?}`；**缓存字段缺失就不产出该键**，显示侧据此隐藏缓存行。
+- usage 归一化为 `{prompt_tokens, completion_tokens, total_tokens, cache_hit_tokens?}`；**缓存字段缺失就不产出该键**；显示规则见 `docs/design/user-signals.md`。
 - key 仍放 `.env`（复用现有 `load_env`），模板表与当前选择放配置；v1 不做密钥管理界面。
 
 ## User stories

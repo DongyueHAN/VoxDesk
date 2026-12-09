@@ -3,7 +3,7 @@
 | 类别 | 位置 | 说明 |
 | --- | --- | --- |
 | GLOSSARY | [GLOSSARY.md](../../GLOSSARY.md) | 唯一术语表：产品语言 + 工程词 |
-| ADR | [docs/adr/](../adr/) | 唯一活线 0001–0007，续号 0008；标题清单见 README 文档地图 |
+| ADR | [docs/adr/](../adr/) | 唯一活线 0001–0008，续号 0009；标题清单见 README 文档地图 |
 | 变更记录 | [CHANGELOG.md](../../CHANGELOG.md) | 唯一版本流水（版本线治理见 ADR-0005） |
 | 票板 | [docs/tickets.md](../tickets.md) | `.scratch/<feature>/` 仅本地脚手架（gitignored），不承载 durable 决策 |
 

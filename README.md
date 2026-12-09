@@ -45,13 +45,14 @@ Windows 11 + PowerShell：仓根 `.\start.ps1`。
 | 5 | [docs/adr/0005-single-changelog-and-unified-version-line.md](docs/adr/0005-single-changelog-and-unified-version-line.md) | 治理决策：单一变更记录与统一版本线 |
 | 6 | [docs/adr/0006-demo-mode-defaults-and-byok-passthrough.md](docs/adr/0006-demo-mode-defaults-and-byok-passthrough.md) | 部署决策：受控演示默认值与 BYOK 透传形态 |
 | 7 | [docs/adr/0007-borrow-openviking-paradigm-single-file.md](docs/adr/0007-borrow-openviking-paradigm-single-file.md) | 数据架构：借 OpenViking 范式自实现，单文件载体 |
-| 8 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
-| 9 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
-| 10 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
-| 11 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
-| 12 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
-| 13 | [docs/tickets.md](docs/tickets.md) | 票板：M1/M2 已交付（M2 范围重开讨论中）；已知偏差、未验证项、后续候选 |
-| 14 | [CHANGELOG.md](CHANGELOG.md) | 唯一变更记录（版本线治理见 ADR-0005） |
+| 8 | [docs/adr/0008-data-carrier-single-file-typed-projections.md](docs/adr/0008-data-carrier-single-file-typed-projections.md) | 数据载体：单文件 + 类型化投影 + 资产清单 |
+| 9 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
+| 10 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
+| 11 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
+| 12 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
+| 13 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |
+| 14 | [docs/tickets.md](docs/tickets.md) | 票板：M1/M2 已交付（M2 范围重开讨论中）；已知偏差、未验证项、后续候选 |
+| 15 | [CHANGELOG.md](CHANGELOG.md) | 唯一变更记录（版本线治理见 ADR-0005） |
 
 > 治理硬规定与文档取舍原则见 [AGENTS.md](AGENTS.md)；术语 / ADR 消费规则与票板 / 脚手架分工见 [docs/agents/domain.md](docs/agents/domain.md)。
 

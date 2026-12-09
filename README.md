@@ -150,3 +150,11 @@ sh scripts/bootstrap_clone.sh
   模型文件不随本仓库分发。**音色 / 权重许可逐模型核对，仓库级 LICENSE 不算数。**
 - **DeepSeek API** 的调用与生成内容受 DeepSeek 服务条款和隐私政策约束。
 - 公开再分发前请保留 `LICENSE`、版权声明与第三方 NOTICE，并自行核对模型权重许可。
+
+
+### 原创角色 Live2D 模型
+
+陪伴页优先加载 `static/avatar/vox-chibi-live2d/`，可编辑的 Cubism 工程在
+`assets/live2d/vox-chibi/vox_chibi.cmo3`。运行需要从 Live2D 官方 Cubism SDK 获取
+`live2dcubismcore.min.js` 并放入 `static/vendor/`，该运行时沿用本仓库的本地安装方式。
+加载失败会显示原立绘。当前闭眼边缘仍有少量残留，后续继续细调。

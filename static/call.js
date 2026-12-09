@@ -874,6 +874,18 @@
     function layerUrl(name) { return AVATAR_DIR + name; }
 
     function probeAvatar() {
+      const url = layerUrl('vox-chibi-live2d/vox_chibi.model3.json');
+      fetch(url, { cache: 'no-store' })
+        .then(response => response.ok ? response.json() : null)
+        .catch(() => null)
+        .then(settings => {
+          if (closed) return;
+          if (settings?.FileReferences) loadLive2D(url, settings, probePortrait);
+          else probePortrait();
+        });
+    }
+
+    function probePortrait() {
       const portrait = new Image();
       portrait.onload = () => {
         if (closed) return;
@@ -1067,7 +1079,7 @@
       return vendorPromise;
     }
 
-    function loadLive2D(url, settings) {
+    function loadLive2D(url, settings, fallback = probeSprite) {
       loadVendor().then(() => {
         if (closed) return null;
         return window.PIXI.live2d.Live2DModel.from(url, { autoHitTest: false, autoFocus: false });
@@ -1079,6 +1091,20 @@
           resizeTo: el.figure, resolution: Math.min(2, window.devicePixelRatio || 1), autoDensity: true,
         });
         app.live2d = model; app.pixi = pixi;
+        model.internalModel.on('beforeModelUpdate', () => {
+          const cm = model.internalModel.coreModel;
+          const t = performance.now() / 1000;
+          const original = url.includes('vox-chibi-live2d/');
+          if (original) {
+            const thinking = app.phase === 'thinking';
+            cm.setParameterValueById('ParamAngleX', Math.sin(t * .65) * 4);
+            cm.setParameterValueById('ParamAngleY', Math.sin(t * .83) * 2 + (thinking ? 3 : 0));
+            cm.setParameterValueById('ParamAngleZ', Math.sin(t * .51) * 2 + (app.phase === 'listening' ? -2 : 0));
+            cm.setParameterValueById('ParamEyeBallX', Math.sin(t * .27) * .2);
+            cm.setParameterValueById('ParamEyeBallY', thinking ? .25 : 0);
+          }
+          setLive2DMouth(app.mouthOpen);
+        });
         pixi.stage.addChild(model);
         el.avatarBody.hidden = true; el.avatarFace.hidden = true;
         el.avatarEyes.hidden = true; el.avatarMouth.hidden = true;
@@ -1109,8 +1135,8 @@
         startMouthLoop();
         startMicroLoop();
       }).catch((e) => {
-        console.warn('[call] live2d load failed, fallback sprite', e);
-        probeSprite();
+        console.warn('[call] live2d load failed, using fallback', e);
+        fallback();
       });
     }
 

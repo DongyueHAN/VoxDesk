@@ -1,0 +1,210 @@
+{
+	"Version": 3,
+	"Parameters": [
+		{
+			"Id": "ParamAngleX",
+			"GroupId": "",
+			"Name": "Angle X"
+		},
+		{
+			"Id": "ParamAngleY",
+			"GroupId": "",
+			"Name": "Angle Y"
+		},
+		{
+			"Id": "ParamAngleZ",
+			"GroupId": "",
+			"Name": "Angle Z"
+		},
+		{
+			"Id": "ParamEyeLOpen",
+			"GroupId": "",
+			"Name": "Eye L Open"
+		},
+		{
+			"Id": "ParamEyeLSmile",
+			"GroupId": "",
+			"Name": "Eye L Smile"
+		},
+		{
+			"Id": "ParamEyeROpen",
+			"GroupId": "",
+			"Name": "Eye R Open"
+		},
+		{
+			"Id": "ParamEyeRSmile",
+			"GroupId": "",
+			"Name": "Eye R Smile"
+		},
+		{
+			"Id": "ParamEyeBallX",
+			"GroupId": "",
+			"Name": "Eyeball X"
+		},
+		{
+			"Id": "ParamEyeBallY",
+			"GroupId": "",
+			"Name": "Eyeball Y"
+		},
+		{
+			"Id": "ParamBrowLY",
+			"GroupId": "",
+			"Name": "Brow L Y"
+		},
+		{
+			"Id": "ParamBrowRY",
+			"GroupId": "",
+			"Name": "Brow R Y"
+		},
+		{
+			"Id": "ParamMouthForm",
+			"GroupId": "",
+			"Name": "Mouth Form"
+		},
+		{
+			"Id": "ParamMouthOpenY",
+			"GroupId": "",
+			"Name": "Mouth Open"
+		},
+		{
+			"Id": "ParamBodyAngleX",
+			"GroupId": "",
+			"Name": "Body Angle X"
+		},
+		{
+			"Id": "ParamBodyAngleY",
+			"GroupId": "",
+			"Name": "Body Angle Y"
+		},
+		{
+			"Id": "ParamBodyAngleZ",
+			"GroupId": "",
+			"Name": "Body Angle Z"
+		},
+		{
+			"Id": "ParamBreath",
+			"GroupId": "",
+			"Name": "Breath"
+		},
+		{
+			"Id": "ParamHairFront",
+			"GroupId": "",
+			"Name": "Hair Front"
+		},
+		{
+			"Id": "ParamHairSide",
+			"GroupId": "",
+			"Name": "Hair Side"
+		},
+		{
+			"Id": "ParamHairBack",
+			"GroupId": "",
+			"Name": "Hair Back"
+		}
+	],
+	"ParameterGroups": [],
+	"Parts": [
+		{
+			"Id": "Part",
+			"Name": "vox_chibi"
+		}
+	],
+	"Drawables": [
+		{
+			"Id": "BackHair",
+			"Name": "back hair"
+		},
+		{
+			"Id": "Neck",
+			"Name": "neck"
+		},
+		{
+			"Id": "Topwear",
+			"Name": "topwear"
+		},
+		{
+			"Id": "Earwear",
+			"Name": "earwear"
+		},
+		{
+			"Id": "Handwear",
+			"Name": "handwear"
+		},
+		{
+			"Id": "EarsL",
+			"Name": "ears-l"
+		},
+		{
+			"Id": "EarsR",
+			"Name": "ears-r"
+		},
+		{
+			"Id": "Face",
+			"Name": "face"
+		},
+		{
+			"Id": "MouthInner",
+			"Name": "mouth inner"
+		},
+		{
+			"Id": "MouthUpper",
+			"Name": "mouth upper"
+		},
+		{
+			"Id": "MouthLine",
+			"Name": "mouth line"
+		},
+		{
+			"Id": "Nose",
+			"Name": "nose"
+		},
+		{
+			"Id": "EyewhiteL",
+			"Name": "eyewhite-l"
+		},
+		{
+			"Id": "EyewhiteR",
+			"Name": "eyewhite-r"
+		},
+		{
+			"Id": "IridesL",
+			"Name": "irides-l"
+		},
+		{
+			"Id": "IridesR",
+			"Name": "irides-r"
+		},
+		{
+			"Id": "EyelidL",
+			"Name": "eyelid-l"
+		},
+		{
+			"Id": "EyebrowL",
+			"Name": "eyebrow-l"
+		},
+		{
+			"Id": "EyelashL",
+			"Name": "eyelash-l"
+		},
+		{
+			"Id": "EyelidR",
+			"Name": "eyelid-r"
+		},
+		{
+			"Id": "EyebrowR",
+			"Name": "eyebrow-r"
+		},
+		{
+			"Id": "EyelashR",
+			"Name": "eyelash-r"
+		},
+		{
+			"Id": "FrontHair",
+			"Name": "front hair"
+		},
+		{
+			"Id": "Headwear",
+			"Name": "headwear"
+		}
+	]
+}

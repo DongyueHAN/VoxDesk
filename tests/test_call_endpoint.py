@@ -82,10 +82,15 @@ class CallEndpointTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.url = f"ws://localhost:{self.server.socket.getsockname()[1]}"
 
-    def open(self, kind):
+    def open(self, kind, capture=False):
         ws = self.enterContext(connect(self.url))
-        ws.send(json.dumps({"t": "start", "mode": "companion", "endpoint_policy": kind}))
-        self.assertEqual(read_until(ws, lambda m: m["t"] == "ready")["endpoint_policy"], kind)
+        ws.send(json.dumps({"t": "start", "mode": "companion", "endpoint_policy": kind, "capture_feedback": capture}))
+        ready = read_until(ws, lambda m: m["t"] == "ready")
+        self.assertEqual(ready["endpoint_policy"], kind)
+        if capture:
+            self.assertRegex(ready["capture_build"], "^[0-9a-f]{64}$")
+        else:
+            self.assertNotIn("capture_build", ready)
         return ws
 
     def frames(self, ws, decisions, seq=0):
@@ -128,6 +133,29 @@ class CallEndpointTests(unittest.TestCase):
         ws.send('{"t":"hangup"}')
         read_until(ws, lambda m: m["t"] == "ended")
         self.assertEqual(self.app.chat_calls, [action["text"]])
+
+    def test_capture_tags_endpoint_and_audio_with_same_stable_id(self):
+        ws = self.open("frozenB", capture=True)
+        self.frames(ws, [True]*9 + [False]*25)
+        committed = read_until(ws, lambda m: m["t"] == "capture_event" and m["kind"] == "endpoint_commit")
+        sent = read_until(ws, lambda m: m["t"] == "asr")
+        audio = read_until(ws, lambda m: m["t"] == "audio")
+        self.assertEqual(committed["turn_id"], sent["turn_id"])
+        self.assertEqual(audio["reply_id"], sent["turn_id"])
+        self.assertEqual(committed["cutoff_sample"], sent["audio_cutoff_ms"]*16)
+        self.assertEqual(committed["text_at_decision"], sent["text"])
+        self.assertNotIn("pcm", committed)
+
+    def test_capture_scope_rejects_non_local_origin_or_peer(self):
+        from types import SimpleNamespace
+        conn = SimpleNamespace(request=SimpleNamespace(headers={"Origin": "http://127.0.0.1:8800"}),
+                               remote_address=("127.0.0.1", 15000))
+        self.assertTrue(call_ws._local_capture_peer(conn))
+        conn.request.headers["Origin"] = "http://example.org"
+        self.assertFalse(call_ws._local_capture_peer(conn))
+        conn.request.headers["Origin"] = "http://localhost:8800"
+        conn.remote_address = ("192.0.2.1", 15000)
+        self.assertFalse(call_ws._local_capture_peer(conn))
 
     def test_noncontiguous_frame_fails_without_switching_to_legacy(self):
         ws = self.open("frozenB")

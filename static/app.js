@@ -781,9 +781,11 @@ function enterCompanion() {
 }
 
 function exitCompanion() {
+  if (callHandle?.canLeave?.() === false) return false;
   if (callHandle) { callHandle.destroy(); callHandle = null; }
   state.inCall = false;
   setView("text");
+  return true;
 }
 
 /* 「打电话」= 进陪伴并拨号；陪伴 idle 里的「拨打」/orb 也走组件 start。 */
@@ -804,7 +806,7 @@ function onHangup(info) {
 /* 组件「通用」/「返回文字」：销毁组件、回通用文字页，并打开这通的 transcript。 */
 function exitCall(reason, info) {
   const id = info && info.conversationId;
-  exitCompanion();
+  if (!exitCompanion()) return;
   refreshLists().then(() => {
     if (id && state.chats.some((c) => c.id === id)) return loadChat(id, false);
     newChat();
@@ -837,6 +839,7 @@ async function loadChat(id, archived = false) {
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   const data = await api(`/api/chats/${encodeURIComponent(id)}${archived ? "?archived=1" : ""}`);
+  if (state.view === "companion" && (data.mode || "general") !== "companion" && !exitCompanion()) return;
   continuous.stop("已切换对话，连续对话已停止");
   autoTurn.cancel("已切换对话，本轮已取消");
   closeDislikeDialog();
@@ -845,8 +848,7 @@ async function loadChat(id, archived = false) {
   state.archived = archived;
   state.readOnly = archived;
   applyMode(data.mode || "general");
-  // 在陪伴界面点了一条通用会话 → 回文字区；陪伴会话保持陪伴 idle（不自动拨号）。
-  if (state.view === "companion" && (data.mode || "general") !== "companion") exitCompanion();
+
   $("chatTitle").textContent = data.title || "对话";
   $("readonlyBadge").hidden = !archived;
   clearMessages(false);
@@ -1383,7 +1385,7 @@ function bind() {
     btn.addEventListener("click", () => {
       // 陪伴 = 内嵌通话界面（v1 w0.12）；通用 = 文字区。人格 badge 另由 applyMode 管。
       if (btn.dataset.mode === "companion") { enterCompanion(); return; }
-      if (state.view === "companion") exitCompanion();
+      if (state.view === "companion" && !exitCompanion()) return;
       if (btn.dataset.mode === state.mode) return;
       applyMode(btn.dataset.mode);
       newChat();
@@ -1401,6 +1403,7 @@ function bind() {
   // 页面聚焦时的全局热键（浏览器无法注册系统级热键）
   // F2 = 按住说话；F3 = 按一下开始桌面录音，再按一下停止并发送。
   window.addEventListener("keydown", (e) => {
+    if (document.querySelector(".capture-dialog[open]")) return;
     if (state.inCall) {
       // 通话中 F2/F3 不抢麦克风；Escape = 挂断但**留在陪伴**（v1 w0.12）。
       if (e.key === "Escape") { e.preventDefault(); if (callHandle) callHandle.end(); state.inCall = false; }

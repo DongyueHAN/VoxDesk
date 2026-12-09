@@ -27,6 +27,7 @@ import math
 import queue
 import threading
 import time
+import uuid
 import wave
 from pathlib import Path
 
@@ -85,11 +86,15 @@ class CallSession:
         conversation_id: str = "",
         use_vad: bool = True,
         endpoint_policy: str = "segmenter",
+        capture_build: str | None = None,
         vad=None,
     ) -> None:
         if endpoint_policy not in POLICIES:
             raise ValueError("未知通话端点策略")
         self._endpoint_policy = endpoint_policy
+        self._capture_build = capture_build
+        self._capture_voice = False
+        self._reply_id = None
         self._endpoint = None
         self._endpoint_failed = threading.Event()
         self._endpoint_lock = threading.RLock()
@@ -153,7 +158,8 @@ class CallSession:
             self._endpoint.start()
         self._send(
             {"t": "ready", "sr": SR, "mode": self._mode, "conversation_id": self._conversation_id,
-             "endpoint_policy": self._endpoint_policy}
+             "endpoint_policy": self._endpoint_policy,
+             **({"capture_build": self._capture_build} if self._capture_build else {})}
         )
         self._set_state("listening")
         self._audio_thread.start()
@@ -275,6 +281,12 @@ class CallSession:
             self._send({"t": "error", "code": "endpoint", "msg": "在线话轮已停止，请挂断后重试",
                         "detail": reason})
 
+    def _capture_event(self, kind, **kwargs):
+        if self._capture_build and not self._closed:
+            self._send({"t": "capture_event", "kind": kind,
+                        "server_mono_ms": round((time.perf_counter() - self._started_at) * 1000, 3),
+                        **kwargs})
+
     def _partial_online(self, state):
         if not self._closed:
             self._send({"t": "partial", "text": state["partial"], "turn_id": state["turn_id"]})
@@ -282,6 +294,16 @@ class CallSession:
     def _submit_online(self, action):
         if self._closed:
             return
+        decision_clock = action.get("server_monotonic_origin_seconds")
+        decision_elapsed = action.get("decision_elapsed_ms")
+        self._capture_event("endpoint_commit", turn_id=action["turn_id"],
+                            decision_server_mono_ms=(round((decision_clock - self._started_at) * 1000
+                                                           + decision_elapsed, 3)
+                                                      if decision_clock is not None and decision_elapsed is not None
+                                                      else None),
+                            turn_decision_elapsed_ms=decision_elapsed,
+                            cutoff_sample=round(action["call_audio_cutoff_ms"] * SR / 1000),
+                            reason=action["reason"], text_at_decision=action["text"])
         self._send({"t": "asr", "text": action["text"], "turn_id": action["turn_id"],
                     "endpoint_policy": self._endpoint_policy, "reason": action["reason"],
                     "audio_cutoff_ms": action["call_audio_cutoff_ms"],
@@ -289,8 +311,9 @@ class CallSession:
                     "decision_elapsed_ms": action["decision_elapsed_ms"],
                     "silence_ms": action["silence_ms"], "scores": action["scores"]})
         try:
-            self._turn_q.put_nowait(action["text"])
+            self._turn_q.put_nowait((action["text"], action["turn_id"]))
         except queue.Full:
+            self._capture_event("turn_outcome", turn_id=action["turn_id"], status="reply_backlog")
             self._send({"t": "error", "code": "reply_backlog", "turn_id": action["turn_id"],
                         "msg": "上一轮回复尚未结束，这一轮未发送，请重说"})
 
@@ -341,6 +364,12 @@ class CallSession:
         prob = self._vad.prob(block) if self._vad is not None else 0.0
         rms = float(np.sqrt(np.mean(np.square(block)))) if block.size else 0.0
         self._frame_ms += VAD_FRAME_MS
+        if self._capture_build:
+            voice = prob >= .5
+            if voice != self._capture_voice:
+                self._capture_voice = voice
+                self._capture_event("monitor_vad", active=voice,
+                                    cutoff_sample=round(self._frame_ms * SR / 1000))
 
         now = time.perf_counter()
         frames = [(prob, self._frame_ms)]
@@ -370,17 +399,23 @@ class CallSession:
                 self._on_segment(seg)
 
     def _on_segment(self, seg) -> None:
+        turn_id = uuid.uuid4().hex if self._capture_build else None
         start = max(0, int(seg.start_ms * SR / 1000))
         end = int(seg.end_ms * SR / 1000)
         audio = self._slice(start, end)
         if audio.size < int(0.20 * SR):  # 太短：咳一声、鼠标声
             return
+        self._capture_event("endpoint_commit", turn_id=turn_id,
+                            cutoff_sample=round(self._frame_ms * SR / 1000),
+                            reason="segmenter", text_at_decision=None,
+                            segment_start_sample=start, segment_end_sample=end)
         try:
             transcript = self._app.transcribe(
                 (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
             )
         except Exception as exc:  # noqa: BLE001 - ASR 失败保持可继续通话
             _log("asr error", type(exc).__name__, str(exc)[:120])
+            self._capture_event("turn_outcome", turn_id=turn_id, status="asr_error")
             self._send({"t": "error", "code": "asr", "msg": "没听清，再说一次"})
             return
         text = (transcript.get("text") or "").strip()
@@ -390,21 +425,25 @@ class CallSession:
                 "text": text,
                 "audio_s": round(transcript.get("audio_s") or 0.0, 2),
                 "asr_ms": round(transcript.get("asr_ms") or 0.0),
+                **({"turn_id": turn_id} if self._capture_build else {}),
             }
         )
         if len(text) < MIN_SENTENCE_CHARS:
+            self._capture_event("turn_outcome", turn_id=turn_id, status="empty_or_short_asr")
             return
-        self._enqueue_text(text)
+        self._enqueue_text(text, turn_id)
 
-    def _enqueue_text(self, text):
+    def _enqueue_text(self, text, turn_id=None):
         # 打断进行中的那轮：新句子排进去，dialog 线程处理完被中止的轮就会接上
         if self._turn_q.full():
             try:
-                self._turn_q.get_nowait()
+                displaced = self._turn_q.get_nowait()
+                if displaced is not None:
+                    self._capture_event("turn_outcome", turn_id=displaced[1], status="superseded_in_reply_queue")
             except queue.Empty:
                 pass
         try:
-            self._turn_q.put_nowait(text)
+            self._turn_q.put_nowait((text, turn_id))
         except queue.Full:
             pass  # 挂断可能刚刚放入退出信号。
 
@@ -415,6 +454,8 @@ class CallSession:
         self._turn_open = False
         self._audio_started_at = None
         self._play_until = 0.0  # 客户端已本地静音，播放窗口立即失效
+        self._capture_event("barge", reply_id=self._reply_id, reason=reason,
+                            cutoff_sample=round(self._frame_ms * SR / 1000))
         self._send({"t": "barge", "reason": reason, "played_ms": round(played_ms or 0)})
         self._set_state("listening")
 
@@ -422,21 +463,25 @@ class CallSession:
 
     def _dialog_loop(self) -> None:
         while not self._closed:
-            text = self._turn_q.get()
-            if text is None:
+            entry = self._turn_q.get()
+            if entry is None:
                 break
             if self._closed:
                 break
+            text, turn_id = entry
             try:
-                self._run_turn(text)
+                self._run_turn(text, turn_id)
             except Exception as exc:  # noqa: BLE001 - 一轮失败不该杀整通电话
                 _log("turn error", type(exc).__name__, str(exc)[:120])
+                self._capture_event("turn_outcome", turn_id=turn_id, status="llm_error")
                 self._send({"t": "error", "code": "llm", "msg": "这轮没答上来，再说一次"})
             finally:
                 if not self._abort.is_set():
                     self._set_state("listening")
 
-    def _run_turn(self, text: str) -> None:
+    def _run_turn(self, text: str, turn_id=None) -> None:
+        self._reply_id = turn_id
+        self._capture_event("reply_start", turn_id=turn_id, reply_id=turn_id)
         self._abort.clear()
         self._turn_open = True
         self._play_until = 0.0
@@ -497,6 +542,8 @@ class CallSession:
                 "conversation_id": self._conversation_id,
             }
         )
+        self._capture_event("turn_outcome", turn_id=turn_id,
+                            status="reply_interrupted" if self._abort.is_set() else "reply_stream_finished")
         # 验收情感联动用：终端看本轮 emotion，对照页面眉/嘴/手势变化（不打用户文本）。
         _log("turn emotion=", result.get("emotion"), "turn_ms=", round((time.perf_counter() - t_start) * 1000))
         self._turn_open = False
@@ -532,6 +579,7 @@ class CallSession:
             {
                 "t": "audio",
                 "sid": stats["sentences"],
+                **({"reply_id": self._reply_id} if self._capture_build else {}),
                 "sr": sr,
                 "pcm": base64.b64encode(pcm).decode("ascii"),
                 "ms": round(tts_ms),

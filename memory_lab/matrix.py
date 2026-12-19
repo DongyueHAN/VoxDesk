@@ -10,11 +10,11 @@ from .contracts import Plan
 AXES = {
     "A1": ("采集", "", "dialogue user tools import documents multimodal"),
     "A2": ("写入", "A1", "all explicit rules frequency classifier llm confirm typed"),
-    "A3": ("提炼", "A2", "raw pattern structured ner llm_fact llm_summary verified sourced"),
+    "A3": ("提炼", "A2", "raw pattern structured ner llm_fact llm_summary verified sourced extract"),
     "A4": ("分类", "A3", "pool coala domain entity labels clusters hierarchy"),
     "B1": ("存储", "A4", "memory jsonl markdown sqlite sqlite_vec vector graph multiple"),
     "B2": ("组织", "B1", "session timeline chunk tree facts graph links event summary_tree"),
-    "B3": ("索引", "B2", "scan btree fts ngram flat hnsw ivf adjacency mixed"),
+    "B3": ("索引", "B2", "scan btree fts ngram flat hnsw ivf adjacency mixed lsa lsa_mixed"),
     "C4": ("关联", "B2", "none exact near entity cluster links periodic skill reflection"),
     "E2": ("角色", "", "shared fixed dynamic bound independent isolated split adaptive"),
     "C3": ("作用域", "B1 E2", "scoped user project persona task inherit split permissions"),
@@ -66,11 +66,15 @@ def build():
     add(23, "本地向量精确搜索", 1, "external", B3="flat", D3="dense", D4="score")
     add(24, "词法与向量 RRF", 6, "external", B3="mixed", D3="hybrid", D4="rrf")
     add(25, "结构化事实投影", 11, A3="structured", A4="entity", B2="facts")
-    add(26, "关联图谱扩展", 25, "planned", B2="graph", B3="adjacency", D3="graph", C4="entity")
-    add(27, "自动摘要与演化", 6, "planned", A3="llm_summary", B2="summary_tree", C4="periodic")
-    add(28, "多来源知识管理", 25, "planned", A1="documents", C2="evidence", C3="permissions")
-    add(29, "可追溯摘要树", 27, "planned", A3="sourced", D5="layered")
-    add(30, "程序记忆演化", 27, "planned", C4="skill", E1="model")
+    add(26, "关联图谱扩展", 25, B2="graph", B3="adjacency", D3="graph", C4="entity")
+    add(27, "自动摘要与演化", 6, "external", A3="llm_summary", B2="summary_tree", C4="periodic")
+    add(28, "多来源知识管理", 25, A1="documents", C2="evidence", C3="permissions")
+    add(29, "可追溯摘要树", 27, "external", A3="sourced", D5="layered")
+    add(30, "程序记忆演化", 27, "external", C4="skill", E1="model")
+    add(31, "语料内 LSA", 23, B3="lsa")
+    add(32, "中英文词法与 LSA 融合", 24, B3="lsa_mixed")
+    add(33, "保留限定条件的原句提炼", 6, A3="extract")
+    add(34, "一跳链接扩展", 6, C4="links")
     return plans
 
 

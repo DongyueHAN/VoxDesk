@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 from time import perf_counter_ns
 
-from .contracts import Embed, Plan, Ranker, Ranking, Request, Result, Session, Store, ToolDecision, Turn
+from .contracts import Embed, Plan, Ranker, Ranking, Request, Result, Session, Store, Summarize, ToolDecision, Turn
+from .evolution import expand, extract
 from .storage import MemoryStore, SQLiteStore
 
 SKILL_INDEX = "回顾用户先前的活动、偏好或项目状态时使用记忆检索。"
@@ -20,7 +21,7 @@ def trigger(req: Request, strategies: dict, decide: ToolDecision | None):
     mode = strategies["D1"]
     matched = bool(HISTORY.search(req.text))
     skills = {"none": "", "index": SKILL_INDEX, "full": SKILL,
-              "rules": SKILL if matched else ""}
+              "rules": SKILL if matched else "", "model": SKILL_INDEX}
     skill = skills[strategies["E1"]]
     if mode == "off":
         return None, skill, "off"
@@ -41,6 +42,8 @@ def project(rows, req, cfg, allow_later):
     visible = {}
     ordered = sorted(rows, key=lambda row: row.at)
     for row in ordered:
+        if not row.allowed:
+            continue
         if row.scope and row.scope != req.scope:
             continue
         if row.persona and (cfg["E2"] != "split" or row.persona != req.persona):
@@ -48,8 +51,12 @@ def project(rows, req, cfg, allow_later):
         if row.at > cutoff and not (allow_later and not req.as_of and row.at.date() == cutoff.date()):
             continue
         identity = ("id", row.id)
-        if row.key and cfg["C2"] == "latest":
+        if row.key and cfg["C2"] in ("latest", "evidence"):
             identity = ("key", row.scope, row.persona, row.key)
+            if cfg["C2"] == "evidence" and identity in visible:
+                # Explicit confirmation outranks a later unconfirmed mention.
+                if visible[identity].pinned and not row.pinned:
+                    continue
         elif cfg["C4"] == "exact":
             identity = ("same", row.scope, row.persona, row.key, row.turns)
         visible[identity] = row
@@ -86,10 +93,17 @@ class LabEngine(AbstractContextManager):
     def __init__(self, plan: Plan, *, store: Store | None = None,
                  path: Path | str = ":memory:", ranker: Ranker | None = None,
                  decide: ToolDecision | None = None, embed: Embed | None = None,
+                 summarize: Summarize | None = None,
                  allow_later_same_day: bool = False):
         if plan.status == "planned":
             raise ValueError(f"{plan.id} has no implementation")
         self.cfg = dict(plan.strategies)
+        if self.cfg["B3"] in ("lsa", "lsa_mixed"):
+            from .semantic import lsa
+            embed = lsa
+        self.summarize = summarize
+        if self.cfg["B2"] == "summary_tree" and summarize is None:
+            raise ValueError("summary provider required")
         if self.cfg["D3"] in ("dense", "hybrid") and embed is None:
             raise ValueError("embedding provider required")
         if self.cfg["D1"] in ("tool", "skill", "hybrid") and decide is None:
@@ -114,6 +128,8 @@ class LabEngine(AbstractContextManager):
         if not session.id or session.at.utcoffset() is None or (
                 session.expires and session.expires.utcoffset() is None):
             raise ValueError("session ID and timezone-aware dates required")
+        if not session.allowed or (session.source == "document" and self.cfg["A1"] != "documents"):
+            return
         if self.cfg["A2"] == "explicit" and not session.pinned:
             return
         if self.cfg["A1"] == "user":
@@ -131,18 +147,46 @@ class LabEngine(AbstractContextManager):
         if query is None:
             return Result(Ranking(()), False, (), trace)
         rows = project(self.store.all(), request, self.cfg, self.allow_later)
-        if self.cfg["B2"] == "facts":
+        original = {s.id: s for s in rows}
+        if self.cfg["A3"] == "structured":
             # Index explicit source keys together with their supporting text.
             rows = tuple(replace(s, turns=(Turn("fact", s.key), *s.turns)) if s.key else s
                          for s in rows)
+        elif self.cfg["A3"] == "extract":
+            rows = extract(rows)
+        elif self.cfg["B2"] == "summary_tree":
+            # Rebuild on demand from authorized evidence; no stale summary cache.
+            rows = tuple(replace(s, turns=(Turn("summary", self.summarize(s)),)) for s in rows)
+            trace["summary_count"] = len(rows)
+            if self.cfg["C4"] == "skill":
+                # Keep recurring procedures as proposals only. Never execute them.
+                repeats = {}
+                for s in rows:
+                    if s.text.strip():
+                        repeats.setdefault(s.text.strip(), []).append(s.id)
+                trace["skill_candidate_sources"] = [ids for ids in repeats.values() if len(ids)>1]
         by_id = {s.id: s for s in rows}
+        strategies = self.cfg
+        if strategies["D3"] == "graph":
+            strategies = dict(strategies, D3="boolean", B3="ngram")
+        elif strategies["B3"] == "lsa_mixed":
+            strategies = dict(strategies, B3="mixed")
         start = perf_counter_ns()
-        ranking = self.rank(rows, replace(request, text=query), self.cfg)
+        ranking = self.rank(rows, replace(request, text=query), strategies)
+        if self.cfg["C4"] in ("links", "entity"):
+            candidates = rows
+            since, until = ranking.details.get("since"), ranking.details.get("until")
+            if since and until:
+                from events import TZ
+                candidates = tuple(s for s in rows if since <= s.at.astimezone(TZ).date().isoformat() <= until)
+            trace["seeds"] = ranking.ids
+            ranking = replace(ranking, ids=expand(candidates, ranking.ids, request.k))
         elapsed = (perf_counter_ns()-start)/1e6
         ids = ranking.ids
         if len(ids) > request.k or len(ids) != len(set(ids)) or not set(ids) <= by_id.keys():
             raise ValueError("invalid ranker output")
-        context = render(by_id, ids, request.budget, self.cfg["D5"])
+        view = original if self.cfg["A3"] == "sourced" else by_id
+        context = render(view, ids, request.budget, self.cfg["D5"])
         trace.update(eligible=len(rows), rank_ms=elapsed, context_chars=sum(len(t) for _,t in context))
         return Result(ranking, True, context, trace)
 

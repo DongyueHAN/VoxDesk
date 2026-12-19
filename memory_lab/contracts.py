@@ -22,6 +22,8 @@ class Session:
     key: str = ""  # explicit state slot within a scope/persona
     expires: datetime | None = None
     pinned: bool = False
+    source: str = "dialogue"
+    allowed: bool = True
 
     @property
     def text(self) -> str:
@@ -99,3 +101,4 @@ class Engine(Protocol):
 # The caller supplies a tool decision, not an answer key. Empty means skip.
 ToolDecision = Callable[[Request, str], str | None]
 Embed = Callable[[list[str]], list[list[float]]]
+Summarize = Callable[[Session], str]

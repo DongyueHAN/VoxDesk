@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from memory_lab.matrix import PLANS
+from memory_lab.archive import archive
 from memory_lab.runner import run, digest
 
 
@@ -33,6 +34,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual(report["EXP-0005"]["all"]["n"], 2)
         for name, sha in json.loads((a / "checksums.json").read_text()).items():
             self.assertEqual(digest(a / name), sha)
+
+    def test_archives_require_valid_checksums_and_do_not_overwrite(self):
+        a, _ = self.bench(["EXP-0005"])
+        path = self.root / "archive"
+        receipt = archive(a,path)
+        self.assertEqual(receipt["run"], a.name)
+        with self.assertRaises(FileExistsError):
+            archive(a,path)
+        (a / "cases.jsonl").write_text("")
+        with self.assertRaises(ValueError):
+            archive(a,path)
 
     def test_replay_and_failure_evidence(self):
         replay = self.root / "source.jsonl"

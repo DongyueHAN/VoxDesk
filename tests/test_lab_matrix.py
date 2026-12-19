@@ -1,12 +1,16 @@
 """Cross-stage contracts for projections and experimental retrieval variants."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
 import unittest
 
 from memory_lab.contracts import Session, Turn, Request, Case
 from memory_lab.metrics import score
 from memory_lab.engine import LabEngine
 from memory_lab.matrix import PLANS
+from memory_lab.runner import encode
 
 
 NOW = datetime(2026,12,19,12,tzinfo=timezone(timedelta(hours=8)))
@@ -15,6 +19,16 @@ SOURCE = Session("a", NOW-timedelta(days=1), (Turn("user","数据库索引 [[b]]
 
 
 class MatrixTests(unittest.TestCase):
+    def test_archived_experiment_definitions(self):
+        directory = Path(__file__).resolve().parents[1] / "memory_lab" / "results"
+        lock = json.loads((directory / "plans-0001-0038.json").read_bytes())
+        self.assertEqual(set(lock), {f"EXP-{n:04d}" for n in range(1,39)})
+        for eid, expected in lock.items():
+            with self.subTest(experiment=eid):
+                config = encode(asdict(PLANS[eid])).encode()
+                self.assertEqual(hashlib.sha256(config).hexdigest(), expected,
+                                 "Register a new experiment instead of changing a published plan")
+
     def test_context_id_is_not_evidence_text(self):
         req = replace(Q, text="transaction", budget=40)
         t = "transaction committed"

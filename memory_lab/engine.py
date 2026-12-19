@@ -1,0 +1,153 @@
+"""Deterministic memory policies. No implicit LLM, account, global DB or clock."""
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from dataclasses import replace
+from pathlib import Path
+import re
+from time import perf_counter_ns
+
+from .contracts import Embed, Plan, Ranker, Ranking, Request, Result, Session, Store, ToolDecision, Turn
+from .storage import MemoryStore, SQLiteStore
+
+SKILL_INDEX = "回顾用户先前的活动、偏好或项目状态时使用记忆检索。"
+SKILL = SKILL_INDEX + "仅在当前上下文不足时查询。提取实体与时间，保留否定和例外。缺证据时说明未知。"
+HISTORY = re.compile(r"上周|上次|上月|昨天|之前|以前|记得|我的|我(?:学|做|喜欢|完成)|进度|继续|习惯|偏好"
+                     r"|\b(?:my|previously|last week|yesterday|remember)\b", re.I)
+
+
+def trigger(req: Request, strategies: dict, decide: ToolDecision | None):
+    mode = strategies["D1"]
+    matched = bool(HISTORY.search(req.text))
+    skills = {"none": "", "index": SKILL_INDEX, "full": SKILL,
+              "rules": SKILL if matched else ""}
+    skill = skills[strategies["E1"]]
+    if mode == "off":
+        return None, skill, "off"
+    if mode == "always":
+        return req.text, skill, "always"
+    if mode == "rules" or (mode == "hybrid" and matched):
+        return req.text if matched else None, skill, "rule"
+    if mode not in ("tool", "skill", "hybrid") or decide is None:
+        raise ValueError("host tool decision required")
+    query = decide(req, skill)
+    return query if query and query.strip() else None, skill, "host"
+
+
+def project(rows, req, cfg, allow_later):
+    cutoff = req.as_of or req.now
+    if cutoff.utcoffset() is None or cutoff > req.now:
+        raise ValueError("invalid as_of")
+    visible = {}
+    ordered = sorted(rows, key=lambda row: row.at)
+    for row in ordered:
+        if row.scope and row.scope != req.scope:
+            continue
+        if row.persona and (cfg["E2"] != "split" or row.persona != req.persona):
+            continue
+        if row.at > cutoff and not (allow_later and not req.as_of and row.at.date() == cutoff.date()):
+            continue
+        identity = ("id", row.id)
+        if row.key and cfg["C2"] == "latest":
+            identity = ("key", row.scope, row.persona, row.key)
+        elif cfg["C4"] == "exact":
+            identity = ("same", row.scope, row.persona, row.key, row.turns)
+        visible[identity] = row
+    # A superseded value never springs back just because its replacement expired.
+    keep = {row.id for row in visible.values()
+            if not (cfg["C1"] == "expiry" and row.expires and row.expires <= cutoff)}
+    return tuple(row for row in rows if row.id in keep)
+
+
+def render(rows, ids, budget, mode):
+    texts = [rows[sid].text for sid in ids]
+    if mode == "snippet":
+        texts = [body[:160] for body in texts]
+    elif mode == "layered":
+        # First allocate previews to all hits, then expand in rank order.
+        preview = min(80, budget // max(1, len(ids)))
+        reserved = sum(min(len(t), preview) for t in texts)
+        for i, text in enumerate(texts):
+            reserved -= min(len(text), preview)
+            texts[i] = text[:budget-reserved]
+            budget -= len(texts[i])
+        return tuple((sid, t) for sid, t in zip(ids, texts) if t)
+    result = []
+    for sid, text in zip(ids, texts):
+        if budget <= 0:
+            break
+        if text:
+            result.append((sid, text[:budget]))
+            budget -= len(result[-1][1])
+    return tuple(result)
+
+
+class LabEngine(AbstractContextManager):
+    def __init__(self, plan: Plan, *, store: Store | None = None,
+                 path: Path | str = ":memory:", ranker: Ranker | None = None,
+                 decide: ToolDecision | None = None, embed: Embed | None = None,
+                 allow_later_same_day: bool = False):
+        if plan.status == "planned":
+            raise ValueError(f"{plan.id} has no implementation")
+        self.cfg = dict(plan.strategies)
+        if self.cfg["D3"] in ("dense", "hybrid") and embed is None:
+            raise ValueError("embedding provider required")
+        if self.cfg["D1"] in ("tool", "skill", "hybrid") and decide is None:
+            raise ValueError("tool decision required")
+        self.decide = decide
+        self.allow_later = allow_later_same_day
+        if ranker is None:
+            from .retrieval import rank
+            def ranker(history, request, strategies):
+                return rank(history, request, strategies, embed=embed)
+        self.rank = ranker
+        if store is not None:
+            self.store = store
+        elif self.cfg["B1"] == "sqlite":
+            self.store = SQLiteStore(path)
+        elif self.cfg["B1"] == "memory":
+            self.store = MemoryStore()
+        else:
+            raise ValueError("unsupported storage")
+
+    def ingest(self, session: Session):
+        if not session.id or session.at.utcoffset() is None or (
+                session.expires and session.expires.utcoffset() is None):
+            raise ValueError("session ID and timezone-aware dates required")
+        if self.cfg["A2"] == "explicit" and not session.pinned:
+            return
+        if self.cfg["A1"] == "user":
+            session = replace(session, turns=tuple(t for t in session.turns if t.role == "user"))
+            if not session.turns:
+                return
+        self.store.put(session)
+
+    def forget(self, sid: str):
+        self.store.delete(sid)
+
+    def retrieve(self, request: Request) -> Result:
+        query, skill, decision = trigger(request, self.cfg, self.decide)
+        trace = dict(decision=decision, skill_chars=len(skill))
+        if query is None:
+            return Result(Ranking(()), False, (), trace)
+        rows = project(self.store.all(), request, self.cfg, self.allow_later)
+        if self.cfg["B2"] == "facts":
+            # Index explicit source keys together with their supporting text.
+            rows = tuple(replace(s, turns=(Turn("fact", s.key), *s.turns)) if s.key else s
+                         for s in rows)
+        by_id = {s.id: s for s in rows}
+        start = perf_counter_ns()
+        ranking = self.rank(rows, replace(request, text=query), self.cfg)
+        elapsed = (perf_counter_ns()-start)/1e6
+        ids = ranking.ids
+        if len(ids) > request.k or len(ids) != len(set(ids)) or not set(ids) <= by_id.keys():
+            raise ValueError("invalid ranker output")
+        context = render(by_id, ids, request.budget, self.cfg["D5"])
+        trace.update(eligible=len(rows), rank_ms=elapsed, context_chars=sum(len(t) for _,t in context))
+        return Result(ranking, True, context, trace)
+
+    def close(self):
+        self.store.close()
+
+    def __exit__(self, *args):
+        self.close()

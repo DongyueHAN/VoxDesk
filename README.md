@@ -33,6 +33,20 @@
 
 Windows 11 + PowerShell：仓根 `.\start.ps1`。
 
+### 离线记忆实验
+
+从检出实验代码的仓根运行，使用 Python 3.11+、NumPy 和带 FTS5 的 SQLite。无需启动语音服务。默认使用合成开发集，不读个人聊天记录。
+
+```powershell
+python -m memory_lab --list
+python -m memory_lab.matrix
+python -m memory_lab --dataset zh --experiments EXP-0006 EXP-0012 --k 1
+python -m memory_lab --dataset longmemeval --fetch --jobs 4 --experiments EXP-0004 EXP-0036 EXP-0037 EXP-0038
+python -m memory_lab --dataset locomo --fetch --experiments EXP-0004 EXP-0032
+```
+
+`--fetch` 显式允许下载公开语料。用 `--data` 指定缓存目录，用 `--output` 指向可写的本地运行目录。默认分别为 `.scratch/memory-lab/data` 和 `out/memory-runs`。查看[实验约定与依赖](docs/spec/conditioning.md#离线记忆实验)和[首批成绩清单](memory_lab/results/receipts-001-007.jsonl)。
+
 ## 文档地图（阅读顺序）
 
 | 顺序 | 文档 | 解决什么 |

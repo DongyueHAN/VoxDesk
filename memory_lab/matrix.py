@@ -25,7 +25,7 @@ AXES = {
     "D2": ("查询理解", "D1", "raw clean tokens aliases time reference local llm decompose oracle"),
     "D3": ("召回", "D2 B3 C2", "recent literal boolean bm25 tfidf dense sql graph links hybrid legacy"),
     "D4": ("排序", "D3", "recent score time importance rrf weighted mmr cross llm"),
-    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate"),
+    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate matched fair"),
 }
 
 
@@ -75,6 +75,10 @@ def build():
     add(32, "中英文词法与 LSA 融合", 24, B3="lsa_mixed")
     add(33, "保留限定条件的原句提炼", 6, A3="extract")
     add(34, "一跳链接扩展", 6, C4="links")
+    add(35, "英文 BM25 首段截取", 4, D5="snippet")
+    add(36, "英文 BM25 分层预算", 4, D5="layered")
+    add(37, "英文 BM25 命中轮次优先", 4, D5="matched")
+    add(38, "英文 BM25 会话均分预算", 4, D5="fair")
     return plans
 
 

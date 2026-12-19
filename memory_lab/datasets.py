@@ -96,7 +96,7 @@ def longmemeval(path: Path, *, verify_hash: bool = True) -> Iterable[Case]:
         evidence = set() if qid.endswith("_abs") else set(row["answer_session_ids"])
         if not evidence.issubset(row["haystack_session_ids"]):
             raise ValueError(f"missing gold session for {qid}")
-        history, gold = [], set()
+        history, gold, excerpts = [], set(), []
         sessions = zip(row["haystack_session_ids"], row["haystack_dates"],
                        row["haystack_sessions"], strict=True)
         for i, (original_id, date, messages) in enumerate(sessions):
@@ -105,8 +105,11 @@ def longmemeval(path: Path, *, verify_hash: bool = True) -> Iterable[Case]:
             history.append(Session(sid, _lme_date(date), turns))
             if original_id in evidence:
                 gold.add(sid)
+                excerpts.extend((sid, m["content"].strip()) for m in messages
+                                if m.get("has_answer") is True and m["content"].strip())
         request = Request(row["question"], _lme_date(row["question_date"]))
-        yield Case(qid, row["question_type"], tuple(history), request, frozenset(gold))
+        yield Case(qid, row["question_type"], tuple(history), request, frozenset(gold),
+                   evidence=tuple(excerpts))
 
 
 _MONTHS = "January February March April May June July August September October November December".split()

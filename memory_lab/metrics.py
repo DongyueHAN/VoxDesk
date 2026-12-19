@@ -40,6 +40,10 @@ def score(case: Case, result: Result) -> dict[str, float | int | None]:
     k = case.request.k
     ranked = result.ranking.ids[:k]
     context = {sid for sid, text in result.context if text.strip()}
+    texts = dict(result.context)
+    labelled = {sid for sid, text in case.evidence if text}
+    covered = {sid for sid, text in case.evidence if text and text in texts.get(sid, "")}
+    measurable = bool(case.gold) and case.gold <= labelled
     wanted, actual = case.needs_recall, result.triggered
     return {
         **_rank_scores(case.gold, ranked, k),
@@ -47,6 +51,7 @@ def score(case: Case, result: Result) -> dict[str, float | int | None]:
         "context_empty": int(not context),
         "context_recall": len(case.gold & context) / len(case.gold) if case.gold else None,
         "context_complete": int(case.gold <= context) if case.gold else None,
+        "whole_turn_complete": int(case.gold <= covered) if measurable else None,
         "ranked_forbidden": int(not case.forbidden.isdisjoint(ranked)),
         "forbidden": int(not case.forbidden.isdisjoint(context)),
         "triggered": int(actual),

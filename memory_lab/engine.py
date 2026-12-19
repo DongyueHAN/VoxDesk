@@ -66,13 +66,26 @@ def project(rows, req, cfg, allow_later):
     return tuple(row for row in rows if row.id in keep)
 
 
-def render(rows, ids, budget, mode):
+def render(rows, ids, budget, mode, terms=()):
     texts = [rows[sid].text for sid in ids]
+    if mode == "matched":
+        # In-session reranking uses query vocabulary alone. Divide the budget
+        # between sessions before giving any spare room to earlier ranks.
+        from .retrieval import _tokens
+        words = set(terms)
+        texts = []
+        for sid in ids:
+            def relevance(turn):
+                return len(words.intersection(_tokens(turn.text, False)))
+            turns = sorted(rows[sid].turns, key=relevance, reverse=True)
+            texts.append(" ".join(t.text for t in turns))
     if mode == "snippet":
         texts = [body[:160] for body in texts]
-    elif mode == "layered":
+    elif mode in ("layered", "matched", "fair"):
         # First allocate previews to all hits, then expand in rank order.
-        preview = min(80, budget // max(1, len(ids)))
+        preview = budget // max(1, len(ids))
+        if mode == "layered":
+            preview = min(80, preview)
         reserved = sum(min(len(t), preview) for t in texts)
         for i, text in enumerate(texts):
             reserved -= min(len(text), preview)
@@ -186,7 +199,7 @@ class LabEngine(AbstractContextManager):
         if len(ids) > request.k or len(ids) != len(set(ids)) or not set(ids) <= by_id.keys():
             raise ValueError("invalid ranker output")
         view = original if self.cfg["A3"] == "sourced" else by_id
-        context = render(view, ids, request.budget, self.cfg["D5"])
+        context = render(view, ids, request.budget, self.cfg["D5"], ranking.details.get("terms", ()))
         trace.update(eligible=len(rows), rank_ms=elapsed, context_chars=sum(len(t) for _,t in context))
         return Result(ranking, True, context, trace)
 

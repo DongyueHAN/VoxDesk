@@ -54,6 +54,9 @@ class Case:
     gold: frozenset[str]  # empty for a negative probe
     needs_recall: bool | None = None
     forbidden: frozenset[str] = frozenset()
+    # Optional evaluator-only excerpts. Require at least one whole labelled
+    # turn in every gold session for a positive text-coverage result.
+    evidence: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

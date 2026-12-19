@@ -3,7 +3,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import unittest
 
-from memory_lab.contracts import Session, Turn, Request
+from memory_lab.contracts import Session, Turn, Request, Case
+from memory_lab.metrics import score
 from memory_lab.engine import LabEngine
 from memory_lab.matrix import PLANS
 
@@ -14,6 +15,19 @@ SOURCE = Session("a", NOW-timedelta(days=1), (Turn("user","数据库索引 [[b]]
 
 
 class MatrixTests(unittest.TestCase):
+    def test_context_id_is_not_evidence_text(self):
+        req = replace(Q, text="transaction", budget=40)
+        t = "transaction committed"
+        row = replace(SOURCE, turns=(Turn("assistant", "intro "*50), Turn("user", t)))
+        probe = Case("test", "probe", (row,), req, frozenset({"a"}), evidence=(("a",t),))
+        for n, expected in [(38, 0), (37, 1)]:
+            with LabEngine(PLANS[f"EXP-{n:04d}"]) as engine:
+                engine.ingest(row)
+                result = engine.retrieve(req)
+                self.assertEqual(score(probe,result)["context_complete"], 1)
+                self.assertEqual(score(probe,result)["whole_turn_complete"], expected)
+                self.assertIsNone(score(replace(probe,evidence=()),result)["whole_turn_complete"])
+
     def test_ready_plans_round_trip(self):
         for plan in PLANS.values():
             if plan.status == "ready":

@@ -111,6 +111,7 @@ def evaluate(args):
 def aggregate(rows):
     result = dict(
         n=len(rows),
+        turn_labelled=sum(r["scores"]["whole_turn_complete"] is not None for r in rows),
         positives=sum(bool(r["gold"]) for r in rows),
         stages=dict(Counter(r["stage"] for r in rows)),
     )

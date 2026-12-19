@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from memory_lab.matrix import PLANS
 from memory_lab.runner import run, digest
@@ -11,6 +12,10 @@ from memory_lab.runner import run, digest
 
 class RunTests(unittest.TestCase):
     def setUp(self):
+        # Unit tests do not require a checkout or inherited Git environment.
+        git = patch("memory_lab.runner.git", side_effect=lambda cmd,*_: "0"*40 if cmd=="rev-parse" else "")
+        git.start()
+        self.addCleanup(git.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

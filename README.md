@@ -31,7 +31,20 @@
 
 ## 怎么跑
 
-Windows 11 + PowerShell：仓根 `.\start.ps1`。
+Windows 11 默认准备 DSH 开发插件。使用 Node 22+ 和已装好 requirements.txt 的 Python 3.11+ 环境。在仓根运行以下命令。
+
+~~~powershell
+npm ci --prefix platforms/windows/arch/plugin --ignore-scripts
+$env:VOXDESK_ROOT = $PWD.Path
+$env:VOXDESK_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
+.\start.ps1
+node --test tests/dsh.test.mjs
+~~~
+
+在继承上述环境的 DSH 0.3.0-rc.4 独立测试配置中加载 platforms/windows/arch/plugin。脚本不安装宿主、不修改日用配置。先在桌面组件选择服务商和模型，再从 VoxDesk 侧栏发送文字。需单独启动旧 Web 时用 .\start.ps1 -Web。
+
+- 对话由 VoxDesk 管理。所选模型可能收到当前文本、上下文及召回内容。生成后的记录不随播放打断撤销。模型变更需要重新授权语音，旧历史授权无效。文字和语音各自维持会话，使用同一个 VoxDesk 事件库。离线 memory_lab 不接入生产路径。
+- [Windows 构建说明](platforms/windows/README-source-review.md) 列出语音依赖和来源。缺语音资源时可单独验证文字。测试使用合成数据和模拟宿主，无需模型或麦克风。
 
 ### 离线记忆实验
 

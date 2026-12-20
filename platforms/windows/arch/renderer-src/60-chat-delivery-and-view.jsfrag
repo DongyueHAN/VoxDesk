@@ -1,0 +1,75 @@
+  const id='voxdesk-chat';
+  function ActiveChat(){
+    const active=React.useSyncExternalStore(fn=>ctx.layout.panelInfo.subscribe(fn),
+      ()=>ctx.layout.panelInfo.getSnapshot().activePanelId);
+    return active===id?h(Chat):null;
+  }
+  function Chat(){
+    const [draft,setDraft]=useState('');
+    const [answer,setAnswer]=useState('');
+    const [cost,setCost]=useState('');
+    const [busy,setBusy]=useState(false);
+    const [route,setRoute]=useState(null);
+    const flight=useRef(null);
+    function refresh(){
+      try{
+        const saved=JSON.parse(localStorage.getItem('voxdesk.route.v1'));
+        setRoute(typeof saved?.provider==='string'&&typeof saved.model==='string'?saved:null);
+      }
+      catch{setRoute(null)}
+    }
+    useEffect(()=>{
+      refresh();
+      window.addEventListener('purple-dsh-route-changed',refresh);
+      return ()=>{
+        window.removeEventListener('purple-dsh-route-changed',refresh);
+        flight.current?.abort();
+      };
+    },[]);
+    async function send(e){
+      if(!e.nativeEvent.isTrusted||!route||!draft.trim()||flight.current)return;
+      const ctrl=new AbortController();
+      flight.current=ctrl;
+      setBusy(true);
+      setAnswer('');
+      setCost('');
+      try{
+        const response=await fetch(new URL('/voxdesk-live/v1/dsh/chat',document.baseURI),{
+          method:'POST',signal:ctrl.signal,credentials:'same-origin',cache:'no-store',
+          headers:{'Content-Type':'application/json','X-Purple-Intent':'voxdesk-chat'},
+          body:JSON.stringify({text:draft,provider:route.provider,model:route.model,consent:'voxdesk-v1'})
+        });
+        const result=await response.json();
+        if(!response.ok)throw Error(result.code);
+        setAnswer(result.text);
+        setCost(result.calls+' 次模型请求 · '+result.toolRounds+' 轮工具调用 · '+
+          (result.usage?'输入 '+result.usage.prompt_tokens+' / 输出 '+result.usage.completion_tokens+' tokens':'用量未完整返回'));
+        setDraft('');
+      }catch(e){
+        setAnswer(ctrl.signal.aborted?'已停止等待，请核对本机记录。':
+          e.message==='typed-invalid'?'请检查输入。工作和权限操作请在 DSH 原会话处理。':
+          '请求未完成。请检查模型授权和 VoxDesk 本机服务。');
+      }finally{
+        flight.current=null;
+        setBusy(false);
+      }
+    }
+    return h('section',{style:{padding:'2rem',maxWidth:720,margin:'auto',lineHeight:1.7}},
+      h('h2',{},'VoxDesk · 文字对话'),
+      h('p',{},route?route.provider+' / '+route.model:'请先在小紫桌面组件的模型设置中选择模型。'),
+      h('button',{disabled:busy,onClick:refresh},'同步组件的模型选择'),
+      h('p',{},'发送后，VoxDesk 会在本机保存对话。消息、上下文和召回的记忆可能发给上方模型并产生用量。'),
+      h('textarea',{placeholder:'输入消息',value:draft,disabled:busy,maxLength:2000,
+        style:{width:'100%',minHeight:120,padding:12,border:'1px solid #aaa',borderRadius:10},
+        onChange:e=>setDraft(e.target.value)}),
+      h('button',{onClick:busy?()=>flight.current?.abort():send,disabled:!busy&&(!route||!draft.trim()),
+        style:{padding:'8px 18px',borderRadius:12,background:'#684bb3',color:'white'}},busy?'停止':'发送'),
+      h('div',{'aria-live':'polite',style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}},busy?'正在回答…':answer),
+      h('small',{},cost));
+  }
+  ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:id},ActiveChat));
+  ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({
+    name:'sidebar.panellist',id,order:44,label:()=> 'VoxDesk'
+  },()=>h('span',{},'紫')));
+}
+const bundledWakeClips=__XIAOZI_CUES__;

@@ -26,8 +26,8 @@
 | ID | 分诊 | 进度 | 阻塞 | 可独立验收的交付 |
 |---|---|---|---|---|
 | MEM-01 | — | done | 无 | 长消息开头、末尾和后续独立消息三种更正都能从工具与注入回查，保留旧会话级基线 |
-| MEM-02 | ready-for-agent | proposed | MEM-01 | 交叉片段定位与分额策略，固定排名，复算跨预算和题型退化，冻结旧实验号 |
-| MEM-03 | ready-for-agent | proposed | MEM-02 | 对照原文与提炼、主动与被动，按宿主分别报漏调、误调、问答、拒答和成本 |
+| MEM-02 | — | done | MEM-01 | 固定排名、交叉片段定位与分额，按预算和题型[复核退化](../memory_lab/results/paired-20261221.json)，冻结已测实验号 |
+| MEM-03 | ready-for-agent | proposed | MEM-02 | 对照原文与提炼、主动与被动，按宿主分别报漏调、误调、问答、拒答和成本，回归无关提问 zh-088、zh-093 |
 | MEM-04 | ready-for-agent | proposed | 无 | 临时更正本轮可见，换角色不带私有历史，调速不改变 Persona，覆盖失效和回退 |
 | MEM-05 | ready-for-agent | proposed | 无 | 用户区分计划、执行和验证，可回查证据，只有计划时不宣称已完成 |
 | MEM-06 | ready-for-agent | proposed | MEM-02 | 固定可见性和预算，对照词法、精确向量与混合检索，独立比较加速前后输出 |

@@ -139,3 +139,22 @@ class MatrixTests(unittest.TestCase):
             engine.ingest(replace(SOURCE,pinned=True,source="document",key="课程"))
             engine.ingest(replace(SOURCE,id="b",key="课程",at=NOW))
             self.assertEqual(engine.retrieve(Q).ranking.ids, ("a",))
+
+    def test_paired_grid_definitions(self):
+        directory = Path(__file__).resolve().parents[1] / "memory_lab" / "results"
+        lock = json.loads((directory / "plans-0039-0049.json").read_bytes())
+        self.assertEqual(set(lock), {f"EXP-{n:04d}" for n in range(39, 50)})
+        for eid, expected in lock.items():
+            self.assertEqual(hashlib.sha256(encode(asdict(PLANS[eid])).encode()).hexdigest(),
+                             expected, eid)
+
+    def test_long_chinese_stress_replays_without_private_sessions(self):
+        from memory_lab.zh_stress import evaluate
+
+        results = evaluate()
+        self.assertTrue(all(row["forbidden"] == 0 for row in results.values()))
+        self.assertEqual(results["2000/all/EXP-0042"]["n"], 24)
+        self.assertEqual(results["2000/all/EXP-0044"]["facts"], 24)
+        directory = Path(__file__).resolve().parents[1] / "memory_lab" / "results"
+        self.assertEqual(results, json.loads((directory / "paired-20261221.json").read_bytes())
+                         ["synthetic_zh"])

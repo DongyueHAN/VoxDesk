@@ -229,6 +229,18 @@ def _keyword_variant(keyword: str) -> str | None:
     return None
 
 
+def excerpt_span(body: str, keyword: str) -> tuple[int, int]:
+    """Offsets in stripped message text. Time-only queries keep the prefix."""
+    size = HIT_TEXT_CHARS
+    start = 0
+    if len(body) > size and keyword:
+        match = re.search(re.escape(keyword), body, re.IGNORECASE)
+        if match:
+            before = max(0, (size - len(keyword)) // 3)
+            start = min(len(body) - size, max(0, match.start() - before))
+    return start, min(len(body), start + size)
+
+
 def recall(
     query: str,
     *,
@@ -270,7 +282,8 @@ def recall(
     for row in reversed(rows):  # search_messages 升序返回；回忆要最近优先
         body = str(row.get("text") or "").strip()
         if len(body) > HIT_TEXT_CHARS:
-            body = body[:HIT_TEXT_CHARS]
+            start, end = excerpt_span(body, keyword)
+            body = body[start:end]
             truncated = True
         cost = len(body) + 48
         if used + cost > max_chars:
@@ -321,10 +334,12 @@ def format_hits(result: dict) -> str:
 
 
 def format_injection(result: dict, *, max_chars: int = INJECT_CHARS) -> str:
-    """把 recall 结果整理成每轮注入的 system 内容；无命中返回空串（不插）。"""
+    return injection_preview(result, max_chars=max_chars)[0]
+
+
+def injection_preview(result: dict, *, max_chars: int = INJECT_CHARS) -> tuple[str, int]:
+    """最终注入文本及按顺序实际装入的命中条数。"""
     hits = result.get("hits") or []
-    if not hits:
-        return ""
     lines = [INJECT_HEADER]
     used = len(INJECT_HEADER)
     for hit in hits:
@@ -334,9 +349,7 @@ def format_injection(result: dict, *, max_chars: int = INJECT_CHARS) -> str:
             break
         lines.append(line)
         used += len(line) + 1
-    if len(lines) == 1:
-        return ""
-    return "\n".join(lines)
+    return ("\n".join(lines) if len(lines) > 1 else ""), len(lines) - 1
 
 
 def recall_mode(value: str | None = None) -> str:

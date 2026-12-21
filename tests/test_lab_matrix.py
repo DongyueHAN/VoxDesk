@@ -42,6 +42,24 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual(score(probe,result)["whole_turn_complete"], expected)
                 self.assertIsNone(score(replace(probe,evidence=()),result)["whole_turn_complete"])
 
+    def test_application_replay_preserves_message_offsets_and_injection_limit(self):
+        from memory_lab.delivery import replay_delivery
+
+        fact = "数据库计划改为周五，周三已取消。"
+        rows = tuple(replace(SOURCE, id=str(i), turns=(
+            Turn("user", "甲" * 2100), Turn("user", "乙" * 320 + fact),
+        )) for i in range(4))
+        replay = replay_delivery(rows, Q)
+        self.assertIn(fact, replay["tool"])
+        self.assertIn(fact, replay["inject"])
+        self.assertEqual(len(replay["hits"]), 4)
+        self.assertEqual(sum(h["injected"] for h in replay["hits"]), 2)
+        for hit in replay["hits"]:
+            msg = rows[int(hit["session"])].turns[hit["turn"]].text
+            self.assertEqual(hit["turn"], 1)
+            self.assertIn(fact, msg[hit["start"]:hit["end"]])
+            self.assertIn(msg[hit["start"]:hit["end"]], replay["tool"])
+
     def test_ready_plans_round_trip(self):
         for plan in PLANS.values():
             if plan.status == "ready":

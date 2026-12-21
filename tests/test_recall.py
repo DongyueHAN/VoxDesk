@@ -257,6 +257,19 @@ class RecallSearchTests(StoreCase):
         self.assertEqual(len(result["hits"]), 1)
         self.assertLessEqual(len(result["hits"][0]["text"]), recall.HIT_TEXT_CHARS)
 
+    def test_correction_survives_both_delivery_modes(self):
+        fact = "紫藤计划改为周五，周三已取消。"
+        for turns in [(fact + "甲" * 320,), ("甲" * 320 + fact,),
+                      ("甲" * 2100, fact), ("甲" * 800 + fact + "乙" * 800,)]:
+            with self.subTest(count=len(turns)), EventStore(":memory:") as db:
+                for text in turns:
+                    db.append_message("s", {"role": "user", "text": text})
+                result = recall.recall("紫藤计划", store=db)
+                tool = recall.RecallToolExecutor(FakeTools(), db)
+                self.assertIn(fact, tool.execute("recall", {"query": "紫藤计划"})[0])
+                self.assertIn(fact, recall.format_injection(result))
+                self.assertLessEqual(len(result["hits"][0]["text"]), 300)
+
     def test_result_shape_is_structured(self) -> None:
         result = self.recall("预算")
         self.assertEqual(

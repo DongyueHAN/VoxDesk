@@ -75,7 +75,7 @@ python -m memory_lab --dataset locomo --fetch --experiments EXP-0004 EXP-0032
 | 8 | [docs/adr/0008-data-carrier-single-file-typed-projections.md](docs/adr/0008-data-carrier-single-file-typed-projections.md) | 数据载体：单文件 + 类型化投影 + 资产清单 |
 | 9 | [docs/adr/0009-audio-leave-machine-explicit-opt-in.md](docs/adr/0009-audio-leave-machine-explicit-opt-in.md) | 隐私决策：音频默认不出机，显式 opt-in 例外 |
 | 10 | [docs/spec/conditioning.md](docs/spec/conditioning.md) | A 线 spec：Persona / Policy / Skill / Recall |
-| 11 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：GPT-SoVITS v5 HTTP 接入与托管降级 |
+| 11 | [docs/spec/tts-gsv.md](docs/spec/tts-gsv.md) | B 线 spec：Web GPT-SoVITS 与 Windows 小紫声线边界 |
 | 12 | [docs/spec/llm-providers.md](docs/spec/llm-providers.md) | C 线 spec：五厂商模板与 usage 归一化 |
 | 13 | [docs/spec/deployment-demo.md](docs/spec/deployment-demo.md) | M2 spec：受控演示部署（口令/限流/免费额度/BYOK） |
 | 14 | [docs/design/user-signals.md](docs/design/user-signals.md) | 尾注信号面设计 |

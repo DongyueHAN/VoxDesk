@@ -25,7 +25,7 @@ AXES = {
     "D2": ("查询理解", "D1", "raw clean tokens aliases time reference local llm decompose oracle"),
     "D3": ("召回", "D2 B3 C2", "recent literal boolean bm25 tfidf dense sql graph links hybrid legacy"),
     "D4": ("排序", "D3", "recent score time importance rrf weighted mmr cross llm"),
-    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate matched fair"),
+    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate matched fair weighted window window_weighted"),
 }
 
 
@@ -79,10 +79,30 @@ def build():
     add(36, "英文 BM25 分层预算", 4, D5="layered")
     add(37, "英文 BM25 命中轮次优先", 4, D5="matched")
     add(38, "英文 BM25 会话均分预算", 4, D5="fair")
-    return plans
+    add(39, "英文 BM25 开头动态分额", 38, D5="weighted")
+    add(40, "英文 BM25 命中窗口均分", 38, D5="window")
+    add(41, "英文 BM25 命中窗口动态分额", 40, D5="window_weighted")
+    # Freeze the ranges. New grids append new IDs, never reorder old cells.
+    for offset, mode in enumerate(("fair", "weighted", "window", "window_weighted")):
+        for base, content in ((42, "raw"), (46, "extract")):
+            n = base + offset
+            parent = 12 if content == "raw" else n - 4
+            add(n, f"中文 {content} {mode}", parent, A3=content, D5=mode)
+            for delta, trigger, skill in ((8, "tool", "none"), (16, "rules", "none"),
+                                          (24, "hybrid", "none"), (32, "skill", "index")):
+                status = "ready" if trigger == "rules" else "external"
+                add(n + delta, f"中文 {content} {mode} {trigger}", n, status,
+                    D1=trigger, E1=skill)
+    add(82, "中文角色隔离关闭召回", 42, D1="off")
+    return dict(sorted(plans.items()))
 
 
 PLANS = build()
+SUITES = {
+    "en-grid": tuple(f"EXP-{i:04d}" for i in (37, 38, 39, 40, 41)),
+    "zh-grid": tuple(f"EXP-{i:04d}" for i in range(42, 50)),
+    "zh-host": tuple(f"EXP-{i:04d}" for i in range(42, 83)),
+}
 
 if __name__ == "__main__":
     print(json.dumps({"modules": AXES, "plans": [asdict(p) for p in PLANS.values()]},

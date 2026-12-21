@@ -60,6 +60,42 @@ class MatrixTests(unittest.TestCase):
             self.assertIn(fact, msg[hit["start"]:hit["end"]])
             self.assertIn(msg[hit["start"]:hit["end"]], replay["tool"])
 
+    def test_crossed_window_plans_load_local_evidence_without_changing_rank(self):
+        fact = "My otter adopted a red bicycle."
+        row = replace(SOURCE, turns=(Turn("assistant", "intro " * 80),
+                                     Turn("user", fact), Turn("assistant", "tail " * 80)))
+        for n in (38, 39, 40, 41):
+            with self.subTest(plan=n), LabEngine(PLANS[f"EXP-{n:04d}"]) as lab:
+                lab.ingest(row)
+                got = lab.retrieve(Request("What did the otter adopt?", NOW, budget=65))
+                self.assertEqual(got.ranking.ids, ("a",))
+                text = dict(got.context)["a"]
+                self.assertEqual(fact in text, n in (40, 41))
+                self.assertLessEqual(len(text), 65)
+                self.assertIn(text, row.text)
+
+    def test_chinese_combinations_trade_quota_without_leaking_other_roles(self):
+        from memory_lab.matrix import SUITES
+
+        combos = SUITES["zh-grid"]
+        self.assertEqual(len(combos), 8)
+        observed = set()
+        for eid in combos:
+            plan = PLANS[eid]
+            strategy = plan.strategies
+            observed.add((strategy["A3"], strategy["D5"]))
+            with LabEngine(plan) as lab:
+                for i in range(6):
+                    lab.ingest(replace(SOURCE, id=str(i), persona="乙" if not i else "甲",
+                                       turns=(Turn("user", "填" * 410 + "数据库计划调整到周一。"),)))
+                for budget in (1, 4, 100, 1000):
+                    got = lab.retrieve(replace(Q, budget=budget, persona="甲"))
+                    self.assertNotIn("0", got.ranking.ids)
+                    self.assertLessEqual(got.trace["context_chars"], budget)
+                    if strategy["D5"].startswith("window") and budget >= 100:
+                        self.assertIn("数据库计划调整到周一。", got.context[0][1])
+        self.assertEqual(len(observed), 8)
+
     def test_ready_plans_round_trip(self):
         for plan in PLANS.values():
             if plan.status == "ready":

@@ -199,7 +199,14 @@ class LabEngine(AbstractContextManager):
         if len(ids) > request.k or len(ids) != len(set(ids)) or not set(ids) <= by_id.keys():
             raise ValueError("invalid ranker output")
         view = original if self.cfg["A3"] == "sourced" else by_id
-        context = render(view, ids, request.budget, self.cfg["D5"], ranking.details.get("terms", ()))
+        mode = self.cfg["D5"]
+        terms = ranking.details.get("terms", ())
+        if mode in ("window", "weighted", "window_weighted"):
+            from .windows import load_windows
+
+            context, trace["spans"] = load_windows(view, ids, request.budget, mode, terms)
+        else:
+            context = render(view, ids, request.budget, mode, terms)
         trace.update(eligible=len(rows), rank_ms=elapsed, context_chars=sum(len(t) for _,t in context))
         return Result(ranking, True, context, trace)
 

@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from .matrix import PLANS
+from .matrix import PLANS, SUITES
 from .runner import run
 
 
@@ -12,9 +12,9 @@ def main():
     p.add_argument("--dataset", choices=("zh", "longmemeval", "locomo"), default="zh")
     p.add_argument("--data", type=Path, default=Path(".scratch/memory-lab/data"))
     p.add_argument("--output", type=Path, default=Path("out/memory-runs"))
-    p.add_argument(
-        "--experiments", nargs="+", choices=list(PLANS), default=["EXP-0005", "EXP-0006"]
-    )
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--experiments", nargs="+", choices=list(PLANS))
+    selection.add_argument("--suite", choices=SUITES)
     p.add_argument("--list", action="store_true")
     p.add_argument("--fetch", action="store_true", help="允许下载所选公开集并校验")
     p.add_argument("--limit", type=int)
@@ -27,6 +27,11 @@ def main():
     )
     host.add_argument("--replay-path", type=Path)
     args = vars(p.parse_args())
+    suite = args.pop("suite")
+    if suite:
+        args["experiments"] = list(SUITES[suite])
+    elif not args["experiments"]:
+        args["experiments"] = ["EXP-0005", "EXP-0006"]
     if args.pop("list"):
         for eid, plan in PLANS.items():
             print(eid, plan.status, plan.name)

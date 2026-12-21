@@ -1,4 +1,4 @@
-"""Offline host decisions for EXP-0018…0022. No host or LLM is called here."""
+"""Offline host decisions for registered tool strategies. No host or LLM is called here."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,10 @@ import re
 
 from .contracts import Request
 
-_EXPERIMENTS = {f"EXP-{n:04d}" for n in range(18, 23)}
+from .matrix import PLANS
+
+_EXPERIMENTS = {p.id for p in PLANS.values()
+                if p.strategies["D1"] in ("tool", "skill", "hybrid")}
 _REQUIRED = {"experiment", "case_id", "query"}
 
 
@@ -45,7 +48,7 @@ def load_replay(path: Path) -> dict[tuple[str, str], str | None]:
                     raise ValueError("expected experiment, case_id, query and optional usage")
                 experiment, case_id, query = row["experiment"], row["case_id"], row["query"]
                 if not _nonblank(experiment) or experiment not in _EXPERIMENTS:
-                    raise ValueError("expected EXP-0018 through EXP-0022")
+                    raise ValueError("expected a registered host experiment")
                 if not _nonblank(case_id) or case_id != case_id.strip():
                     raise ValueError("invalid case_id")
                 if query is not None and not _nonblank(query):

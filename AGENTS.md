@@ -30,6 +30,11 @@
 
 见 `README.md` 的「文档地图（阅读顺序）」节；阅读顺序以 README 为权威。
 
+## Agent skills
+
+- Issue tracker 使用自定义 Markdown 票板，分诊、规格与拆票均遵循 [现有分工](docs/agents/domain.md)。不另建本地或远端票板。
+- Triage labels 使用五种默认分诊标签，完成状态单列。领域文档沿用根术语表与单一 ADR 目录。
+
 ## 指针
 
 - **术语**：根 `GLOSSARY.md` 是唯一术语表；消费规则见 `docs/agents/domain.md`。

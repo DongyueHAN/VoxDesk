@@ -102,7 +102,25 @@ def render(rows, ids, budget, mode, terms=()):
     return tuple(result)
 
 
-class LabEngine(AbstractContextManager):
+def LabEngine(plan: Plan, *, allow_later_same_day=False, **options):
+    """Keep historical semantics only for the original EXP-0001…0082 definitions."""
+    from .matrix import LEGACY
+    if plan.id in LEGACY:
+        if plan.strategies != LEGACY[plan.id]:
+            raise ValueError("frozen experiment changed; use assemble() or a new plan ID")
+        return _LegacyEngine(plan, allow_later_same_day=allow_later_same_day, **options)
+    from .plugins import assemble
+    from .matrix import AXES
+    if plan.status == "planned" or set(plan.strategies) != set(AXES):
+        raise ValueError("new experiments require an executable, complete 18-axis plan")
+    if allow_later_same_day:
+        raise ValueError("plugin experiments require a strict cutoff")
+    if "ranker" in options or "store" in options:
+        raise ValueError("register replacements by axis for plugin experiments")
+    return assemble(plan.strategies, **options)
+
+
+class _LegacyEngine(AbstractContextManager):
     def __init__(self, plan: Plan, *, store: Store | None = None,
                  path: Path | str = ":memory:", ranker: Ranker | None = None,
                  decide: ToolDecision | None = None, embed: Embed | None = None,

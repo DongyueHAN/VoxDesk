@@ -29,6 +29,15 @@ AXES = {
 }
 
 
+PLUGIN_DEFAULTS = dict(
+    A1="dialogue", A2="all", A3="raw", A4="pool",
+    B1="memory", B2="session", B3="ngram",
+    C1="expiry", C2="coexist", C3="scoped", C4="none",
+    D1="always", D2="raw", D3="boolean", D4="score", D5="fair",
+    E1="none", E2="shared",
+)
+
+
 def build():
     plans = {}
     defaults = {axis: choices.split()[0] for axis, (_, _, choices) in AXES.items()}
@@ -94,11 +103,18 @@ def build():
                 add(n + delta, f"中文 {content} {mode} {trigger}", n, status,
                     D1=trigger, E1=skill)
     add(82, "中文角色隔离关闭召回", 42, D1="off")
+    add(83, "插件组装基线", **PLUGIN_DEFAULTS)
+    add(84, "插件按时间重排", 83, D4="recent")
+    add(85, "插件命中窗口", 83, D5="window")
+    add(86, "插件提炼后摘要", 83, "external", A3="extract", B2="summary_tree")
     return dict(sorted(plans.items()))
 
 
 PLANS = build()
+# Only the frozen definitions may enter the legacy conditional engine.
+LEGACY = {f"EXP-{n:04d}": PLANS[f"EXP-{n:04d}"].strategies.copy() for n in range(1, 83)}
 SUITES = {
+    "plugins": ("EXP-0083", "EXP-0084", "EXP-0085"),
     "en-grid": tuple(f"EXP-{i:04d}" for i in (37, 38, 39, 40, 41)),
     "zh-grid": tuple(f"EXP-{i:04d}" for i in range(42, 50)),
     "zh-host": tuple(f"EXP-{i:04d}" for i in range(42, 83)),

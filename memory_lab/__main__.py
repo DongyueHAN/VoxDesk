@@ -15,6 +15,9 @@ def main():
     selection = p.add_mutually_exclusive_group()
     selection.add_argument("--experiments", nargs="+", choices=list(PLANS))
     selection.add_argument("--suite", choices=SUITES)
+    selection.add_argument("--compose", nargs="+", metavar="AXIS=NAME",
+                           help="从 EXP-0083 默认值按轴替换插件")
+    selection.add_argument("--plugins", action="store_true", help="列出可执行插件及依赖")
     p.add_argument("--list", action="store_true")
     p.add_argument("--fetch", action="store_true", help="允许下载所选公开集并校验")
     p.add_argument("--limit", type=int)
@@ -28,7 +31,21 @@ def main():
     host.add_argument("--replay-path", type=Path)
     args = vars(p.parse_args())
     suite = args.pop("suite")
-    if suite:
+    if args.pop("plugins"):
+        import json
+        from .plugins import default_registry
+        print(json.dumps(default_registry().catalog(), indent=2))
+        return
+    if args["compose"]:
+        choices = {}
+        for assignment in args["compose"]:
+            axis, sep, value = assignment.partition("=")
+            if not sep or axis in choices or not value:
+                p.error(f"expected one choice per axis: {assignment}")
+            choices[axis] = value
+        args["compose"] = choices
+        args["experiments"] = []
+    elif suite:
         args["experiments"] = list(SUITES[suite])
     elif not args["experiments"]:
         args["experiments"] = ["EXP-0005", "EXP-0006"]

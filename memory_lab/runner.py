@@ -21,7 +21,7 @@ from time import perf_counter_ns
 from .chinese import chinese
 from .datasets import SOURCES, download, longmemeval, locomo
 from .engine import LabEngine
-from .matrix import PLANS
+from .matrix import LEGACY, PLANS
 from .metrics import score
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,8 +50,8 @@ def reserve(base: Path):
 
 
 def evaluate(args):
-    case, eid, later, host, replay = args
-    plan = PLANS[eid]
+    case, plan, later, host, replay = args
+    eid = plan.id
     decide = embed = summarize = None
     if host == "scripted":
         from .host import scripted
@@ -164,9 +164,19 @@ def run(
     fetch=False,
     scripted=False,
     replay_path=None,
+    compose=None,
 ):
     if min(k, budget, jobs) < 1 or (limit is not None and limit < 1):
         raise ValueError("positive k, budget, jobs and limit required")
+    if compose is not None:
+        if experiments or replay_path:
+            raise ValueError("custom plugins cannot use registered IDs or replay files")
+        from .plugins import compose_plan
+        custom = compose_plan(compose)
+        definitions = {custom.id: custom}
+        experiments = [custom.id]
+    else:
+        definitions = {eid: PLANS[eid] for eid in experiments}
     if not experiments or len(set(experiments)) != len(experiments):
         raise ValueError("select distinct experiments")
     if scripted and replay_path:
@@ -178,7 +188,7 @@ def run(
 
         replay = load_replay(replay_path)
     for eid in experiments:
-        plan = PLANS[eid]
+        plan = definitions[eid]
         if plan.status == "planned" or (
             plan.status == "external"
             and (host == "none" or host == "replay" and plan.strategies["D1"] == "always")
@@ -191,7 +201,11 @@ def run(
         spec = SOURCES[dataset]
         source = download(dataset, data) if fetch else data / spec.filename
         cases = {"longmemeval": longmemeval, "locomo": locomo}[dataset](source)
-    plans = [asdict(PLANS[e]) for e in experiments]
+    plans = [asdict(definitions[e]) for e in experiments]
+    legacy = [eid in LEGACY for eid in experiments]
+    if dataset == "longmemeval" and any(legacy) and not all(legacy):
+        raise ValueError("run legacy and strict plugin time policies separately")
+    later = dataset == "longmemeval" and all(legacy)
     import numpy
 
     conf = dict(
@@ -202,7 +216,7 @@ def run(
         jobs=jobs,
         limit=limit,
         host=host,
-        allow_later_same_day=dataset == "longmemeval",
+        allow_later_same_day=later,
         replay_sha256=digest(replay_path) if replay_path else None,
     )
     info = dict(
@@ -237,9 +251,9 @@ def run(
             case = replace(case, request=replace(case.request, k=k, budget=budget))
             for eid in experiments:
                 row = {}
-                if replay_path and PLANS[eid].status == "external":
+                if replay_path and definitions[eid].status == "external":
                     row["query"] = replay[eid, case.id]
-                yield case, eid, dataset == "longmemeval", host, row
+                yield case, definitions[eid], later, host, row
 
     groups = {eid: [] for eid in experiments}
     pool = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None

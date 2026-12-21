@@ -79,3 +79,16 @@ class LiveTests(unittest.TestCase):
             summarize(rows[:-1], labels)
         with self.assertRaises(ValueError):
             summarize(rows, dict(labels, off="U"))
+
+    def test_explicit_lookup_is_confined_to_first_tool_request(self):
+        from memory_lab.live import LOOKUP, SYSTEM
+        seen = []
+
+        def chat(messages, tools):
+            seen.append(messages[0]["content"])
+            return completion(calls=[tool("青禾展览")]) if tools else completion("周六")
+
+        question(self.p, "raw_tool", chat, explicit=True)
+        self.assertEqual(seen, [LOOKUP, SYSTEM])
+        question(self.p, "off", chat, explicit=True)
+        self.assertEqual(seen[-1], SYSTEM)

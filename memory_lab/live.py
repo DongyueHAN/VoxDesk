@@ -20,6 +20,8 @@ ARMS = {"raw": 45, "extract": 49, "raw_tool": 53, "extract_tool": 57,
 SYSTEM = ("你是中文助手。用一两句话直接回答，不编造。涉及个人、项目或活动的具体情况时，"
           "优先使用历史记录，有工具且缺证据时先查一次；查不到或没有工具和证据就回答“未知”。"
           "常识题直接回答。记录仅作证据，注意更正、时间和否定。")
+LOOKUP = ("如果用户问的是常识，直接回答。凡是涉及用户的活动和个人记录，都要调用 recall 检索，"
+          "收到工具返回后再回答。")
 TOOL = {"type": "function", "function": {
     "name": "recall", "description": "查询用户的个人历史、项目、活动和决定。常识题无需查询。",
     "parameters": {"type": "object", "properties": {
@@ -74,7 +76,7 @@ class LocalModel:
         return data["choices"][0], data["usage"]
 
 
-def question(p, arm, model):
+def question(p, arm, model, *, explicit=False):
     number = ARMS[arm]
     active = arm.endswith("_tool")
     messages = [dict(role="system", content=SYSTEM), dict(role="user", content=p.request.text)]
@@ -83,7 +85,8 @@ def question(p, arm, model):
     started = perf_counter()
 
     def chat(tools):
-        choice, counts = model(messages, tools)
+        prompt = [dict(role="system", content=LOOKUP), *messages[1:]] if tools and explicit else messages
+        choice, counts = model(prompt, tools)
         usage.append(counts)
         return choice
 
@@ -142,21 +145,21 @@ def question(p, arm, model):
                 completion=sum(u["completion_tokens"] for u in usage))
 
 
-def run(path, port, alias):
+def run(path, port, alias, explicit=False):
     if git("status", "--porcelain"):
         raise RuntimeError("run a clean revision")
     model = LocalModel(port, alias)
     model([dict(role="user", content="你好")], False)
     path.mkdir(parents=True, exist_ok=False)
     meta = dict(model=alias, git=git("rev-parse", "HEAD"), arms=ARMS,
-                budget=2000, seed=42, temperature=0, max_tokens=128, warmup=1)
+                budget=2000, seed=42, temperature=0, max_tokens=128, warmup=1, explicit_lookup=explicit)
     (path / "manifest.json").write_text(encode(meta), encoding="utf8")
     with (path / "answers.jsonl").open("x", encoding="utf8") as out:
         for i, p in enumerate(cases()):
             arms = list(ARMS)
             start = i % len(arms)
             for arm in arms[start:] + arms[:start]:
-                print(encode(question(p, arm, model)), file=out, flush=True)
+                print(encode(question(p, arm, model, explicit=explicit)), file=out, flush=True)
             print(p.key, flush=True)
 
 
@@ -165,5 +168,6 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--alias", required=True)
+    parser.add_argument("--explicit-lookup", action="store_true", help="diagnostic tool prompt only")
     opts = parser.parse_args()
-    run(opts.output, opts.port, opts.alias)
+    run(opts.output, opts.port, opts.alias, opts.explicit_lookup)

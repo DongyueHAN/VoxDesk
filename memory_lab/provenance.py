@@ -55,6 +55,13 @@ class Chunk:
     source: Source
     start: int
     end: int
+    parent_sid: str = ""
+    previous_id: str | None = None
+    next_id: str | None = None
+
+
+def partition_id(root: Chunk, start: int, end: int):
+    return _digest(root.id, start, end)
 
 
 @dataclass(frozen=True)
@@ -119,7 +126,7 @@ def make_chunk(original: Session, projected: Session) -> Chunk:
     source = source_of(original)
     key = _digest(source.kind, source.id, source.version, _snapshot(original),
                   _content(projected))
-    return Chunk(key, source, 0, len(projected.text))
+    return Chunk(key, source, 0, len(projected.text), original.id)
 
 
 def _record_id(index: int, turn: Turn):
@@ -150,7 +157,11 @@ def _checksum(snapshot: str, ev: Evidence):
 def locate(original: Session, projected: Session, chunk: Chunk, start: int, end: int
            ) -> tuple[Evidence, ...]:
     """Map [start,end) to zero or more literal spans, excluding synthetic join spaces."""
-    if chunk != make_chunk(original, projected):
+    root = make_chunk(original, projected)
+    if chunk != root and not (
+            chunk.source == root.source and chunk.parent_sid == original.id
+            and 0 <= chunk.start < chunk.end <= root.end
+            and chunk.id == partition_id(root, chunk.start, chunk.end)):
         raise ValueError("stale chunk")
     if type(start) is not int or type(end) is not int or not chunk.start <= start < end <= chunk.end:
         raise ValueError("invalid excerpt bounds")

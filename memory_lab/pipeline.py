@@ -9,8 +9,8 @@ from types import MappingProxyType
 from events import TZ
 from .contracts import (Candidate, CandidateRanking, Excerpt, Ranking, Request, Result,
                         RouteScore, Session)
-from . import provenance
-from .plugin_search import Query
+from . import chunking, postprocess, provenance
+from .plugin_search import Query, run_queries, transform_query
 
 
 def _same_source(a, b):
@@ -37,6 +37,10 @@ def _candidates(axis, ranking, rows, k):
     return tuple(allowed[sid] for sid in ids)
 
 
+def _parent(row):
+    return row.parent if isinstance(row, chunking.ChunkRow) else row
+
+
 def _recall(initial, rows, original):
     if not isinstance(initial.details, dict):
         raise ValueError("invalid D3 metadata")
@@ -57,8 +61,10 @@ def _recall(initial, rows, original):
                     or (score is not None and (type(score) not in (int, float) or not isfinite(score)))):
                 raise ValueError("invalid D3 route rank or score")
             scores.append(RouteScore(name, rank, score))
-        chunk = provenance.make_chunk(original[row.id], row)
-        spans = (provenance.locate(original[row.id], row, chunk, chunk.start, chunk.end)
+        parent = _parent(row)
+        source = original[parent.id]
+        chunk = row.chunk if isinstance(row, chunking.ChunkRow) else provenance.make_chunk(source, row)
+        spans = (provenance.locate(source, parent, chunk, chunk.start, chunk.end)
                  if chunk.start < chunk.end else ())
         result.append(Candidate(row.id, chunk, tuple(scores), position, original_spans=spans))
     return CandidateRanking(initial.ids, initial.details, tuple(result))
@@ -75,11 +81,14 @@ def _prefix(ranking, candidates, k):
     return CandidateRanking(ids, details, selected)
 
 
-def _context(rows, excerpts, budget, original, candidates):
+def _context(rows, excerpts, budget, original, candidates, *, expand=False):
     available = {s.id: s for s in rows}
     context, evidence, spans = [], [], []
     for item in excerpts:
-        if isinstance(item, Excerpt):
+        expanded = isinstance(item, postprocess.ParentExcerpt)
+        if expanded and not expand:
+            raise ValueError("D5 cannot expand a parent in this mode")
+        if expanded or isinstance(item, Excerpt):
             sid, text, start, end = item
         else:
             # Legacy custom D5 plugins can return pairs only for unambiguous text.
@@ -92,6 +101,8 @@ def _context(rows, excerpts, budget, original, candidates):
                 raise ValueError("D5 requires explicit offsets for repeated text")
             end = start + len(text)
         row = available.pop(sid, None)
+        if expanded:
+            row = _parent(row)
         if (row is None or not isinstance(text, str) or not text
                 or type(start) is not int or type(end) is not int
                 or not 0 <= start < end <= len(row.text) or row.text[start:end] != text):
@@ -100,8 +111,12 @@ def _context(rows, excerpts, budget, original, candidates):
         if budget < 0:
             raise ValueError("D5 exceeded budget")
         context.append((sid, text))
+        parent = _parent(row)
+        source = original[parent.id]
+        chunk = provenance.make_chunk(source, parent) if expanded else candidates[sid].chunk
+        a, b = start + chunk.start, end + chunk.start
         spans.append((sid, start, end))
-        evidence.extend(provenance.locate(original[sid], row, candidates[sid].chunk, start, end))
+        evidence.extend(provenance.locate(source, parent, chunk, a, b))
     return tuple(context), tuple(evidence), spans
 
 
@@ -153,6 +168,20 @@ class Pipeline(AbstractContextManager):
             rows = _check_rows(axis, rows, call(axis, rows, request))
         return rows
 
+    def _prepare(self, rows, original, call):
+        for axis in ("A3", "A4"):
+            rows = _check_rows(axis, rows, call(axis, rows), projection=True)
+        output = call("B2", rows)
+        if isinstance(output, chunking.Partitions):
+            return chunking.materialize(original, rows, output)
+        return _check_rows("B2", rows, output, projection=True)
+
+    def index_rows(self) -> tuple[Session, ...]:
+        """Explicit offline build only. A query must still narrow its own view."""
+        rows = tuple(s for s in self.store.all() if s.allowed)
+        return self._prepare(rows, {s.id: s for s in rows},
+                             lambda axis, *args: self._bound[axis](*args))
+
     def resolve(self, evidence: provenance.Evidence, request: Request) -> str:
         """Recheck visibility and version, including after forgetting or supersession."""
         rows = self._visible(request, lambda axis, *args: self._bound[axis](*args))
@@ -181,10 +210,11 @@ class Pipeline(AbstractContextManager):
         trace["skill_chars"] = len(skill)
         text = call("D1", request, skill)
         if text is None:
+            trace["query"] = dict(original=request.text, trigger=None, subqueries=[])
             return Result(Ranking(()), False, (), trace)
         if not isinstance(text, str):
             raise ValueError("D1 must return a query or None")
-        query = call("D2", replace(request, text=text))
+        query = transform_query(call, request, text, self.cfg["D2"])
         if not isinstance(query, Query) or not isinstance(query.text, str):
             raise ValueError("D2 must return a Query")
         since = date.fromisoformat(query.since) if query.since else date.min
@@ -194,14 +224,15 @@ class Pipeline(AbstractContextManager):
 
         rows = self._visible(request, call, since, until)
         original = {s.id: s for s in rows}
-        for axis in ("A3", "A4", "B2"):
-            rows = _check_rows(axis, rows, call(axis, rows), projection=True)
+        rows = self._prepare(rows, original, call)
         trace["eligible"] = len(rows)
         index = call("B3", rows)
-        initial = call("D3", index, query, limits.candidate_k)
+        initial = run_queries(call, index, query, limits.candidate_k, rows, trace, request.text, text)
         rows = _candidates("D3", initial, rows, limits.candidate_k)
         recalled = _recall(initial, rows, original)
         candidates = {c.sid: c for c in recalled.candidates}
+        if any(isinstance(row, chunking.ChunkRow) for row in rows):
+            trace["parents"] = {row.id: _parent(row).id for row in rows}
         trace["recalled"] = recalled.ids
         trace["candidates"] = [asdict(c) for c in recalled.candidates]
 
@@ -213,8 +244,17 @@ class Pipeline(AbstractContextManager):
         view = final[:limits.context_k]
         bounded = replace(request, k=limits.context_k, budget=limits.context_budget,
                           **asdict(limits))
+        mode = self.cfg["D5"]
+        if mode in ("passthrough", "dedup", "expand", "compress"):
+            fresh = self._visible(request, call, since, until)
+            current = {s.id: s for s in fresh}
+            if any(current.get(_parent(s).id) != original[_parent(s).id] for s in view):
+                raise ValueError("D5 source changed or unavailable")
         excerpts = call("D5", view, delivery, bounded)
-        context, evidence, spans = _context(view, excerpts, limits.context_budget, original, candidates)
+        if isinstance(excerpts, postprocess.Delivery):
+            trace["delivery"] = excerpts.report
+        context, evidence, spans = _context(view, excerpts, limits.context_budget, original,
+                                            candidates, expand=mode == "expand")
         chars = sum(len(t) for _, t in context)
         trace.update(context_chars=chars, spans=spans, evidence=[asdict(e) for e in evidence],
                      counts=dict(candidates=len(recalled.ids), reranked=len(ranking.ids),

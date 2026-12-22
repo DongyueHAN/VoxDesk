@@ -51,6 +51,13 @@ class RouteTests(TestCase):
         for mode in registry.catalog()["D5"]:
             with self.subTest(mode=mode):
                 fn = registry.select({"D5": mode})[1]["D5"].function
+                if mode in {"passthrough", "dedup", "expand", "compress"}:
+                    # Literal evidence modes must not clip a turn to a matching prefix.
+                    delivery = fn((s,), ranking, request)
+                    self.assertEqual(delivery.excerpts, ())
+                    self.assertEqual(delivery.report["issues"], {"a": "budget"})
+                    self.assertEqual(delivery.report["status"], "insufficient")
+                    continue
                 start = len("database example ") if mode.startswith("window") else 0
                 self.assertEqual(fn((s,), ranking, request),
                                  (Excerpt("a", "database", start, start + 8),))

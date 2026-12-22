@@ -38,11 +38,15 @@ def score(case: Case, result: Result) -> dict[str, float | int | None]:
     labels enter the trigger confusion matrix. Empty context is not a QA verdict.
     """
     k = case.request.limits.rerank_k
-    ranked = result.ranking.ids[:k]
-    context = {sid for sid, text in result.context if text.strip()}
-    texts = dict(result.context)
+    parents = result.trace.get("parents", {})
+    ranked = tuple(parents.get(sid, sid) for sid in result.ranking.ids[:k])
+    texts = {}
+    for sid, text in result.context:
+        if text.strip():
+            texts.setdefault(parents.get(sid, sid), []).append(text)
+    context = set(texts)
     labelled = {sid for sid, text in case.evidence if text}
-    covered = {sid for sid, text in case.evidence if text and text in texts.get(sid, "")}
+    covered = {sid for sid, text in case.evidence if text and any(text in t for t in texts.get(sid, ()))}
     measurable = bool(case.gold) and case.gold <= labelled
     wanted, actual = case.needs_recall, result.triggered
     return {

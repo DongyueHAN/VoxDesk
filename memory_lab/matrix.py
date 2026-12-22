@@ -13,8 +13,8 @@ AXES = {
     "A3": ("提炼", "A2", "raw pattern structured ner llm_fact llm_summary verified sourced extract"),
     "A4": ("分类", "A3", "pool coala domain entity labels clusters hierarchy"),
     "B1": ("存储", "A4", "memory jsonl markdown sqlite sqlite_vec vector graph multiple"),
-    "B2": ("组织", "B1", "session timeline chunk tree facts graph links event summary_tree"),
-    "B3": ("索引", "B2", "scan btree fts ngram flat hnsw ivf adjacency mixed lsa lsa_mixed"),
+    "B2": ("组织", "B1", "session timeline chunk tree facts graph links event summary_tree turn window structure"),
+    "B3": ("索引", "B2", "scan btree fts ngram flat hnsw ivf adjacency mixed lsa lsa_mixed persistent"),
     "C4": ("关联", "B2", "none exact near entity cluster links periodic skill reflection"),
     "E2": ("角色", "", "shared fixed dynamic bound independent isolated split adaptive"),
     "C3": ("作用域", "B1 E2", "scoped user project persona task inherit split permissions"),
@@ -22,10 +22,10 @@ AXES = {
     "C2": ("冲突", "C1 C4", "coexist latest overwrite priority versions bitemporal evidence ask rebuild"),
     "E1": ("技能加载", "E2", "none full index explicit model rules dense layered feedback"),
     "D1": ("检索触发", "E1", "always off tool skill rules hybrid oracle"),
-    "D2": ("查询理解", "D1", "raw clean tokens aliases time reference local llm decompose oracle"),
-    "D3": ("召回", "D2 B3 C2", "recent literal boolean bm25 tfidf dense sql graph links hybrid legacy"),
-    "D4": ("排序", "D3", "recent score time importance rrf weighted mmr cross llm"),
-    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate matched fair weighted window window_weighted"),
+    "D2": ("查询理解", "D1", "raw clean tokens aliases time reference local llm decompose oracle multi"),
+    "D3": ("召回", "D2 B3 C2", "recent literal boolean bm25 tfidf dense sql graph links hybrid legacy lexical exact rrf weighted"),
+    "D4": ("排序", "D3", "recent score time importance rrf weighted mmr cross llm cross_encoder"),
+    "D5": ("上下文加载", "D4", "budget full recent top snippet adjacent layered expand adaptive investigate matched fair weighted window window_weighted passthrough dedup compress"),
 }
 
 

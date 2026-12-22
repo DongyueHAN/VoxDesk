@@ -2,6 +2,7 @@
 from dataclasses import replace
 from functools import partial
 
+from . import chunking
 from .contracts import Session, Turn
 from .evolution import extract
 from .storage import MemoryStore, SQLiteStore
@@ -76,6 +77,9 @@ def install(registry):
     add("B1", "memory", lambda *, path: MemoryStore(), providers=("path",))
     add("B1", "sqlite", SQLiteStore, providers=("path",))
     add("B2", "session", lambda rows: rows)
+    for name, split in (("turn", chunking.records), ("window", chunking.windows),
+                        ("structure", partial(chunking.records, structure=True))):
+        add("B2", name, partial(chunking.partition, split=split))
     add("B2", "summary_tree", _summary, providers=("summarize",))
     add("E2", "shared", lambda rows, request: tuple(s for s in rows if not s.persona))
     add("E2", "split", _split)

@@ -74,10 +74,13 @@ class Registry:
 
 
 def default_registry():
-    from . import plugin_data, plugin_search
+    from . import plugin_data, plugin_search, hybrid, postprocess, rerank
     registry = Registry()
     plugin_data.install(registry)
     plugin_search.install(registry)
+    hybrid.install(registry)
+    rerank.install(registry)
+    postprocess.install(registry)
     return registry
 
 
@@ -99,6 +102,8 @@ def assemble(overrides=None, *, registry=None, path=":memory:", **providers):
     registry = registry if registry is not None else default_registry()
     config, selected = registry.select({} if overrides is None else overrides)
     providers["path"] = path
+    if "vector_index" in providers:
+        providers["vector_index"] = getattr(providers["vector_index"], "dense_scores", None)
     bound = {}
     for axis, spec in selected.items():
         for key in spec.providers:

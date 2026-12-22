@@ -90,6 +90,13 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 - 在进程内扩展时，新建 `registry = default_registry()`，调用 `registry.register("D4", "reverse", reverse)`，再用 `assemble({"D4": "reverse"}, registry=registry)`。完整例子见[逐轴测试](../../tests/test_plugin_assembly.py)。插件限受信任的本地代码，运行时不加载外部脚本。替换后检查调用次数、其他轴配置及实际交付。内置插件和历史算法可以共用底层函数。
 - [流水线](../../memory_lab/pipeline.py)先按身份和时间限定来源，解决冲突后排除过期项，再做提炼、分类、组织与索引。精排只能从已召回集合选取，交付片段必须来自对应排名项的可见投影，累计不得超预算。以每题 trace 的 selected、writes、executed 和 recalled 还原实际路径。writes 统计建库及写入阶段调用，executed 仅含本次查询，跳过检索时不计未调用阶段。
 
+### 分块、向量与交叉复核
+
+- 建库与查询使用同一组提炼和分块策略。先写入隔离语料，再调用 `index.sync(pipe.index_rows())`。全量同步只编码新增或变化项，并删除消失的块。变更模型、维度或编码规则时更新版本并指定 `rebuild=True`。遗忘后同步清理派生库。禁止以单次请求的可见子集覆盖全库。
+- 持久索引以 `assemble({"B2":"turn","B3":"persistent","D3":"rrf"}, vector_index=index)` 注入。查询按当前可见块精确检索。RRF 与加权融合按块去重，会话评分按父级去重，重复块仍占用排名。多查询只接受调用方按请求授权的别名和指代映射，子查询不得写入原文。
+- 原文展开复核父级版本和可见性。检查 `trace.delivery` 的证据不足标记，即使已有文本，也不能用缺少更正或相互冲突的片段断言答案。抽取式压缩只按词项和限定词保留轮次，未覆盖的语义冲突仍须独立检查。
+- [交叉评测](../../memory_lab/cross_eval.py)用本地 ONNX Runtime、`tokenizers==0.22.2` 和 llama.cpp。运行 `python -m memory_lab.cross_eval --models MODELS --completion LLAMA_COMPLETION --gguf QWEN3_GGUF --out REPORT.json`。在 MODELS 的 `bge-small-zh-v1.5` 与 `bge-reranker-base` 子目录各放对应的 `model.onnx` 和 `tokenizer.json`。两路输入上限均为 512 tokens。每题启动新进程，答案耗时包含加载。只有四道合成题，限分层诊断。
+
 ### 候选与证据回查
 
 - [来源契约](../../memory_lab/provenance.py)按来源种类、标识与版本区分记录。工具结果沿父记录回查调用和消息，文档保留原版本及页段位置。投影区间和记录内原文区间均按字符计，左闭右开。无唯一对应的派生文本不得作为原文证据。

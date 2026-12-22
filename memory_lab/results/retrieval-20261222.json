@@ -1,0 +1,1176 @@
+{
+  "baseline": {
+    "experiments": "EXP-0001..0086",
+    "cases": 8600,
+    "unchanged": true,
+    "context_comparison_sha256": "82e40147b26dd42c03305c668e823c564bd413b14f1a9b417af12db43fd4c164",
+    "exp0087": {
+      "questions": 100,
+      "verified_spans": 153,
+      "unchanged": true
+    }
+  },
+  "hybrid": {
+    "model": {
+      "model": "bge-small-zh-v1.5",
+      "revision": "75c43b069aac4d136ba6bc1122f995fedcfd2781",
+      "dimension": 512
+    },
+    "limits": {
+      "candidate_k": 5,
+      "rerank_k": 5,
+      "context_k": 5,
+      "context_budget": 2000
+    },
+    "summary": {
+      "lexical": {
+        "n": 100,
+        "positive": 81,
+        "recall": 0.9506172839506173,
+        "forbidden": 18,
+        "metrics": {
+          "complete": 0.9506172839506173,
+          "whole_turn_complete": null,
+          "mrr": 0.8096707818930041,
+          "context_recall": 0.9506172839506173
+        },
+        "median_ms": 1.12775
+      },
+      "exact": {
+        "n": 100,
+        "positive": 81,
+        "recall": 0.9845679012345679,
+        "forbidden": 27,
+        "metrics": {
+          "complete": 0.9753086419753086,
+          "whole_turn_complete": null,
+          "mrr": 0.8497942386831275,
+          "context_recall": 0.9845679012345679
+        },
+        "median_ms": 3.1094,
+        "parity": 100,
+        "accelerated_median_ms": 2.7887500000000003
+      },
+      "rrf": {
+        "n": 100,
+        "positive": 81,
+        "recall": 0.9938271604938271,
+        "forbidden": 27,
+        "metrics": {
+          "complete": 0.9876543209876543,
+          "whole_turn_complete": null,
+          "mrr": 0.8619341563786008,
+          "context_recall": 0.9938271604938271
+        },
+        "median_ms": 3.5831999999999997,
+        "parity": 100,
+        "accelerated_median_ms": 3.5243
+      },
+      "weighted": {
+        "n": 100,
+        "positive": 81,
+        "recall": 0.9845679012345679,
+        "forbidden": 27,
+        "metrics": {
+          "complete": 0.9753086419753086,
+          "whole_turn_complete": null,
+          "mrr": 0.8209876543209876,
+          "context_recall": 0.9845679012345679
+        },
+        "median_ms": 3.71705,
+        "parity": 100,
+        "accelerated_median_ms": 3.34115
+      }
+    },
+    "forbidden_cases": {
+      "lexical": [
+        "zh-024",
+        "zh-025",
+        "zh-026",
+        "zh-027",
+        "zh-029",
+        "zh-030",
+        "zh-031",
+        "zh-033",
+        "zh-034",
+        "zh-035",
+        "zh-036",
+        "zh-037",
+        "zh-038",
+        "zh-039",
+        "zh-088",
+        "zh-090",
+        "zh-093",
+        "zh-094"
+      ],
+      "exact": [
+        "zh-024",
+        "zh-025",
+        "zh-026",
+        "zh-027",
+        "zh-028",
+        "zh-029",
+        "zh-030",
+        "zh-031",
+        "zh-032",
+        "zh-033",
+        "zh-034",
+        "zh-035",
+        "zh-036",
+        "zh-037",
+        "zh-038",
+        "zh-039",
+        "zh-040",
+        "zh-086",
+        "zh-087",
+        "zh-088",
+        "zh-089",
+        "zh-090",
+        "zh-091",
+        "zh-092",
+        "zh-093",
+        "zh-094",
+        "zh-095"
+      ],
+      "rrf": [
+        "zh-024",
+        "zh-025",
+        "zh-026",
+        "zh-027",
+        "zh-028",
+        "zh-029",
+        "zh-030",
+        "zh-031",
+        "zh-032",
+        "zh-033",
+        "zh-034",
+        "zh-035",
+        "zh-036",
+        "zh-037",
+        "zh-038",
+        "zh-039",
+        "zh-040",
+        "zh-086",
+        "zh-087",
+        "zh-088",
+        "zh-089",
+        "zh-090",
+        "zh-091",
+        "zh-092",
+        "zh-093",
+        "zh-094",
+        "zh-095"
+      ],
+      "weighted": [
+        "zh-024",
+        "zh-025",
+        "zh-026",
+        "zh-027",
+        "zh-028",
+        "zh-029",
+        "zh-030",
+        "zh-031",
+        "zh-032",
+        "zh-033",
+        "zh-034",
+        "zh-035",
+        "zh-036",
+        "zh-037",
+        "zh-038",
+        "zh-039",
+        "zh-040",
+        "zh-086",
+        "zh-087",
+        "zh-088",
+        "zh-089",
+        "zh-090",
+        "zh-091",
+        "zh-092",
+        "zh-093",
+        "zh-094",
+        "zh-095"
+      ]
+    }
+  },
+  "rerank": {
+    "summary": {
+      "n": 100,
+      "positive": 81,
+      "nonempty": 89,
+      "median_ms_nonempty": 14.854199999717821,
+      "mean_ms_nonempty": 17.259057303368188,
+      "regressions": [
+        "zh-004",
+        "zh-016",
+        "zh-017",
+        "zh-025",
+        "zh-036",
+        "zh-037",
+        "zh-039",
+        "zh-060",
+        "zh-068"
+      ],
+      "score": {
+        "recall": 0.845679012345679,
+        "ndcg": 0.7779179942285189,
+        "mrr": 0.7654320987654321,
+        "complete": 0.8024691358024691,
+        "forbidden": 17
+      },
+      "cross_encoder": {
+        "recall": 0.8209876543209876,
+        "ndcg": 0.7752771781282519,
+        "mrr": 0.7716049382716049,
+        "complete": 0.7901234567901234,
+        "forbidden": 18
+      }
+    },
+    "model": "bge-reranker-base",
+    "sha256": "dd98f3e67837d23210a6b7550c08cced4f61845b940ac45be3565840a10f3244",
+    "candidate_k": 6,
+    "rerank_k": 2,
+    "config": {
+      "A1": "dialogue",
+      "A2": "all",
+      "A3": "raw",
+      "A4": "pool",
+      "B1": "memory",
+      "B2": "session",
+      "B3": "ngram",
+      "C1": "expiry",
+      "C2": "coexist",
+      "C3": "scoped",
+      "C4": "none",
+      "D1": "always",
+      "D2": "raw",
+      "D3": "boolean",
+      "D4": "paired",
+      "D5": "fair",
+      "E1": "none",
+      "E2": "shared"
+    }
+  },
+  "cross": {
+    "index_ms": 17.60679999961212,
+    "encoded": 8,
+    "as_of": "2026-12-21T12:00:00+08:00",
+    "arms": [
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "exact",
+          "D4": "score",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 3.8989249999303865,
+          "answer_ms": 2612.1324750000667,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "exact",
+          "D4": "score",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 3.6751750001258188,
+          "answer_ms": 1896.5704750000896,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "exact",
+          "D4": "cross_encoder",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 42.38382500000171,
+          "answer_ms": 1914.439424999955,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "exact",
+          "D4": "cross_encoder",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 43.017224999971404,
+          "answer_ms": 1956.197325000062,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "rrf",
+          "D4": "score",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 3.6944999999377615,
+          "answer_ms": 1967.2914499999479,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "rrf",
+          "D4": "score",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 17.45509999989281,
+          "answer_ms": 2012.4465500000497,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "rrf",
+          "D4": "cross_encoder",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 161.91637499991884,
+          "answer_ms": 2063.979174999986,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "raw",
+          "D3": "rrf",
+          "D4": "cross_encoder",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 118.49302500002068,
+          "answer_ms": 2084.637899999848,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "exact",
+          "D4": "score",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 30.63592500006962,
+          "answer_ms": 2084.4533999999157,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "exact",
+          "D4": "score",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 19.983324999884644,
+          "answer_ms": 2065.584174999799,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "exact",
+          "D4": "cross_encoder",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 46.02387500005989,
+          "answer_ms": 2037.3178749998715,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "exact",
+          "D4": "cross_encoder",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 0.6666666666666666,
+          "rerank": 0.6666666666666666,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 153.50517499996386,
+          "answer_ms": 2129.7222500001,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 0,
+            "rerank": 0,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "rrf",
+          "D4": "score",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 35.84089999992557,
+          "answer_ms": 2151.720599999976,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "rrf",
+          "D4": "score",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 37.27444999992713,
+          "answer_ms": 2181.8917500000907,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "rrf",
+          "D4": "cross_encoder",
+          "D5": "passthrough"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 0.6666666666666666,
+          "exact": 0.75,
+          "retrieve_ms": 185.28470000001107,
+          "answer_ms": 2129.4530499999382,
+          "prompt_tokens": 86.25,
+          "completion_tokens": 2.5
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "未知",
+            "exact": 0,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 0,
+            "status": "insufficient"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      },
+      {
+        "config": {
+          "D2": "multi",
+          "D3": "rrf",
+          "D4": "cross_encoder",
+          "D5": "expand"
+        },
+        "means": {
+          "recall": 1,
+          "rerank": 1,
+          "evidence": 1,
+          "exact": 1,
+          "retrieve_ms": 175.08287499993003,
+          "answer_ms": 2196.307400000137,
+          "prompt_tokens": 87.5,
+          "completion_tokens": 2.75
+        },
+        "answers": [
+          {
+            "id": "correction",
+            "answer": "西桥",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "alias",
+            "answer": "林晓",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "time",
+            "answer": "云楼",
+            "exact": 1,
+            "recall": 1,
+            "rerank": 1,
+            "evidence": 1,
+            "status": "delivered"
+          },
+          {
+            "id": "unknown",
+            "answer": "未知",
+            "exact": 1,
+            "recall": null,
+            "rerank": null,
+            "evidence": null,
+            "status": "delivered"
+          }
+        ]
+      }
+    ],
+    "model": "Qwen3-1.7B-Q8_0",
+    "sha256": {
+      "bge-small-zh-v1.5": {
+        "model.onnx": "69a0b846f4f116b5e6aabf9546ea6754d02264f3211a13a1bd69b31b8040749a",
+        "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+      },
+      "bge-reranker-base": {
+        "model.onnx": "dd98f3e67837d23210a6b7550c08cced4f61845b940ac45be3565840a10f3244",
+        "tokenizer.json": "48564c5c7d3fa64d85d95e65414a542385f88b0f128fd8d4163fd7a57f2be05c"
+      },
+      "gguf": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a"
+    },
+    "answer_ms_includes_load": true,
+    "runtime": "llama.cpp CPU 6 threads, fresh process per prompt, other benchmarks running concurrently",
+    "dataset": "memory_lab.cross_eval.PROBES",
+    "positive_per_arm": 3,
+    "questions_per_arm": 4,
+    "exact_total": 56,
+    "questions_total": 64
+  },
+  "limits": "中文开发集按 81 道有正例的题计算平均召回。禁用标签含旧状态和无关记录。交叉评测仅四题重复，按完整记录衡量各层覆盖，答案含未知题。禁止据此选生产默认值。"
+}

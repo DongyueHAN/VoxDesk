@@ -30,7 +30,7 @@
 | MEM-03 | — | done | MEM-02 | [本地模型六组问答与触发诊断](../memory_lab/results/live-20261221.json)，含拒答、成本与 zh-088、zh-093。真实 DSH 另验 |
 | MEM-04 | ready-for-agent | proposed | 无 | 临时更正本轮可见，换角色不带私有历史，调速不改变 Persona，覆盖失效和回退 |
 | MEM-05 | ready-for-agent | proposed | 无 | 用户区分计划、执行和验证，可回查证据，只有计划时不宣称已完成。回归尚未执行、已测失败与未测试的区别 |
-| MEM-06 | ready-for-agent | proposed | MEM-02 | 固定可见性和预算，对照词法、精确向量与混合检索，独立比较加速前后输出 |
+| MEM-06 | — | done | MEM-02 | 固定可见性和预算，对照词法、精确向量与混合检索，独立比较加速前后输出 |
 | MEM-07 | ready-for-agent | proposed | MEM-03 | 在隔离 DSH 上复核主动漏查、无关注入和工具链，区分说要查与实际调用。按宿主报告答案与延迟，独立题验证后再选默认策略 |
 | VOICE-01 | ready-for-human | proposed | 无 | 确认本地声线缺失时的降级策略，分别验收设备出声与文字可用性 |
 
@@ -42,13 +42,13 @@
 |---|---|---|---|---|
 | MEM-08 | — | done | 无 | [组装与复核](spec/conditioning.md#水平选用与复核)。对照 18 轴登记可执行策略、依赖、显式直通与固定约束。新方案每轴选择一个实现，拒绝未实现、缺依赖及互相遮蔽的组合。记录实际调用链。替换单轴时用调用计数证明其他阶段仍按约执行，覆盖 A3×B2、D2–D5 和无效配置。权限、时点与预算不可被策略放宽。 |
 | MEM-09 | — | done | MEM-08 | [统一来源与 Candidate 契约](spec/conditioning.md#候选与证据回查)。用会话消息→工具调用→结果及非会话文档版本两类样例，验证 Source、Record、Chunk 与 Evidence 可回查。候选携带稳定标识、原文位置、各路名次和分数。独立设置 candidate_k、rerank_k、context_k 和 context_budget，逐段核验数量。 |
-| MEM-10 | needs-triage | proposed | MEM-09 | B2 Chunking 在索引前选用整会话、轮次、固定重叠窗口或结构分块。保留父记录、版本、偏移和邻接关系，验证边界处的更正及否定可回查。语义分块和 Late Chunking 单列可选对照。 |
-| MEM-11 | needs-triage | proposed | MEM-10 | B3/D3 Embedding 用真实模型预计算并持久化语料向量，查询只编码问题。按模型版本、维度及内容版本校验，覆盖增改删、失效与重建。只在获准候选中精确召回，保留词法基线。 |
-| MEM-12 | needs-triage | proposed | MEM-09 | D4 Reranker 独立接收固定候选，可选直通或真实 Cross-Encoder。替换精排不得重跑召回，用可控逆序验证交付顺序，另用真实模型比较相关性、退化和开销。 |
-| MEM-13 | needs-triage | proposed | MEM-11 | D3 Hybrid Search 显式组合词法与向量，分别保留单路、RRF、加权融合对照。记录每路命中及去重依据，切换融合不改变 D4，结果供 MEM-06 评测。 |
-| MEM-14 | needs-triage | proposed | MEM-09 | D2 Query Transformation 可选原问、时间与别名解析、指代改写、多查询。保存原问和各子查询，保留否定与时间限制。改写不得充当事实或扩大可见范围。 |
-| MEM-15 | needs-triage | proposed | MEM-09 | D5 Post-Retrieval Processing 固定候选对比直通、去重、父级原文展开与压缩。复核权限、版本、来源定位、冲突和预算，保留更正与否定。证据不足显式返回，分别检查工具和注入文本。 |
-| MEM-16 | needs-triage | proposed | MEM-10 至 MEM-15 | 用同一组授权语料跑通 Embedding 召回、独立精排、证据交付和模型回答。交叉开关混合检索、改写与后处理，分报召回、精排、证据、答案和成本，复算历史基线。 |
+| MEM-10 | — | done | MEM-09 | B2 Chunking 在索引前选用整会话、轮次、固定重叠窗口或结构分块。保留父记录、版本、偏移和邻接关系，验证边界处的更正及否定可回查。语义分块和 Late Chunking 单列可选对照。 |
+| MEM-11 | — | done | MEM-10 | B3/D3 Embedding 用真实模型预计算并持久化语料向量，查询只编码问题。按模型版本、维度及内容版本校验，覆盖增改删、失效与重建。只在获准候选中精确召回，保留词法基线。 |
+| MEM-12 | — | done | MEM-09 | D4 Reranker 独立接收固定候选，可选直通或真实 Cross-Encoder。替换精排不得重跑召回，用可控逆序验证交付顺序，另用真实模型比较相关性、退化和开销。 |
+| MEM-13 | — | done | MEM-11 | D3 Hybrid Search 显式组合词法与向量，分别保留单路、RRF、加权融合对照。记录每路命中及去重依据，切换融合不改变 D4，结果供 MEM-06 评测。 |
+| MEM-14 | — | done | MEM-09 | D2 Query Transformation 可选原问、时间与别名解析、指代改写、多查询。保存原问和各子查询，保留否定与时间限制。改写不得充当事实或扩大可见范围。 |
+| MEM-15 | — | done | MEM-09 | D5 Post-Retrieval Processing 固定候选对比直通、去重、父级原文展开与压缩。复核权限、版本、来源定位、冲突和预算，保留更正与否定。证据不足显式返回，分别检查工具和注入文本。 |
+| MEM-16 | — | done | MEM-10 至 MEM-15 | [交叉评测与历史回放](../memory_lab/results/retrieval-20261222.json)。用同一组授权语料跑通 Embedding 召回、独立精排、证据交付和模型回答。交叉开关混合检索、改写与后处理，分报召回、精排、证据、答案和成本，复算历史基线。 |
 
 ## G 线（数据架构 · M2 重开）
 

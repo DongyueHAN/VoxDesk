@@ -1,8 +1,6 @@
 # 票板
 
-三条线并行开发，按票任务图逐票实现并合入集成分支；每张票一个干净窗口，交付前必须**既有测试保持绿**。M1（A/B/C/S 15 票）与 M2（D1–D3、F1–F3 6 票，受控演示）均已交付并合入 `main`（v3.4.0）；M2 范围重开讨论中（见「状态」节）。
-
-票面详情、阻塞边与碰撞面是合并完成前的过程约定，已随交付失效，靠 git 追溯（v3.4.6 前的本文件）；契约与实现决策见各 spec 与 ADR。
+每票使用干净窗口，交付前须通过既有测试。历史票面与阻塞关系见 v3.4.6 前的 Git 记录，版本流水见 [CHANGELOG](../CHANGELOG.md)。
 
 **验收纪律（Q17 裁决）**：性能问题临场分析；不建开销台账，spec 不写性能指标，验收不强制附性能证据。
 
@@ -13,13 +11,7 @@
 
 ## 状态
 
-2026-12-08：M1 全部 15 票已实现并合入 `main`，状态 `proposed → done`。代码评审（Standards/Spec 双轴）提出的问题已在收尾修复 `8a166fa` 处理（隐式信号入口、可执行规则文本、工具边界、就地重新生成、S2 重定向接线、规范清理）。同日 v3.3.0 完成变更记录治理（ADR-0005：单一 CHANGELOG、v 线续号）。
-
-2026-12-08（v3.4.0）：M2 六票 D1–D3 / F1–F3（受控演示）实现并合入 `main`，状态 `proposed → done`。双轴代码评审提出的问题由收尾修复处理（见下「M2 票状态」）；未裁决项按 ADR-0006 取定默认值。
-
-2026-12-09（v3.4.1）：**M2 范围重开**——受控演示已交付，但理想中的 M2 未完结。定制模块（本侧只做接口与机制，组员并行开发面板/豆包电话形态分支，已接 Qwen TTS）、数据架构（会话 / 个人知识 / 角色三类重分类）、音色扩展（预置音色 + 上传/现场录音、音色×模型自由组合、引导式定制）进入 grilling 讨论，**未开票**。可预知冲突登记：预置音色 wav 存 `data/`（gitignored）与"随仓库提供数个定制音色供用户选择"矛盾，分发形态待数据架构决策；相关前后端交互问题仅记录、暂不实施。
-
-2026-12-09（v3.4.10）：**数据架构已开票**——G1 三种数据 CQRS 后端（ADR-0007/0008；grilling Q15/B3 裁决），分发形态矛盾由 ADR-0008 解除（发行音色入 `assets/timbre-packs/`）。定制面板与音色扩展仍在讨论，未开票。
+M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色的分发冲突按 ADR-0008 处理。定制面板和音色扩展仍待讨论，暂不实施。
 
 ## 记忆策略组合与语音接入
 
@@ -36,19 +28,17 @@
 
 ### 记忆追加功能计划（离线）
 
-沿用 18 个职责和原组合评测方式。先验证同一职责能水平选用，再扩展算法。旧 EXP 保留配置、执行口径和成绩。新路径另编号，注明旧方案中合并、替代或未独立执行的阶段。生产存储、权限与默认策略不随实验改变。
-
 | ID | 分诊 | 进度 | 阻塞 | 可独立验收的交付 |
 |---|---|---|---|---|
-| MEM-08 | — | done | 无 | [组装与复核](spec/conditioning.md#水平选用与复核)。对照 18 轴登记可执行策略、依赖、显式直通与固定约束。新方案每轴选择一个实现，拒绝未实现、缺依赖及互相遮蔽的组合。记录实际调用链。替换单轴时用调用计数证明其他阶段仍按约执行，覆盖 A3×B2、D2–D5 和无效配置。权限、时点与预算不可被策略放宽。 |
-| MEM-09 | — | done | MEM-08 | [统一来源与 Candidate 契约](spec/conditioning.md#候选与证据回查)。用会话消息→工具调用→结果及非会话文档版本两类样例，验证 Source、Record、Chunk 与 Evidence 可回查。候选携带稳定标识、原文位置、各路名次和分数。独立设置 candidate_k、rerank_k、context_k 和 context_budget，逐段核验数量。 |
-| MEM-10 | — | done | MEM-09 | B2 Chunking 在索引前选用整会话、轮次、固定重叠窗口或结构分块。保留父记录、版本、偏移和邻接关系，验证边界处的更正及否定可回查。语义分块和 Late Chunking 单列可选对照。 |
-| MEM-11 | — | done | MEM-10 | B3/D3 Embedding 用真实模型预计算并持久化语料向量，查询只编码问题。按模型版本、维度及内容版本校验，覆盖增改删、失效与重建。只在获准候选中精确召回，保留词法基线。 |
-| MEM-12 | — | done | MEM-09 | D4 Reranker 独立接收固定候选，可选直通或真实 Cross-Encoder。替换精排不得重跑召回，用可控逆序验证交付顺序，另用真实模型比较相关性、退化和开销。 |
-| MEM-13 | — | done | MEM-11 | D3 Hybrid Search 显式组合词法与向量，分别保留单路、RRF、加权融合对照。记录每路命中及去重依据，切换融合不改变 D4，结果供 MEM-06 评测。 |
-| MEM-14 | — | done | MEM-09 | D2 Query Transformation 可选原问、时间与别名解析、指代改写、多查询。保存原问和各子查询，保留否定与时间限制。改写不得充当事实或扩大可见范围。 |
-| MEM-15 | — | done | MEM-09 | D5 Post-Retrieval Processing 固定候选对比直通、去重、父级原文展开与压缩。复核权限、版本、来源定位、冲突和预算，保留更正与否定。证据不足显式返回，分别检查工具和注入文本。 |
-| MEM-16 | — | done | MEM-10 至 MEM-15 | [交叉评测与历史回放](../memory_lab/results/retrieval-20261222.json)。用同一组授权语料跑通 Embedding 召回、独立精排、证据交付和模型回答。交叉开关混合检索、改写与后处理，分报召回、精排、证据、答案和成本，复算历史基线。 |
+| MEM-08 | — | done | 无 | [逐轴组装与依赖校验](../tests/test_plugin_assembly.py) |
+| MEM-09 | — | done | MEM-08 | [候选、预算与来源回查](../tests/test_evidence_pipeline.py) |
+| MEM-10 | — | done | MEM-09 | [索引前分块与边界更正](../tests/test_chunking.py)。语义分块与 Late Chunking 仍为可选对照。 |
+| MEM-11 | — | done | MEM-10 | [持久向量索引、失效和重建](../tests/test_vector_index.py) |
+| MEM-12 | — | done | MEM-09 | [固定候选精排与退化](../tests/test_rerank.py) |
+| MEM-13 | — | done | MEM-11 | [单路、融合与加速对照](../tests/test_hybrid.py) |
+| MEM-14 | — | done | MEM-09 | [查询改写与权限边界](../tests/test_query_transform.py) |
+| MEM-15 | — | done | MEM-09 | [交付、冲突与预算](../tests/test_postprocess.py) |
+| MEM-16 | — | done | MEM-10 至 MEM-15 | [交叉评测与历史回放](../memory_lab/results/retrieval-20261222.json) |
 
 ## G 线（数据架构 · M2 重开）
 
@@ -89,7 +79,7 @@
 | F2 | done | `e8ba4f6` | 「版本与规约」面板：当前 Persona/Policy 开关、版本历史、回退到上一版/指定版本、版本详情（消费 `GET /api/versions/<id>`）；CDP 18 checks |
 | F3 | done | `b7ef5dc` | 侧栏常驻状态行（TTS/ASR 三态）+ 服务状态面板（GSV state/pid/port/restarts/last_error、LLM、存储）；CDP 18 checks |
 
-M2 收尾修复（代码评审双轴）：`62a69fd` BYOK 请求内所有模型调用共用同一用户 key provider；`09c12fb` 补 US4「今日被限流次数 / BYOK 使用次数」计数；`ccd08f8` 示例配置空口令 fail-fast、请求期配置异常 500、删死字段；`88f0fdc` 注释指向 spec、合并 Middle Man、审计去死参数；`b843bbb` 前端常驻状态行/版本详情/BYOK 与限流计数/文案纠正。
+M2 收尾提交见 `62a69fd`、`09c12fb`、`ccd08f8`、`88f0fdc`、`b843bbb`。
 
 最终端到端验收（2026-12-08 v3.4.0）：全量测试 **940 passed / 4 skipped / 369 subtests**（`pytest tests audio/tests tts/tests -q -p no:cacheprovider`，v3.3.1 基线 812/4/290）；三套 headless Chrome CDP（fixture 后端）F1 32 / F2 18 / F3 18 checks 全绿、0 JS 异常；`node --check static/app.js` 与既有 node 测试全绿；演示模式关闭时既有端点行为逐字不变（`tests/test_deploy_auth.py` 锁定）。
 

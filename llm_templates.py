@@ -34,7 +34,7 @@ class UnknownTemplate(ValueError):
 
 @dataclass(frozen=True)
 class Template:
-    """一条厂商模板（数据表；数据列与 spec 表一一对应）。
+    """一条厂商模板。
 
     `label` 只用于人类可读文案（错误前缀 / 状态展示），不参与协议。
     """

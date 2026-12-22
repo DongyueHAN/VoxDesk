@@ -16,7 +16,7 @@
 Inf 一律视为坏值，该键不产出且**不抛异常**（坏厂商响应不拖垮对话）。缓存命中 0
 是有效值（字段存在就是信号，显示侧按键是否存在显隐）。
 
-缓存字段路径约定：`Template.cache_hit_field` 与 spec 表一致，是**完整响应路径**
+缓存字段路径约定：`Template.cache_hit_field` 是**完整响应路径**
 （带 `usage.` 前缀，如 `usage.prompt_tokens_details.cached_tokens`），而本函数的
 `raw` 是响应里的 usage 子对象（transport 的 `data.get("usage")`）；解析时剥掉
 首段 `usage`，也兼容把完整响应传进来的防御性用法。

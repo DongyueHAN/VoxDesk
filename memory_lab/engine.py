@@ -173,6 +173,9 @@ class _LegacyEngine(AbstractContextManager):
         self.store.delete(sid)
 
     def retrieve(self, request: Request) -> Result:
+        if any(v is not None for v in (request.candidate_k, request.rerank_k,
+                                        request.context_k, request.context_budget)):
+            raise ValueError("stage limits require plugin experiments only")
         query, skill, decision = trigger(request, self.cfg, self.decide)
         trace = dict(decision=decision, skill_chars=len(skill))
         if query is None:

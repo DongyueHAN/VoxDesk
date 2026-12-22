@@ -34,6 +34,9 @@ def decode(body):
     data["at"] = datetime.fromisoformat(data["at"])
     if data["expires"]:
         data["expires"] = datetime.fromisoformat(data["expires"])
+    if data.get("origin") is not None:
+        from .provenance import Source
+        data["origin"] = Source(**data["origin"])
     data["turns"] = tuple(Turn(**t) for t in data["turns"])
     return Session(**data)
 

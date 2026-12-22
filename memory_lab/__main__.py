@@ -24,6 +24,10 @@ def main():
     p.add_argument("--budget", type=int, default=2000)
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--k", type=int, default=5)
+    p.add_argument("--candidate-k", type=int, help="插件粗召回候选上限")
+    p.add_argument("--rerank-k", type=int, help="插件精排保留数，也是排名评分截点")
+    p.add_argument("--context-k", type=int, help="插件最多交付片段数")
+    p.add_argument("--context-budget", type=int, help="插件交付正文总字符预算")
     host = p.add_mutually_exclusive_group()
     host.add_argument(
         "--scripted", action="store_true", help="用固定脚本测试宿主决策流程，无真实模型"

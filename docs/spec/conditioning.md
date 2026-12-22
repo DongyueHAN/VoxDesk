@@ -90,6 +90,12 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 - 在进程内扩展时，新建 `registry = default_registry()`，调用 `registry.register("D4", "reverse", reverse)`，再用 `assemble({"D4": "reverse"}, registry=registry)`。完整例子见[逐轴测试](../../tests/test_plugin_assembly.py)。插件限受信任的本地代码，运行时不加载外部脚本。替换后检查调用次数、其他轴配置及实际交付。内置插件和历史算法可以共用底层函数。
 - [流水线](../../memory_lab/pipeline.py)先按身份和时间限定来源，解决冲突后排除过期项，再做提炼、分类、组织与索引。精排只能从已召回集合选取，交付片段必须来自对应排名项的可见投影，累计不得超预算。以每题 trace 的 selected、writes、executed 和 recalled 还原实际路径。writes 统计建库及写入阶段调用，executed 仅含本次查询，跳过检索时不计未调用阶段。
 
+### 候选与证据回查
+
+- [来源契约](../../memory_lab/provenance.py)按来源种类、标识与版本区分记录。工具结果沿父记录回查调用和消息，文档保留原版本及页段位置。投影区间和记录内原文区间均按字符计，左闭右开。无唯一对应的派生文本不得作为原文证据。
+- [检索候选](../../memory_lab/contracts.py)保留稳定的块标识、可定位原文、各路名次与原始分数。SQLite BM25 分数越低越优，余弦及 RRF 越高越优，纯时间排序无分数。重排不得改写召回名次。交付只引用实际送出的片段，回查用当前授权范围和指定时点重新核验。参见[版本与失效用例](../../tests/test_evidence_pipeline.py)。
+- 插件实验可用 `python -m memory_lab --experiments EXP-0087 --candidate-k 6 --rerank-k 3 --context-k 2 --context-budget 80`。召回数、重排保留数、交付条数逐级不增，字符预算单独设定。默认按原 k 和 budget 运行，重排缺省取 k 与召回上限的较小值，交付缺省沿用重排上限。评分按重排上限，实际交付按片段和字符另计。旧 EXP-0001 至 0082 不接受这四个新参数。
+
 ```mermaid
 flowchart LR
   A1[采集] --> A2[写入决策] --> A3[提炼] --> A4[分类] --> B1[存储] --> B2[组织]

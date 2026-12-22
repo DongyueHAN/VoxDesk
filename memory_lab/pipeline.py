@@ -1,12 +1,15 @@
 """Fixed policy boundaries and execution order for trusted, in-process lab strategies."""
 from collections import Counter
 from contextlib import AbstractContextManager
-from dataclasses import replace
+from dataclasses import asdict, replace
+from math import isfinite
 from datetime import date
 from types import MappingProxyType
 
 from events import TZ
-from .contracts import Ranking, Request, Result, Session
+from .contracts import (Candidate, CandidateRanking, Excerpt, Ranking, Request, Result,
+                        RouteScore, Session)
+from . import provenance
 from .plugin_search import Query
 
 
@@ -34,16 +37,72 @@ def _candidates(axis, ranking, rows, k):
     return tuple(allowed[sid] for sid in ids)
 
 
-def _context(rows, context, budget):
-    text = {s.id: s.text for s in rows}
-    result = tuple(context)
-    for sid, excerpt in result:
-        if sid not in text or not isinstance(excerpt, str) or not excerpt or excerpt not in text.pop(sid):
+def _recall(initial, rows, original):
+    if not isinstance(initial.details, dict):
+        raise ValueError("invalid D3 metadata")
+    routes = initial.details.get("routes", {})
+    if not isinstance(routes, dict) or not routes.keys() <= set(initial.ids):
+        raise ValueError("invalid D3 route metadata")
+    result = []
+    for position, row in enumerate(rows, 1):
+        scores = []
+        per_route = routes.get(row.id, {})
+        if not isinstance(per_route, dict):
+            raise ValueError("invalid D3 route map")
+        for name, data in per_route.items():
+            if not isinstance(data, dict) or not {"rank", "score"} <= data.keys():
+                raise ValueError("missing D3 route rank or score")
+            rank, score = data["rank"], data["score"]
+            if (not isinstance(name, str) or not name or type(rank) is not int or rank < 1
+                    or (score is not None and (type(score) not in (int, float) or not isfinite(score)))):
+                raise ValueError("invalid D3 route rank or score")
+            scores.append(RouteScore(name, rank, score))
+        chunk = provenance.make_chunk(original[row.id], row)
+        spans = (provenance.locate(original[row.id], row, chunk, chunk.start, chunk.end)
+                 if chunk.start < chunk.end else ())
+        result.append(Candidate(row.id, chunk, tuple(scores), position, original_spans=spans))
+    return CandidateRanking(initial.ids, initial.details, tuple(result))
+
+
+def _prefix(ranking, candidates, k):
+    ids = ranking.ids[:k]
+    selected = tuple(replace(candidates[sid], rerank_rank=i) for i, sid in enumerate(ids, 1))
+    details = dict(ranking.details)
+    # D4 may return IDs alone. Keep D3 scores authoritative and scoped to this prefix.
+    details["routes"] = {
+        c.sid: {r.route: dict(rank=r.rank, score=r.score) for r in c.routes} for c in selected
+    }
+    return CandidateRanking(ids, details, selected)
+
+
+def _context(rows, excerpts, budget, original, candidates):
+    available = {s.id: s for s in rows}
+    context, evidence, spans = [], [], []
+    for item in excerpts:
+        if isinstance(item, Excerpt):
+            sid, text, start, end = item
+        else:
+            # Legacy custom D5 plugins can return pairs only for unambiguous text.
+            sid, text = item
+            if sid not in available or not isinstance(text, str):
+                raise ValueError("D5 returned an unknown source or invalid text")
+            body = available[sid].text
+            start = body.find(text)
+            if start != body.rfind(text):
+                raise ValueError("D5 requires explicit offsets for repeated text")
+            end = start + len(text)
+        row = available.pop(sid, None)
+        if (row is None or not isinstance(text, str) or not text
+                or type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= len(row.text) or row.text[start:end] != text):
             raise ValueError("D5 must deliver a unique excerpt from a ranked source")
-        budget -= len(excerpt)
+        budget -= len(text)
         if budget < 0:
             raise ValueError("D5 exceeded budget")
-    return result
+        context.append((sid, text))
+        spans.append((sid, start, end))
+        evidence.extend(provenance.locate(original[sid], row, candidates[sid].chunk, start, end))
+    return tuple(context), tuple(evidence), spans
 
 
 class Pipeline(AbstractContextManager):
@@ -75,11 +134,41 @@ class Pipeline(AbstractContextManager):
     def forget(self, sid):
         self.store.delete(sid)
 
+    def _visible(self, request, call, since=date.min, until=date.max):
+        cutoff = request.as_of or request.now
+        if cutoff.utcoffset() is None or cutoff > request.now:
+            raise ValueError("invalid as_of")
+        # Policies can narrow this namespace but never expand it. Resolve conflicts
+        # before discarding expired updates so old values cannot spring back.
+        # Expired rows carry only conflict metadata. Their text never reaches a reader.
+        rows = tuple((replace(s, turns=()) if s.expires and s.expires <= cutoff else s)
+                     for s in self.store.all() if s.allowed and s.at <= cutoff
+                     and (not s.scope or s.scope == request.scope)
+                     and (not s.persona or s.persona == request.persona))
+        for axis in ("E2", "C3", "C2"):
+            rows = _check_rows(axis, rows, call(axis, rows, request))
+        rows = tuple(s for s in rows if (s.expires is None or s.expires > cutoff)
+                     and since <= s.at.astimezone(TZ).date() <= until)
+        for axis in ("C1", "C4"):
+            rows = _check_rows(axis, rows, call(axis, rows, request))
+        return rows
+
+    def resolve(self, evidence: provenance.Evidence, request: Request) -> str:
+        """Recheck visibility and version, including after forgetting or supersession."""
+        rows = self._visible(request, lambda axis, *args: self._bound[axis](*args))
+        for row in rows:
+            if provenance.source_of(row) == evidence.source:
+                return provenance.resolve(row, evidence)
+        raise ValueError("evidence unavailable")
+
     def retrieve(self, request: Request) -> Result:
         cutoff = request.as_of or request.now
         if cutoff.utcoffset() is None or cutoff > request.now:
             raise ValueError("invalid as_of")
-        trace = dict(pipeline="plugins", selected=dict(self.cfg), writes=dict(self._writes),
+        limits = request.limits
+        trace = dict(limits=asdict(limits), recalled=(),
+                     counts=dict(candidates=0, reranked=0, contexts=0, chars=0),
+                     pipeline="plugins", selected=dict(self.cfg), writes=dict(self._writes),
                      executed=[], context_chars=0)
 
         def call(axis, *args):
@@ -103,31 +192,34 @@ class Pipeline(AbstractContextManager):
         if since > until:
             raise ValueError("D2 returned a reversed time interval")
 
-        # Policies can narrow this namespace but never expand it. Resolve conflicts
-        # before discarding expired updates so old values cannot spring back.
-        # Expired rows carry only conflict metadata. Their text never reaches a reader.
-        rows = tuple((replace(s, turns=()) if s.expires and s.expires <= cutoff else s)
-                     for s in self.store.all() if s.allowed and s.at <= cutoff
-                     and (not s.scope or s.scope == request.scope)
-                     and (not s.persona or s.persona == request.persona))
-        for axis in ("E2", "C3", "C2"):
-            rows = _check_rows(axis, rows, call(axis, rows, request))
-        rows = tuple(s for s in rows if (s.expires is None or s.expires > cutoff)
-                     and since <= s.at.astimezone(TZ).date() <= until)
-        for axis in ("C1", "C4"):
-            rows = _check_rows(axis, rows, call(axis, rows, request))
+        rows = self._visible(request, call, since, until)
+        original = {s.id: s for s in rows}
         for axis in ("A3", "A4", "B2"):
             rows = _check_rows(axis, rows, call(axis, rows), projection=True)
         trace["eligible"] = len(rows)
         index = call("B3", rows)
-        initial = call("D3", index, query, request.k)
-        candidates = _candidates("D3", initial, rows, request.k)
-        trace["recalled"] = initial.ids
-        ranking = call("D4", initial, candidates, query)
-        final = _candidates("D4", ranking, candidates, request.k)
-        context = _context(final, call("D5", final, ranking, request), request.budget)
-        trace["context_chars"] = sum(len(t) for _, t in context)
-        return Result(ranking, True, context, trace)
+        initial = call("D3", index, query, limits.candidate_k)
+        rows = _candidates("D3", initial, rows, limits.candidate_k)
+        recalled = _recall(initial, rows, original)
+        candidates = {c.sid: c for c in recalled.candidates}
+        trace["recalled"] = recalled.ids
+        trace["candidates"] = [asdict(c) for c in recalled.candidates]
+
+        # Validate the full response before cutting it, including any rejected tail.
+        ordered = call("D4", recalled, rows, query)
+        final = _candidates("D4", ordered, rows, limits.candidate_k)
+        ranking = _prefix(ordered, candidates, limits.rerank_k)
+        delivery = _prefix(ranking, candidates, limits.context_k)
+        view = final[:limits.context_k]
+        bounded = replace(request, k=limits.context_k, budget=limits.context_budget,
+                          **asdict(limits))
+        excerpts = call("D5", view, delivery, bounded)
+        context, evidence, spans = _context(view, excerpts, limits.context_budget, original, candidates)
+        chars = sum(len(t) for _, t in context)
+        trace.update(context_chars=chars, spans=spans, evidence=[asdict(e) for e in evidence],
+                     counts=dict(candidates=len(recalled.ids), reranked=len(ranking.ids),
+                                 contexts=len(context), chars=chars))
+        return Result(ranking, True, context, trace, recalled.candidates, evidence)
 
     def close(self):
         self.store.close()

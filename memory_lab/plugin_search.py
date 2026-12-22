@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 
 from recall import parse_time_window
 
-from .contracts import Embed, Ranking, Request, Session, ToolDecision
+from .contracts import Embed, Excerpt, Ranking, Request, Session, ToolDecision
 from .engine import HISTORY, SKILL, SKILL_INDEX, render
-from .retrieval import _RRF_CONSTANT, _dense, _fuse, _lexical, _tokens
+from .retrieval import _RRF_CONSTANT, _dense_scores, _lexical_scores, _rrf_scores, _tokens
 from .windows import load_windows
 
 
@@ -56,14 +57,20 @@ class SearchIndex:
         return list(dict.fromkeys(_tokens(query.text, self.mixed_tokens)))
 
     def lexical(self, terms: list[str]) -> list[str]:
+        return list(self.lexical_scores(terms))
+
+    def lexical_scores(self, terms: list[str]) -> dict[str, float | None]:
         if not self.lexical_enabled:
             raise ValueError("lexical lookup needs a text index")
-        return _lexical(list(self.rows), terms, self.mixed_tokens, True)
+        return _lexical_scores(list(self.rows), terms, self.mixed_tokens)
 
     def dense(self, query: Query) -> list[str]:
+        return list(self.dense_scores(query))
+
+    def dense_scores(self, query: Query) -> dict[str, float]:
         if self.embed is None:
             raise ValueError("dense lookup needs an embedding provider")
-        return _dense(list(self.rows), query.text, self.embed)
+        return _dense_scores(list(self.rows), query.text, self.embed)
 
 
 def _index(rows, *, lexical=True, mixed_tokens=True, embed=None):
@@ -71,36 +78,44 @@ def _index(rows, *, lexical=True, mixed_tokens=True, embed=None):
     return SearchIndex(tuple(sorted(rows, key=lambda s: s.at)[::-1]), lexical, mixed_tokens, embed)
 
 
-def _ranking(index, query, k, ids, **details):
-    return Ranking(tuple(ids[:k]), dict(keyword=query.text, since=query.since, until=query.until,
-                                        terms=index.terms(query), **details))
+def _ranking(index, query, k, route, scores, *, components=None, **details):
+    # Each route is an ordered score map. Keep the original route ranks, even
+    # when a fused top-k candidate was below k on an individual route.
+    ids = tuple(islice(scores, k))
+    routes = {sid: {} for sid in ids}
+    for name, ranking in {route: scores, **(components or {})}.items():
+        for rank, (sid, score) in enumerate(ranking.items(), 1):
+            if sid in routes:
+                routes[sid][name] = dict(rank=rank, score=score)
+    return Ranking(ids, dict(keyword=query.text, since=query.since, until=query.until,
+                             terms=index.terms(query), routes=routes, **details))
 
 
-def _recent(index, query, k):
-    return _ranking(index, query, k, [row.id for row in index.rows])
+def _recent(index, query, k, **details):
+    return _ranking(index, query, k, "recent", dict.fromkeys(r.id for r in index.rows), **details)
 
 
 def _lexical_search(index, query, k):
-    return _ranking(index, query, k, index.lexical(index.terms(query)))
+    return _ranking(index, query, k, "lexical", index.lexical_scores(index.terms(query)))
 
 
 def _semantic_search(index, query, k):
-    return _ranking(index, query, k, index.dense(query))
+    return _ranking(index, query, k, "dense", index.dense_scores(query))
 
 
 def _hybrid_search(index, query, k):
-    lexical = index.lexical(index.terms(query))
-    dense = index.dense(query)
-    ids = _fuse(list(index.rows), lexical, dense)
-    return _ranking(index, query, k, ids, rrf_constant=_RRF_CONSTANT,
-                    lexical_count=len(lexical), dense_count=len(dense))
+    lexical = index.lexical_scores(index.terms(query))
+    dense = index.dense_scores(query)
+    fused = _rrf_scores(list(index.rows), list(lexical), list(dense))
+    return _ranking(index, query, k, "rrf", fused, components={"lexical": lexical, "dense": dense},
+                    rrf_constant=_RRF_CONSTANT, lexical_count=len(lexical), dense_count=len(dense))
 
 
 def _date_or_search(index, query, k, *, search):
     # D2 has already narrowed the visible rows. A date alone asks for the
     # newest records in that interval, with no text to score or embed.
     if query.since and query.until and not query.text.strip():
-        return _ranking(index, query, k, [r.id for r in index.rows], date_only=True)
+        return _recent(index, query, k, date_only=True)
     return search(index, query, k)
 
 
@@ -111,14 +126,15 @@ def _by_time(ranking: Ranking, rows: tuple[Session, ...], query: Query) -> Ranki
 
 def _render(rows, ranking, request, *, mode):
     by_id = {s.id: s for s in rows}
-    return render(by_id, ranking.ids, request.budget, mode)
+    context = render(by_id, ranking.ids, request.budget, mode)
+    return tuple(Excerpt(sid, text, 0, len(text)) for sid, text in context)
 
 
 def _windows(rows, ranking, request, *, mode):
     by_id = {s.id: s for s in rows}
     terms = ranking.details.get("terms", ())
-    context, _ = load_windows(by_id, ranking.ids, request.budget, mode, terms)
-    return context
+    _, spans = load_windows(by_id, ranking.ids, request.budget, mode, terms)
+    return tuple(Excerpt(sid, by_id[sid].text[a:b], a, b) for sid, a, b in spans)
 
 
 def install(registry):

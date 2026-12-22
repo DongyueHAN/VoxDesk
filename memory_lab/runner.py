@@ -19,6 +19,7 @@ import subprocess
 from time import perf_counter_ns
 
 from .chinese import chinese
+from .contracts import Limits
 from .datasets import SOURCES, download, longmemeval, locomo
 from .engine import LabEngine
 from .matrix import LEGACY, PLANS
@@ -47,6 +48,30 @@ def reserve(base: Path):
         except FileExistsError:
             continue
     raise RuntimeError("daily run IDs exhausted")
+
+
+def validate_delivery(row, limits):
+    """Cross-check reported plugin counts against the actual delivered outputs."""
+    trace = row["trace"]
+    lengths = row["context_lengths"]
+    recalled = [c["sid"] for c in trace.get("candidates", ())]
+    ranked = [c["sid"] for c in row["ranking"].get("candidates", ())]
+    if recalled != list(trace["recalled"]) or ranked != list(row["ranking"]["ids"]):
+        raise ValueError("candidate identifiers disagree with stage results")
+    if not (set(row["context_ids"]) <= set(ranked[:limits["context_k"]]) and set(ranked) <= set(recalled)):
+        raise ValueError("context is outside the allowed ranking")
+    actual = {
+        "candidates": len(recalled),
+        "reranked": len(ranked),
+        "contexts": len(row["context_ids"]),
+        "chars": sum(lengths),
+    }
+    if trace.get("limits") != limits or trace.get("counts") != actual:
+        raise ValueError("plugin trace disagrees with limits or delivery")
+    if not (len(lengths) == actual["contexts"] <= actual["reranked"] <= actual["candidates"]
+            <= limits["candidate_k"] and actual["reranked"] <= limits["rerank_k"]
+            and actual["contexts"] <= limits["context_k"] and actual["chars"] <= limits["context_budget"]):
+        raise ValueError("plugin delivery exceeds stage limits")
 
 
 def evaluate(args):
@@ -88,7 +113,7 @@ def evaluate(args):
         stage = "context_incomplete"
     else:
         stage = "covered_ids"
-    return dict(
+    row = dict(
         id=case.id,
         category=case.category,
         experiment=eid,
@@ -106,6 +131,9 @@ def evaluate(args):
         write_ms=(written - start) / 1e6,
         retrieve_ms=(done - written) / 1e6,
     )
+    if eid not in LEGACY:
+        validate_delivery(row, asdict(case.request.limits))
+    return row
 
 
 def aggregate(rows):
@@ -165,8 +193,13 @@ def run(
     scripted=False,
     replay_path=None,
     compose=None,
+    candidate_k=None,
+    rerank_k=None,
+    context_k=None,
+    context_budget=None,
 ):
-    if min(k, budget, jobs) < 1 or (limit is not None and limit < 1):
+    if (any(type(v) is not int or v < 1 for v in (k, budget, jobs))
+            or (limit is not None and (type(limit) is not int or limit < 1))):
         raise ValueError("positive k, budget, jobs and limit required")
     if compose is not None:
         if experiments or replay_path:
@@ -179,6 +212,15 @@ def run(
         definitions = {eid: PLANS[eid] for eid in experiments}
     if not experiments or len(set(experiments)) != len(experiments):
         raise ValueError("select distinct experiments")
+    legacy = [eid in LEGACY for eid in experiments]
+    if any(legacy) and any(v is not None for v in (candidate_k, rerank_k, context_k, context_budget)):
+        raise ValueError("stage limits require plugin experiments only")
+    limits = {}
+    if not all(legacy):
+        limits = asdict(Limits.resolve(k, budget, candidate_k=candidate_k, rerank_k=rerank_k,
+                                       context_k=context_k, context_budget=context_budget))
+        # Keep historical score/receipt consumers aligned with the final ranking.
+        k, budget = limits["rerank_k"], limits["context_budget"]
     if scripted and replay_path:
         raise ValueError("select only one host")
     host = "scripted" if scripted else "replay" if replay_path else "none"
@@ -202,7 +244,6 @@ def run(
         source = download(dataset, data) if fetch else data / spec.filename
         cases = {"longmemeval": longmemeval, "locomo": locomo}[dataset](source)
     plans = [asdict(definitions[e]) for e in experiments]
-    legacy = [eid in LEGACY for eid in experiments]
     if dataset == "longmemeval" and any(legacy) and not all(legacy):
         raise ValueError("run legacy and strict plugin time policies separately")
     later = dataset == "longmemeval" and all(legacy)
@@ -219,6 +260,8 @@ def run(
         allow_later_same_day=later,
         replay_sha256=digest(replay_path) if replay_path else None,
     )
+    if limits:
+        conf["limits"] = limits
     info = dict(
         config=conf,
         config_sha256=hashlib.sha256(encode(conf).encode()).hexdigest(),
@@ -249,11 +292,13 @@ def run(
                 raise ValueError(f"duplicate case {case.id}")
             seen.add(case.id)
             case = replace(case, request=replace(case.request, k=k, budget=budget))
+            plugin_case = replace(case, request=replace(case.request, **limits)) if limits else case
             for eid in experiments:
                 row = {}
                 if replay_path and definitions[eid].status == "external":
                     row["query"] = replay[eid, case.id]
-                yield case, definitions[eid], later, host, row
+                current = case if eid in LEGACY else plugin_case
+                yield current, definitions[eid], later, host, row
 
     groups = {eid: [] for eid in experiments}
     pool = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None

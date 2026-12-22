@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from .runner import digest
+from .matrix import LEGACY
+from .runner import digest, validate_delivery
 
 
 def archive(run: Path, directory: Path) -> dict:
@@ -19,6 +20,12 @@ def archive(run: Path, directory: Path) -> dict:
     cfg = meta["config"]
     if set(report) != {p["id"] for p in cfg["plans"]}:
         raise ValueError("inconsistent experiment set")
+    if "limits" in cfg:
+        with (run / "cases.jsonl").open(encoding="utf8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                if row["experiment"] not in LEGACY:
+                    validate_delivery(row, cfg["limits"])
     directory.mkdir(exist_ok=True, parents=True)
     path = directory / (run.name + ".zip")
     with ZipFile(path, "x", ZIP_DEFLATED) as z:
@@ -36,6 +43,7 @@ def archive(run: Path, directory: Path) -> dict:
         "dataset": cfg["dataset"], "k": cfg["k"], "budget": cfg["budget"],
         "host": cfg["host"], "limit": cfg["limit"], "jobs": cfg["jobs"],
         "columns": keys,
+        **({"limits": cfg["limits"]} if "limits" in cfg else {}),
         "scores": {eid: [row["all"].get(key) for key in keys] for eid,row in report.items()},
     }
 

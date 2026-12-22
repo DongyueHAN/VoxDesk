@@ -37,7 +37,7 @@ def score(case: Case, result: Result) -> dict[str, float | int | None]:
     A negative QA probe is not a label to skip retrieval. Only explicit trigger
     labels enter the trigger confusion matrix. Empty context is not a QA verdict.
     """
-    k = case.request.k
+    k = case.request.limits.rerank_k
     ranked = result.ranking.ids[:k]
     context = {sid for sid, text in result.context if text.strip()}
     texts = dict(result.context)

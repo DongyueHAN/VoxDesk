@@ -52,8 +52,14 @@ def _legacy(history: tuple[Session, ...], request: Request) -> Ranking:
 
 
 def _lexical(sessions: list[Session], terms: list[str], mixed: bool, by_score: bool) -> list[str]:
+    return list(_lexical_scores(sessions, terms, mixed, by_score))
+
+
+def _lexical_scores(sessions: list[Session], terms: list[str], mixed: bool,
+                    by_score: bool = True) -> dict[str, float | None]:
+    """In rank order, preserve SQLite's native BM25 scores (lower is better)."""
     if not terms:
-        return []
+        return {}
     # Only tokens, never the raw user string, enter the FTS query language.
     expr = " OR ".join(f'"{term}"' for term in terms)
     with closing(sqlite3.connect(":memory:")) as db:
@@ -65,13 +71,18 @@ def _lexical(sessions: list[Session], terms: list[str], mixed: bool, by_score: b
         # Insertion order is newest first. FTS5 BM25 puts better matches first
         # when sorted ascending. Both controls use identical OR candidates.
         order = "bm25(docs), rowid" if by_score else "rowid"
-        rows = db.execute(f"SELECT sid FROM docs WHERE docs MATCH ? ORDER BY {order}", (expr,))
-        return [sid for (sid,) in rows]
+        metric = "bm25(docs)" if by_score else "NULL"
+        return dict(db.execute(f"SELECT sid, {metric} FROM docs WHERE docs MATCH ? ORDER BY {order}",
+                               (expr,)))
 
 
 def _dense(sessions: list[Session], query: str, embed: Embed) -> list[str]:
+    return list(_dense_scores(sessions, query, embed))
+
+
+def _dense_scores(sessions: list[Session], query: str, embed: Embed) -> dict[str, float]:
     if not query or not sessions:
-        return []
+        return {}
     vectors = embed([query] + [s.text for s in sessions])
     if len(vectors) != len(sessions) + 1:
         raise ValueError("embed must return one vector per input")
@@ -80,7 +91,7 @@ def _dense(sessions: list[Session], query: str, embed: Embed) -> list[str]:
         raise ValueError("expected finite vectors with the same positive dimension")
     norm = math.hypot(*vectors[0])
     if not norm:
-        return []
+        return {}
     unit = [x / norm for x in vectors[0]]
     scores = []
     for session, vector in zip(sessions, vectors[1:], strict=True):
@@ -88,17 +99,22 @@ def _dense(sessions: list[Session], query: str, embed: Embed) -> list[str]:
         if length:  # Cosine similarity is undefined for zero vectors.
             cosine = math.fsum(a * (b / length) for a, b in zip(unit, vector))
             scores.append((session.id, cosine))
-    return [sid for sid, _ in sorted(scores, key=lambda item: item[1], reverse=True)]
+    return dict(sorted(scores, key=lambda item: item[1], reverse=True))
 
 
 def _fuse(sessions: list[Session], lexical: list[str], dense: list[str]) -> list[str]:
+    return list(_rrf_scores(sessions, lexical, dense))
+
+
+def _rrf_scores(sessions: list[Session], lexical: list[str], dense: list[str]) -> dict[str, float]:
     # Fuse all ranked candidates before applying k, so a common runner-up
     # can outrank an item that appeared only once.
     scores = {}
     for ids in (lexical, dense):
         for position, sid in enumerate(ids, start=1):
             scores[sid] = scores.get(sid, 0.0) + 1 / (_RRF_CONSTANT + position)
-    return sorted((s.id for s in sessions if s.id in scores), key=scores.get, reverse=True)
+    ids = sorted((s.id for s in sessions if s.id in scores), key=scores.get, reverse=True)
+    return {sid: scores[sid] for sid in ids}
 
 
 def rank(history: tuple[Session, ...], request: Request, strategies: dict[str, str],

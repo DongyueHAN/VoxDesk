@@ -107,6 +107,7 @@ def build():
     add(84, "插件按时间重排", 83, D4="recent")
     add(85, "插件命中窗口", 83, D5="window")
     add(86, "插件提炼后摘要", 83, "external", A3="extract", B2="summary_tree")
+    add(87, "候选与证据回查", 85, A1="documents")
     return dict(sorted(plans.items()))
 
 

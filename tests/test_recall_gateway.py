@@ -370,3 +370,16 @@ def test_query_returns_authorized_timeline_messages():
         assert result["hits"][0]["role"] == "user"
         assert result["hits"][0]["event_date"]
         assert result["facts"] == []
+
+
+def test_inject_delivery_keeps_marker_and_empty_inserts_nothing():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        gateway = RecallGateway(db, mode="inject", budget_chars=800)
+        text = gateway.deliver(gateway.query("姓名", request_id="r1"))
+        assert "【相关回忆】" in text
+        empty = gateway.deliver(gateway.query("毫无关联的词", request_id="r2"))
+        assert empty == ""
+        tool = RecallGateway(db, mode="tool", budget_chars=800)
+        assert "没有找到相关记录" in tool.deliver(tool.query("毫无关联的词", request_id="r3"))

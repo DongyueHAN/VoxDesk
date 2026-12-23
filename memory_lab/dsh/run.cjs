@@ -50,6 +50,13 @@ class VoiceApp(BaseApp):
         return ${flags.has('--hint')?'tool_hint(text)':'assist(text, self.events()) or ""'}`))
 }
 for(const n of ['tts','audio'])fs.cpSync(path.join(root,n,'src'),path.join(app,n,'src'),{recursive:true})
+if(flags.has('--g1')){
+  // G1 接线以组合工作树为唯一事实源：整合目录没有 g1*/recall_gateway 等新模块，
+  // 整体覆盖 Python 与语音源码，避免新旧模块混装。
+  const labRoot=path.resolve(__dirname,'../..')
+  for(const f of fs.readdirSync(labRoot).filter(n=>n.endsWith('.py')))fs.copyFileSync(path.join(labRoot,f),path.join(app,f))
+  for(const n of ['tts','audio'])fs.cpSync(path.join(labRoot,n,'src'),path.join(app,n,'src'),{recursive:true})
+}
 fs.cpSync(path.join(arch,'plugin'),plugin,{recursive:true,filter:p=>path.basename(p)!=='node_modules'})
 fs.symlinkSync(path.join(arch,'plugin/node_modules'),path.join(plugin,'node_modules'),'junction')
 fs.copyFileSync(path.join(__dirname,'adapter.mjs'),path.join(plugin,'lib/provider.mjs'))

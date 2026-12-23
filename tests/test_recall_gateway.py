@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 import sqlite3
 import threading
 
+import pytest
+
 from events import EventStore
 from events import TZ
 from g1 import Host, Memory
@@ -194,3 +196,8 @@ def test_index_failure_is_insufficient_and_never_falls_back_to_legacy():
     assert result["status"] == "insufficient"
     assert result["hits"] == []
     assert view.legacy_calls == []
+
+
+def test_unknown_mode_is_rejected_at_construction():
+    with pytest.raises(ValueError):
+        RecallGateway(Untouchable(), mode="bogus")

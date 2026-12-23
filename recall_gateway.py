@@ -7,9 +7,13 @@
 
 from recall import extract_keyword
 
+_MODES = ("tool", "inject", "off")
+
 
 class RecallGateway:
     def __init__(self, memory, *, mode, as_of=None, since=None):
+        if mode not in _MODES:
+            raise ValueError("mode must be tool, inject or off")
         self._memory = memory
         self._mode = mode
         self._as_of = as_of

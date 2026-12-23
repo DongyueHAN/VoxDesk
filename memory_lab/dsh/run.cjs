@@ -56,6 +56,11 @@ if(flags.has('--g1')){
   const labRoot=path.resolve(__dirname,'../..')
   for(const f of fs.readdirSync(labRoot).filter(n=>n.endsWith('.py')))fs.copyFileSync(path.join(labRoot,f),path.join(app,f))
   for(const n of ['tts','audio'])fs.cpSync(path.join(labRoot,n,'src'),path.join(app,n,'src'),{recursive:true})
+  // 插件 env 白名单不传 VOXDESK_RECALL_GATEWAY：按既有补丁范式在桥接守卫内注入。
+  const g1Bridge=path.join(app,'dsh_bridge.py')
+  const g1Src=fs.readFileSync(g1Bridge,'utf8')
+  if(!g1Src.includes('os.environ["VOXDESK_DSH_TEST"] = "1"'))throw Error('bridge test-env guard changed')
+  fs.writeFileSync(g1Bridge,g1Src.replace('os.environ["VOXDESK_DSH_TEST"] = "1"','os.environ["VOXDESK_DSH_TEST"] = "1"\n    os.environ["VOXDESK_RECALL_GATEWAY"] = "g1"'))
 }
 fs.cpSync(path.join(arch,'plugin'),plugin,{recursive:true,filter:p=>path.basename(p)!=='node_modules'})
 fs.symlinkSync(path.join(arch,'plugin/node_modules'),path.join(plugin,'node_modules'),'junction')

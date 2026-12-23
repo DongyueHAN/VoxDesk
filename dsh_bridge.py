@@ -6,6 +6,11 @@ import time
 from contextlib import redirect_stdout
 from dataclasses import replace
 
+if __name__ == "__main__":
+    # 先于绑定路径的 import 设置隔离测试态（与 dsh-integration 桥接一致）：
+    # 插件 env 白名单不传 VOXDESK_DSH_TEST，桥接必须自设。
+    os.environ["VOXDESK_DSH_TEST"] = "1"
+
 import providers
 from events import EventStore
 from g1 import Host, Memory

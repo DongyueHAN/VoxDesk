@@ -72,3 +72,33 @@ def test_receipt_rejects_partial_or_inconsistent_trace():
     rows[0]["frames"][0]["injected"] = True
     with pytest.raises(ValueError):
         receipt("tool", rows)
+
+
+def test_p1_suite_frozen_and_fresh():
+    from memory_lab.holdout import followup, long_history, p1
+
+    dataset = p1()
+    assert [p.id for p in dataset] == [f"p1-{i:02}" for i in range(1, 9)]
+    assert all(p.split == "p1" for p in dataset)
+    prior = {p.question for p in probes()} | {p.question for p in long_history()} \
+        | {p.question for p in followup()}
+    assert prior.isdisjoint(p.question for p in dataset)
+    assert sum(p.needs_recall for p in dataset) == 7
+    assert sum(p.expected == "未知" for p in dataset) == 1
+    digest = hashlib.sha256(json.dumps([asdict(p) for p in dataset], sort_keys=True).encode())
+    assert digest.hexdigest() == \
+        "6f487a7f2a4b886d1f59616cc590bb7054803db5cbf0629ee479f0eb78fb9a7f", \
+        "P1 suite is frozen; use new IDs for new probes"
+
+
+def test_receipt_p1_arm():
+    import pytest
+
+    from memory_lab.holdout import p1, receipt
+
+    rows = [dict(mode="inject", id=p.id, frames=[dict(called=False, injected=p.needs_recall)],
+                 calls=1, toolRounds=0, ms=10, text=p.expected) for p in p1()]
+    summary = receipt("inject", rows, p1_split=True)["summary"]["p1"]
+    assert summary["correct"] == 8
+    with pytest.raises(ValueError):
+        receipt("inject", rows, p1_split=True, long=True)

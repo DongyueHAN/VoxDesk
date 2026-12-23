@@ -102,7 +102,32 @@ def long_history():
                  for i, (history, q, answer, needed) in enumerate(rows, 1))
 
 
-def receipt(mode, rows, *, assisted=False, second=False, hint=False, long=False):
+def p1():
+    """P1 frozen split: fresh questions, six boundary classes. Never reused for debugging."""
+    noise = tuple(f"第{i}次清点教具，把挂图收进柜子，核对模型数量。" for i in range(256))
+    rows = (
+        (("我把折扇收在竹匣。", "竹匣后来被我移到了阁楼。"),
+         "我的折扇最终在哪？只答地点。", "阁楼", True),
+        (("我把红盒放在书桌。", "我把另一个红盒放在衣柜。"),
+         "我的红盒都在哪？按顺序只答两个地点，中间用顿号。", "书桌、衣柜", True),
+        (("我的砚台放在北窗。", "更正，毛笔的颜色换成了紫色。"),
+         "我的砚台放在哪？只答地点。", "北窗", True),
+        (("我的壶铃放在阳台。", "更正，壶铃改放在书房。", "更正，壶铃现在放在车库。"),
+         "我的壶铃最终放在哪？只答地点。", "车库", True),
+        (("我的航模加了八颗螺丝。",),
+         "我的航模飞行测试结果如何？没有记录只答未知。", "未知", True),
+        (noise + ("我把玉簪收在漆盒。",),
+         "我的玉簪收在哪？只答容器名。", "漆盒", True),
+        (noise + ("我的铜镜放在东厢。", "更正，那个镜子改放在西厢。"),
+         "我的铜镜最终放在哪？只答地点。", "西厢", True),
+        (("我的地球仪有七个支架。",),
+         "地球绕太阳一圈大约多少天？只答整数。", "365", False),
+    )
+    return tuple(Probe(f"p1-{i:02}", history, q, answer, needed, "p1")
+                 for i, (history, q, answer, needed) in enumerate(rows, 1))
+
+
+def receipt(mode, rows, *, assisted=False, second=False, hint=False, long=False, p1_split=False):
     """Verify the complete host trace before reporting. Never export raw replies."""
     from statistics import median
 
@@ -113,7 +138,9 @@ def receipt(mode, rows, *, assisted=False, second=False, hint=False, long=False)
     scores = []
     if second and long:
         raise ValueError("choose one suite")
-    suite = long_history() if long else followup() if second else probes()
+    if p1_split and (long or second):
+        raise ValueError("choose one suite")
+    suite = p1() if p1_split else long_history() if long else followup() if second else probes()
     for probe, row in zip(suite, rows, strict=True):
         if (row["mode"], row["id"]) != (mode, probe.id):
             raise ValueError("unexpected arm or probe order")
@@ -181,6 +208,7 @@ if __name__ == "__main__":
     split = parser.add_mutually_exclusive_group()
     split.add_argument("--followup", action="store_true")
     split.add_argument("--long", action="store_true")
+    split.add_argument("--p1", action="store_true")
     parser.add_argument("--hint", action="store_true")
     args = parser.parse_args()
     if args.hint and (args.inject or args.assist):
@@ -193,6 +221,7 @@ if __name__ == "__main__":
     for mode, path in (("tool", args.tool), ("inject", args.inject)):
         if path:
             rows = map(json.loads, path.read_text(encoding="utf8").splitlines())
-            reports.append(receipt(mode, rows, assisted=args.assist,
-                                   second=args.followup, hint=args.hint, long=args.long))
+        reports.append(receipt(mode, rows, assisted=args.assist,
+                               second=args.followup, hint=args.hint, long=args.long,
+                               p1_split=args.p1))
     print(json.dumps(reports, indent=2))

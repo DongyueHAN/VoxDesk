@@ -12,12 +12,13 @@ const rc=path.join(build,'rc4')
 const model=path.resolve(build,'../memory-lab/mem03')
 const home=fs.mkdtempSync(path.join(build,'mem07-'+mode+'-'))
 const flags=new Set(process.argv.slice(4))
-if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint','--g1'].includes(x)))throw Error('unknown option')
+if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint','--g1','--p1'].includes(x)))throw Error('unknown option')
 if(flags.has('--hint')&&(mode!=='tool'||flags.has('--assist')))throw Error('hint needs unassisted tool mode')
 if(flags.has('--g1')&&(flags.has('--assist')||flags.has('--hint')))throw Error('g1 runs separately from prefetch groups')
 if(flags.has('--controls')&&[...flags].some(x=>x!=='--controls'&&x!=='--g1'))throw Error('run controls separately')
 if(flags.has('--long')&&flags.has('--followup'))throw Error('choose one suite')
-const suite=flags.has('--long')?'long_history':flags.has('--followup')?'followup':'probes'
+if(flags.has('--p1')&&(flags.has('--long')||flags.has('--followup')||flags.has('--controls')))throw Error('choose one suite')
+const suite=flags.has('--p1')?'p1':flags.has('--long')?'long_history':flags.has('--followup')?'followup':'probes'
 const input=spawnSync(path.resolve('.venv/Scripts/python.exe'),['-X','utf8','-c',
  `from memory_lab.holdout import ${suite} as probes; import json;print(json.dumps([dict(id=p.id,question=p.question,history=p.history) for p in probes()]))`],
  {windowsHide:true,encoding:'utf8'})

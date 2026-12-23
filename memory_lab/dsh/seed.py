@@ -19,11 +19,10 @@ if __name__ == "__main__":
         texts = json.loads(sys.argv[2])
         if os.environ.get("VOXDESK_RECALL_GATEWAY") == "g1":
             memory = Memory(db, Host(*G1_HOST))
-            last = None
             for i, text in enumerate(texts):
-                last = memory.record_message("seed", "user", text, request_id=str(i))
-            if last is not None:
-                memory.close_session("seed", last)
+                # 与旧路径播种对齐：每条历史独立会话，各自边界抽取。
+                last = memory.record_message("seed" + str(i), "user", text, request_id=str(i))
+                memory.close_session("seed" + str(i), last)
         else:
             for i, text in enumerate(texts):
                 db.append_message("seed" + str(i), dict(role="user", text=text, content=text))

@@ -28,3 +28,23 @@ def test_query_returns_only_the_bound_principals_facts():
         gateway = RecallGateway(mine, mode="tool")
         result = gateway.query("姓名", request_id="r1")
         assert [hit["value"] for hit in result["hits"]] == ["甲"]
+
+
+def test_query_never_crosses_scope_or_character():
+    with EventStore(":memory:") as store:
+        mine = Memory(store, Host("u", "work", "a"))
+        for key in (("u", "home", "a"), ("u", "work", "b")):
+            other = Memory(store, Host(*key))
+            other.record_fact("entity", "猫", "名字", "汤圆", request_id=str(key))
+        mine.record_fact("entity", "猫", "名字", "毛球", request_id="m")
+        gateway = RecallGateway(mine, mode="tool")
+        result = gateway.query("猫", request_id="r1")
+        assert [hit["value"] for hit in result["hits"]] == ["毛球"]
+
+
+def test_legacy_messages_without_attribution_are_invisible():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.store.append_message("legacy", dict(role="user", text="我住在杭州市"))
+        gateway = RecallGateway(db, mode="tool")
+        assert gateway.query("杭州市", request_id="r1")["hits"] == []

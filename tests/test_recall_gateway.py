@@ -289,3 +289,26 @@ def test_query_emits_masked_trace_record():
     serialized = json.dumps(rec, ensure_ascii=False)
     assert "甲" not in serialized
     assert "姓名" not in serialized
+
+
+def test_delivery_emits_masked_trace_record():
+    records = []
+
+    class Sink:
+        def record(self, event):
+            records.append(event)
+
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        gateway = RecallGateway(db, mode="tool", budget_chars=2000, trace=Sink())
+        result = gateway.query("姓名", request_id="req-7")
+        text = gateway.deliver(result)
+    deliveries = [rec for rec in records if rec["stage"] == "delivery"]
+    assert len(deliveries) == 1
+    delivery = deliveries[0]
+    assert delivery["request_id"] == "req-7"
+    assert delivery["chars"] == len(text)
+    assert delivery["budget"] == 2000
+    assert delivery["delivered"] == 1
+    assert "甲" not in json.dumps(delivery, ensure_ascii=False)

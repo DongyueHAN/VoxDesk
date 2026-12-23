@@ -64,6 +64,7 @@ class RecallGateway:
             "status": "ok"}, started)
 
     def _finish(self, request_id, result, started):
+        result["request_id"] = request_id
         if self._trace is not None:
             try:
                 self._trace.record({
@@ -83,17 +84,35 @@ class RecallGateway:
 
     def deliver(self, result):
         """按宿主预算交付最终文本；装不下的事实整条跳过，不截断事实值。"""
-        if result["status"] == "off":
-            return ""
-        if result["status"] == "insufficient":
-            return _INSUFFICIENT
         budget = self._budget if self._budget is not None else RECALL_CONTENT_CHARS
-        lines = [_HEADER]
-        used = len(_HEADER)
-        for hit in result["hits"]:
-            line = f"- {hit['valid_from'][:10]} {hit['subject']}·{hit['predicate']}：{hit['value']}"
-            if used + len(line) + 1 > budget:
-                break
-            lines.append(line)
-            used += len(line) + 1
-        return "\n".join(lines) if len(lines) > 1 else _EMPTY
+        if result["status"] == "off":
+            text, delivered = "", 0
+        elif result["status"] == "insufficient":
+            text, delivered = _INSUFFICIENT, 0
+        else:
+            lines = [_HEADER]
+            used = len(_HEADER)
+            for hit in result["hits"]:
+                line = (f"- {hit['valid_from'][:10]} {hit['subject']}·"
+                        f"{hit['predicate']}：{hit['value']}")
+                if used + len(line) + 1 > budget:
+                    break
+                lines.append(line)
+                used += len(line) + 1
+            delivered = len(lines) - 1
+            text = "\n".join(lines) if delivered else _EMPTY
+        if self._trace is not None:
+            try:
+                self._trace.record({
+                    "request_id": result.get("request_id"),
+                    "stage": "delivery",
+                    "status": result["status"],
+                    "chars": len(text),
+                    "budget": budget,
+                    "delivered": delivered,
+                    "version": max((hit["event_id"] for hit in result["hits"]),
+                                   default=None),
+                })
+            except Exception:
+                pass  # trace 是旁路，记录失败不影响交付
+        return text

@@ -1,5 +1,7 @@
 """MEM-17 S1：宿主绑定授权 Recall 入口。逐片红绿，第一片 off 零查询。"""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import threading
 
 from events import EventStore
 from events import TZ
@@ -87,3 +89,79 @@ def test_model_can_only_narrow_the_host_window():
         narrowed = gateway.query("猫", request_id="r3",
                                  since="2026-12-22", until="2026-12-22")
         assert [hit["value"] for hit in narrowed["hits"]] == ["汤圆"]
+
+
+def test_withdrawn_fact_is_invisible_even_at_historical_as_of():
+    start = datetime(2026, 12, 20, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"), clock=lambda: start)
+        event = db.record_fact("entity", "猫", "名字", "汤圆", request_id="1")
+        obj = db.list_facts()[0]["object_id"]
+        db.forget_fact(obj, request_id="f", previous_event_id=event)
+        gateway = RecallGateway(db, mode="tool")
+        assert gateway.query("汤圆", request_id="r1")["hits"] == []
+        assert gateway.query("猫", request_id="r2")["hits"] == []
+        past = RecallGateway(db, mode="tool", as_of=start)
+        assert past.query("汤圆", request_id="r3")["hits"] == []
+
+
+def test_expired_fact_disappears_after_valid_to():
+    start = datetime(2026, 12, 20, tzinfo=TZ)
+    expiry = start + timedelta(days=2)
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"), clock=lambda: start)
+        db.record_fact("entity", "猫", "名字", "汤圆", request_id="1", valid_to=expiry)
+        before = RecallGateway(db, mode="tool", as_of=start + timedelta(days=1))
+        assert [hit["value"] for hit in before.query("汤圆", request_id="r1")["hits"]] == ["汤圆"]
+        after = RecallGateway(db, mode="tool", as_of=expiry)
+        assert after.query("汤圆", request_id="r2")["hits"] == []
+
+
+def test_correction_replaces_value_and_old_value_is_not_returned():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        event = db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        obj = db.list_facts()[0]["object_id"]
+        db.correct_fact(obj, "乙", request_id="2", previous_event_id=event)
+        gateway = RecallGateway(db, mode="tool")
+        assert [hit["value"] for hit in gateway.query("姓名", request_id="r1")["hits"]] == ["乙"]
+        assert gateway.query("甲", request_id="r2")["hits"] == []
+
+
+def test_concurrent_reads_never_see_partial_state(tmp_path):
+    path = tmp_path / "events.db"
+    host = Host("u", "work", "a")
+    with EventStore(path) as store:
+        db = Memory(store, host)
+        event = db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        obj = db.list_facts()[0]["object_id"]
+    stop = threading.Event()
+    problems = []
+
+    def reader():
+        with EventStore(path) as store:
+            gateway = RecallGateway(Memory(store, host), mode="tool")
+            while not stop.is_set():
+                try:
+                    hits = gateway.query("姓名", request_id="r")["hits"]
+                    if [hit["value"] for hit in hits] not in (["甲"], ["乙"]):
+                        problems.append(hits)
+                except Exception as exc:
+                    problems.append(exc)
+
+    def writer():
+        with EventStore(path) as store:
+            db = Memory(store, host)
+            previous = event
+            for i in range(20):
+                value = "乙" if i % 2 else "甲"
+                previous = db.correct_fact(obj, value, request_id=f"c{i}",
+                                           previous_event_id=previous)
+                db.rebuild()
+
+    with ThreadPoolExecutor(2) as pool:
+        reading = pool.submit(reader)
+        pool.submit(writer).result()
+        stop.set()
+        reading.result()
+    assert problems == []

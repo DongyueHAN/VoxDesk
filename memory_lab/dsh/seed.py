@@ -5,7 +5,6 @@ from pathlib import Path
 import sys
 
 from events import EventStore
-from g1 import Host, Memory
 
 # 与 dsh_bridge.turn 的 G1 opt-in 宿主身份逐字一致（隔离合成身份）。
 G1_HOST = ("isolated-user", "dsh-lab", "companion")
@@ -18,6 +17,8 @@ if __name__ == "__main__":
     with EventStore(root / "events.db") as db:
         texts = json.loads(sys.argv[2])
         if os.environ.get("VOXDESK_RECALL_GATEWAY") == "g1":
+            from g1 import Host, Memory  # 懒导入：非 G1 臂的整合副本没有 g1 模块
+
             memory = Memory(db, Host(*G1_HOST))
             for i, text in enumerate(texts):
                 # 与旧路径播种对齐：每条历史独立会话，各自边界抽取。

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -20,7 +21,11 @@ ASR_MODEL_DIR = ROOT / "audio" / "models" / "sherpa-onnx-streaming-paraformer-bi
 VAD_MODEL = ROOT / "audio" / "models" / "silero_vad.onnx"
 PIPER_MODEL = ROOT / "tts" / "models" / "zh_CN-huayan-medium.onnx"
 
-DATA_DIR = ROOT / "data"
+# 隔离 DSH 测试态（VOXDESK_DSH_TEST=1）：状态落 .scratch/dsh，不碰仓库 data/，
+# 也不读日用 .env 兜底。与 dsh-integration 的 paths 语义一致。
+_DSH_TEST = os.environ.get("VOXDESK_DSH_TEST") == "1"
+_STATE = ROOT / ".scratch" / "dsh" if _DSH_TEST else ROOT
+DATA_DIR = _STATE / "data"
 CHATS_DIR = DATA_DIR / "chats"
 ARCHIVE_DIR = DATA_DIR / "archive"
 KB_INDEX_DIR = DATA_DIR / "kb"
@@ -32,7 +37,7 @@ DEPLOY_CONFIG = DATA_DIR / "deploy.json"  # D1：受控演示配置（缺失=演
 GSV_DIR = DATA_DIR / "gsv"  # GPT-SoVITS 托管产物：tts_infer.yaml（服务端启动会重写）
 OUT_DIR = ROOT / "out"
 
-ENV_FILES = [ROOT / ".env", Path(r"D:\VoxDesk\demo\.env")]
+ENV_FILES = [] if _DSH_TEST else [ROOT / ".env", Path(r"D:\VoxDesk\demo\.env")]
 
 
 def ensure_dirs() -> None:

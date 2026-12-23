@@ -9,6 +9,7 @@ import pytest
 from events import EventStore
 from events import TZ
 from g1 import Host, Memory
+from recall import RecallToolExecutor
 
 from recall_gateway import RecallGateway
 
@@ -213,3 +214,21 @@ def test_delivery_stays_within_host_budget():
         generous = RecallGateway(db, mode="tool", budget_chars=2000)
         full = generous.deliver(generous.query("简介", request_id="r2"))
         assert "长" * 150 in full
+
+
+class _Inner:
+    schemas = []
+
+    def execute(self, name, arguments):
+        return "inner", []
+
+
+def test_tool_executor_delivers_gateway_result_without_touching_legacy_store():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u1", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        gateway = RecallGateway(db, mode="tool")
+        executor = RecallToolExecutor(_Inner(), Untouchable(), gateway=gateway)
+        content, extra = executor.execute("recall", {"query": "姓名"})
+        assert "甲" in content
+        assert extra == []

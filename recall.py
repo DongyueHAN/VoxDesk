@@ -376,9 +376,10 @@ class RecallToolExecutor:
     **事实数据**（role=tool 消息），不是指令。
     """
 
-    def __init__(self, inner, store) -> None:
+    def __init__(self, inner, store, gateway=None) -> None:
         self._inner = inner
         self._store = store
+        self._gateway = gateway
 
     @property
     def inner(self):
@@ -408,6 +409,15 @@ class RecallToolExecutor:
             query = str(args.get("query") or "").strip()
             if not query:
                 return "recall 需要 query 参数：要回忆的内容或用户原话。", []
+            if self._gateway is not None:
+                import uuid
+
+                result = self._gateway.query(
+                    query, request_id=uuid.uuid4().hex,
+                    since=args.get("since") or None,
+                    until=args.get("until") or None,
+                )
+                return self._gateway.deliver(result), []
             result = recall(
                 query,
                 store=self._store,

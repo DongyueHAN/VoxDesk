@@ -26,8 +26,14 @@ class RecallGateway:
         uppers = [bound for bound in (host_until, until) if bound]
         effective_since = max(lowers) if lowers else None
         effective_until = min(uppers) if uppers else None
-        rows = (self._memory.search_facts(keyword, as_of=self._as_of) if keyword
-                else self._memory.list_facts(as_of=self._as_of))
+        try:
+            rows = (self._memory.search_facts(keyword, as_of=self._as_of) if keyword
+                    else self._memory.list_facts(as_of=self._as_of))
+        except Exception:
+            # 授权视图不可用：显式证据不足，不回落旧索引，也不把异常抛给模型。
+            return {"query": query, "keyword": keyword, "since": effective_since,
+                    "until": effective_until, "hits": [], "truncated": False,
+                    "status": "insufficient"}
         hits = []
         for row in rows:
             day = row["valid_from"][:10]

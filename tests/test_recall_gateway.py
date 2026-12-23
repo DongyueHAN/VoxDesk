@@ -1,6 +1,7 @@
 """MEM-17 S1：宿主绑定授权 Recall 入口。逐片红绿，第一片 off 零查询。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import sqlite3
 import threading
 
 from events import EventStore
@@ -165,3 +166,31 @@ def test_concurrent_reads_never_see_partial_state(tmp_path):
         stop.set()
         reading.result()
     assert problems == []
+
+
+class BrokenView:
+    """索引异常的授权视图；同时暴露旧库接口，调用即算回落。"""
+
+    def __init__(self):
+        self.legacy_calls = []
+
+    def search_facts(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("knowledge index broken")
+
+    def list_facts(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("knowledge index broken")
+
+    def search_messages(self, *args, **kwargs):
+        self.legacy_calls.append((args, kwargs))
+        return [{"id": 1, "conversation_id": "legacy", "role": "user",
+                 "text": "旧库内容", "event_date": "2026-12-01",
+                 "occurred_at": "2026-12-01T00:00:00+08:00"}]
+
+
+def test_index_failure_is_insufficient_and_never_falls_back_to_legacy():
+    view = BrokenView()
+    gateway = RecallGateway(view, mode="tool")
+    result = gateway.query("姓名", request_id="r1")
+    assert result["status"] == "insufficient"
+    assert result["hits"] == []
+    assert view.legacy_calls == []

@@ -216,13 +216,24 @@ class Facts:
     def search_facts(self, keyword, **options):
         return self.list_facts(keyword=_text(keyword), **options)
 
-    def search_timeline(self, keyword=None, *, as_of=None, limit=20):
-        """宿主绑定的会话时间线检索：只查当前主体的 G1 消息，不碰旧库。"""
+    def search_timeline(self, keyword=None, *, as_of=None, since=None, role=None, limit=20):
+        """宿主绑定的会话时间线检索：只查当前主体的 G1 消息，不碰旧库。
+
+        加法扩展（默认行为逐字不变）：`role` 过滤角色；`since` 为 occurred 下界
+        （datetime 或 ISO8601 字符串，闭区间）；`limit` 上限 100 已容纳预取噪声
+        重试页 8*MAX_HITS+1=65。LIMIT 仍先于任何调用方侧的角色筛选生效。
+        """
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid page")
         at = self._time(as_of)
         where = ["at<=?"]
         args = [*self.key, at]
+        if since is not None:
+            where.append("at>=?")
+            args.append(_occurred(since)[0])
+        if role is not None:
+            where.append("role=?")
+            args.append(role)
         if keyword is not None:
             where.append("instr(lower(text),lower(?))>0")
             args.append(_text(keyword))

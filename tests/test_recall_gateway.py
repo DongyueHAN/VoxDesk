@@ -10,9 +10,9 @@ import pytest
 from events import EventStore
 from events import TZ
 from g1 import Host, Memory
-from recall import RecallToolExecutor
+from recall import MAX_HITS, RecallToolExecutor
 
-from recall_gateway import RecallGateway
+from recall_gateway import PREFETCH_INSTRUCTION, PREFETCH_UNKNOWN, RecallGateway
 
 
 class Untouchable:
@@ -258,7 +258,8 @@ def test_injection_uses_gateway_when_bound(tmp_path):
     events = EventStore(tmp_path / "events.db")
     try:
         db = Memory(events, Host("u", "work", "a"))
-        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        # P1：注入侧改走仅消息的隔离预取，授权证据用 record_message 写入。
+        db.record_message("c1", "user", "我的姓名是甲。", request_id="1")
         events.append_message("legacy", dict(role="user", text="我叫乙"))
         gateway = RecallGateway(db, mode="inject", budget_chars=800)
         llm = _CapturingLLM()
@@ -339,7 +340,7 @@ def test_one_chat_links_injection_and_tool_trace(tmp_path):
     events = EventStore(tmp_path / "events.db")
     try:
         db = Memory(events, Host("u", "work", "a"))
-        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        db.record_message("c1", "user", "我的姓名是甲。", request_id="1")
         inject_gateway = RecallGateway(db, mode="inject", budget_chars=800, trace=Sink())
         tool_gateway = RecallGateway(db, mode="tool", budget_chars=2000, trace=Sink())
         executor = RecallToolExecutor(_Inner(), events, gateway=tool_gateway)
@@ -349,9 +350,11 @@ def test_one_chat_links_injection_and_tool_trace(tmp_path):
         app.chat(text="我的姓名", web=True, speak=False)
     finally:
         events.close()
+    # P1：注入侧走 prefetch（stage="prefetch"），工具侧仍走 query；同一请求 ID 链接两路。
     queries = [rec for rec in records if rec["stage"] == "query"]
-    assert len(queries) == 2
-    ids = {rec["request_id"] for rec in queries}
+    prefetches = [rec for rec in records if rec["stage"] == "prefetch"]
+    assert len(queries) == 1 and len(prefetches) == 1
+    ids = {rec["request_id"] for rec in queries + prefetches}
     assert len(ids) == 1
     assert next(iter(ids))
 
@@ -401,3 +404,340 @@ def test_jsonl_trace_sink_appends_masked_records(tmp_path):
     assert [rec["stage"] for rec in records] == ["query", "delivery"]
     assert {rec["request_id"] for rec in records} == {"req-9"}
     assert "甲" not in path.read_text(encoding="utf-8")
+
+
+def test_prefetch_respects_host_since_lower_bound():
+    base = datetime(2026, 12, 20, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: base).record_message(
+            "old", "user", "我把折扇收在竹匣。", request_id="o")
+        Memory(store, host, clock=lambda: base + timedelta(days=2)).record_message(
+            "new", "user", "我把折扇收在漆盒。", request_id="n")
+        gateway = RecallGateway(Memory(store, host), mode="inject",
+                                as_of=base + timedelta(days=3), since="2026-12-21")
+        rows = gateway.prefetch("我的折扇收在哪？只答容器名。")
+        assert [row["text"] for row in rows] == ["我把折扇收在漆盒。"]
+
+
+# --- P1 隔离预取（assist）语义迁入宿主绑定授权入口：逐片红绿 ---
+
+
+def test_prefetch_intent_gate_skips_non_memory_and_deny():
+    gateway = RecallGateway(Untouchable(), mode="inject")
+    assert gateway.prefetch("解释一下松木结构") is None
+    assert gateway.prefetch("介绍一下松木书桌") is None
+    assert gateway.prefetch("别查我的历史") is None
+    assert gateway.prefetch("不用检索我的松木书桌") is None
+
+
+def test_prefetch_off_never_touches_store():
+    gateway = RecallGateway(Untouchable(), mode="off")
+    assert gateway.prefetch("我的松木书桌在哪") is None
+
+
+def test_search_timeline_gains_role_since_and_65_page_additively():
+    base = datetime(2026, 12, 20, 10, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: base).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        late = Memory(store, host, clock=lambda: base + timedelta(hours=2))
+        late.record_message("c1", "assistant", "松木书桌收到", request_id="m2")
+        late.record_message("c1", "user", "松木书桌放在二楼", request_id="m3")
+        db = Memory(store, host, clock=lambda: base + timedelta(hours=3))
+        # 默认行为逐字不变：混合角色、按 event_id 倒序。
+        assert [r["role"] for r in db.search_timeline("松木")] == ["user", "assistant", "user"]
+        # 加法 role 过滤。
+        assert [r["text"] for r in db.search_timeline("松木", role="user")] == [
+            "松木书桌放在二楼", "松木书桌放在一楼"]
+        # 加法 since 下界（ISO datetime，按 occurred 比较）。
+        since = (base + timedelta(hours=1)).isoformat()
+        assert [r["text"] for r in db.search_timeline("松木", since=since)] == [
+            "松木书桌放在二楼", "松木书桌收到"]
+        # limit 上限容纳 8*MAX_HITS+1=65。
+        assert len(db.search_timeline("松木", limit=65)) == 3
+
+
+class RecordingTimeline:
+    """记录 search_timeline 调用，从公开行为验证扩检键边界。"""
+
+    def __init__(self, memory):
+        self._memory = memory
+        self.calls = []
+
+    def search_timeline(self, keyword=None, **kwargs):
+        self.calls.append((keyword, kwargs))
+        return self._memory.search_timeline(keyword, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._memory, name)
+
+
+def test_prefetch_hit_uses_recall_compatible_shape_and_user_only():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        past = Memory(store, host, clock=lambda: now - timedelta(days=1))
+        past.record_message("c1", "user", "松木书桌放在一楼", request_id="m1")
+        past.record_message("c1", "assistant", "松木书桌收到", request_id="m2")
+        Memory(store, host, clock=lambda: now + timedelta(days=1)).record_message(
+            "c2", "user", "松木书桌放在九楼", request_id="m3")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        hits = gateway.prefetch("我的松木书桌在哪")
+        assert [h["text"] for h in hits] == ["松木书桌放在一楼"]
+        hit = hits[0]
+        assert set(hit) == {"event_id", "conversation_id", "role", "text",
+                            "event_date", "occurred_at"}
+        assert hit["role"] == "user"
+        assert hit["conversation_id"] == "c1"
+        assert hit["event_date"] == hit["occurred_at"][:10]
+
+
+def test_prefetch_multi_key_union_ranks_by_keys_then_time_then_id():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=3)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "青瓷书签刻的是落霞", request_id="b")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "松木很结实", request_id="c")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        hits = gateway.prefetch("我的松木书桌和青瓷书签")
+        assert [h["text"] for h in hits] == [
+            "青瓷书签刻的是落霞", "松木书桌放在一楼", "松木很结实"]
+
+
+def test_prefetch_terms_never_empty_single_char_and_capped():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"), clock=lambda: now)
+        spy = RecordingTimeline(db)
+        gateway = RecallGateway(spy, mode="inject", as_of=now)
+        assert gateway.prefetch("我的？") == []
+        assert gateway.prefetch("我的猫") == []
+        assert spy.calls == []
+        gateway.prefetch("我的" + "".join(chr(0x5000 + i) for i in range(60)))
+        keywords = [k for k, _ in spy.calls]
+        assert keywords and all(len(k) >= 2 for k in keywords)
+        assert len(set(keywords)) <= 16
+        spy.calls.clear()
+        gateway.prefetch("我的iPhone在哪里")
+        assert "iPhone" in [k for k, _ in spy.calls]
+
+
+def test_prefetch_retries_role_noise_to_recover_user_evidence():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        db = Memory(store, host, clock=lambda: now - timedelta(days=1))
+        db.record_message("c1", "user", "松木书桌放在一楼", request_id="u0")
+        for i in range(10):
+            db.record_message("c1", "assistant", "松木书桌收到", request_id=f"a{i}")
+        spy = RecordingTimeline(Memory(store, host, clock=lambda: now))
+        gateway = RecallGateway(spy, mode="inject", as_of=now)
+        hits = gateway.prefetch("我的松木书桌在哪")
+        assert [h["text"] for h in hits] == ["松木书桌放在一楼"]
+        # 首页 9 被助手噪声占满 → 加法重试页 65 才透出用户证据。
+        limits = [kw.get("limit") for k, kw in spy.calls if k == "松木"]
+        assert limits == [MAX_HITS + 1, 8 * MAX_HITS + 1]
+
+
+def test_prefetch_abstains_when_retry_page_still_saturated():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        db = Memory(store, host, clock=lambda: now - timedelta(days=1))
+        db.record_message("c1", "user", "松木书桌放在一楼", request_id="u0")
+        for i in range(70):
+            db.record_message("c1", "assistant", "松木书桌收到", request_id=f"a{i}")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        assert gateway.prefetch("我的松木书桌在哪") == []
+
+
+def test_prefetch_abstains_on_unresolved_reference_correction():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "更正，刚才说的取消", request_id="m2")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        assert gateway.prefetch("我的松木书桌在哪") == []
+
+
+def test_prefetch_unrelated_correction_does_not_abstain_or_inject():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "更正，台灯放在二楼", request_id="m2")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        hits = gateway.prefetch("我的松木书桌在哪")
+        assert [h["text"] for h in hits] == ["松木书桌放在一楼"]
+
+
+def test_prefetch_keeps_matched_correction_and_ranks_latest_first():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "更正，松木书桌放在二楼", request_id="m2")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        hits = gateway.prefetch("我的松木书桌在哪")
+        assert [h["text"] for h in hits] == ["更正，松木书桌放在二楼", "松木书桌放在一楼"]
+
+
+def test_prefetch_abstains_when_correction_page_saturated():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        late = Memory(store, host, clock=lambda: now - timedelta(days=1))
+        for i in range(8 * MAX_HITS + 1):
+            late.record_message("c1", "user", f"更正，台灯放在{i}楼", request_id=f"u{i}")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        assert gateway.prefetch("我的松木书桌在哪") == []
+
+
+def test_deliver_prefetch_empty_returns_unknown():
+    gateway = RecallGateway(Untouchable(), mode="inject")
+    assert gateway.deliver_prefetch([]) == PREFETCH_UNKNOWN
+
+
+def test_deliver_prefetch_full_budget_loads_all_hits_with_instruction():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "松木书桌放在二楼", request_id="m2")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now, budget_chars=2000)
+        hits = gateway.prefetch("我的松木书桌在哪")
+        text = gateway.deliver_prefetch(hits)
+        assert "松木书桌放在一楼" in text and "松木书桌放在二楼" in text
+        assert "【相关回忆】" in text
+        assert text.endswith(PREFETCH_INSTRUCTION)
+
+
+def test_deliver_prefetch_partial_or_no_fit_returns_unknown():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=2)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "松木书桌" + "长" * 700, request_id="m2")
+        db = Memory(store, host, clock=lambda: now)
+        hits = RecallGateway(db, mode="inject", as_of=now,
+                             budget_chars=2000).prefetch("我的松木书桌在哪")
+        assert len(hits) == 2
+        # 宿主预算装不下全部 → 整体改未知文案（不交付半截证据）。
+        partial = RecallGateway(db, mode="inject", as_of=now, budget_chars=800)
+        assert partial.deliver_prefetch(hits) == PREFETCH_UNKNOWN
+        tiny = RecallGateway(db, mode="inject", as_of=now, budget_chars=5)
+        assert tiny.deliver_prefetch(hits) == PREFETCH_UNKNOWN
+
+
+def test_prefetch_emits_masked_trace_and_off_is_silent():
+    records = []
+
+    class Sink:
+        def record(self, event):
+            records.append(event)
+
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now, trace=Sink())
+        assert gateway.prefetch("我的松木书桌在哪")
+        assert gateway.prefetch("我的青瓷书签在哪") == []
+        off = RecallGateway(Memory(store, host, clock=lambda: now),
+                            mode="off", trace=Sink())
+        assert off.prefetch("我的松木书桌在哪") is None
+    assert [r["stage"] for r in records] == ["prefetch", "prefetch"]
+    assert [r["status"] for r in records] == ["ok", "insufficient"]
+    assert [r["hits"] for r in records] == [1, 0]
+    assert all("duration_ms" in r for r in records)
+    blob = json.dumps(records, ensure_ascii=False)
+    assert "松木书桌" not in blob and "青瓷书签" not in blob
+
+
+def test_deliver_prefetch_trace_reports_ok_and_unknown():
+    records = []
+
+    class Sink:
+        def record(self, event):
+            records.append(event)
+
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: now - timedelta(days=1)).record_message(
+            "c1", "user", "松木书桌放在一楼", request_id="m1")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now, budget_chars=2000, trace=Sink())
+        hits = gateway.prefetch("我的松木书桌在哪")
+        gateway.deliver_prefetch(hits)
+        gateway.deliver_prefetch([])
+    deliveries = [r for r in records if r["stage"] == "prefetch_delivery"]
+    assert [r["status"] for r in deliveries] == ["ok", "unknown"]
+    assert [r["delivered"] for r in deliveries] == [1, 0]
+    assert "松木书桌" not in json.dumps(deliveries, ensure_ascii=False)
+
+
+def test_injection_prefetch_miss_injects_unknown_and_non_intent_injects_nothing(tmp_path):
+    import store as store_module
+    import voice_app
+
+    events = EventStore(tmp_path / "events.db")
+    try:
+        db = Memory(events, Host("u", "work", "a"))
+        db.record_message("c1", "user", "松木书桌放在一楼", request_id="m1")
+        gateway = RecallGateway(db, mode="inject", budget_chars=800)
+        llm = _CapturingLLM()
+        app = voice_app.VoiceApp(llm_provider=llm, tools=_Inner(), event_store=events,
+                                 recall_mode="inject", recall_gateway=gateway)
+        app.store = store_module.ConversationStore(tmp_path / "chats", tmp_path / "archive")
+        app.chat(text="我的青瓷书签在哪", web=True, speak=False)
+        systems = [m["content"] for m in llm.calls[0] if m["role"] == "system"]
+        assert any(PREFETCH_UNKNOWN in content for content in systems)
+        llm.calls.clear()
+        app.chat(text="解释一下松木结构", web=True, speak=False)
+        systems2 = [m["content"] for m in llm.calls[0] if m["role"] == "system"]
+        assert not any(PREFETCH_UNKNOWN in content for content in systems2)
+        assert not any("【相关回忆】" in content for content in systems2)
+    finally:
+        events.close()
+
+
+def test_prefetch_abstains_when_user_rows_exceed_max_hits():
+    now = datetime(2026, 12, 23, 12, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        db = Memory(store, host, clock=lambda: now - timedelta(days=1))
+        for i in range(10):
+            db.record_message("c1", "user", f"松木书桌放在{i}楼", request_id=f"u{i}")
+        gateway = RecallGateway(Memory(store, host, clock=lambda: now),
+                                mode="inject", as_of=now)
+        assert gateway.prefetch("我的松木书桌在哪") == []

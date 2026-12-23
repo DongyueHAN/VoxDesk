@@ -8,8 +8,11 @@
 """
 
 import time
+import re
+from datetime import datetime
 
-from recall import RECALL_CONTENT_CHARS, extract_keyword
+from recall import (RECALL_CONTENT_CHARS, extract_keyword, injection_preview,
+                    MAX_HITS, TZ, current_recall_request_id)
 
 _MODES = ("tool", "inject", "off")
 # 保留旧注入标记【相关回忆】：宿主与评分器按它识别注入（recall 契约不变）。
@@ -18,6 +21,41 @@ _HEADER = ("【相关回忆】以下是授权范围内检索到的事实与历�
 _EMPTY = "没有找到相关记录：授权范围内没有可交付的证据。"
 _INSUFFICIENT = "证据不足：授权视图不可用，未查询旧索引。"
 _ROLE_LABELS = {"user": "用户", "assistant": "助手"}
+
+# 隔离预取（assist）语义的生产侧契约参考；本模块不 import memory_lab。
+_PERSONAL = re.compile(r"我的|我把|我在|我给|我之前|我上次|我曾|我最终|我选|我定|我说|还记得|上次|之前说|我买|我订")
+_HISTORY = re.compile(r"进度|测试结果|执行了吗|验证过吗")
+_DENY = re.compile(r"(?:不要|别|无需|禁止|不用|不许).{0,8}(?:记忆|回忆|历史|记录|查|检索)")
+_SPLIT = re.compile(r"只答|只用|不确定答|没有记录只答|按顺序只答|请仅回答")
+_FILLER = re.compile(r"之前|最终|上次|分别|什么|多少|哪里|在哪|怎样|通过了吗|取了|给|我的|我把|我在|我|的|了|是|和|及|与|跟|把|在|吗|呢|谁")
+_GENERIC = {"测试", "进度", "结果", "验证", "执行", "完成", "通过", "失败", "名字", "价格", "时间", "位置"}
+_REFERENCE = re.compile(r"更正[，,：: ]*(?:刚才说的|之前说的|那个|这个|那件|这件|它|他|她)")
+
+PREFETCH_UNKNOWN = "本轮个人历史证据不足。只回答未知，不猜测。"
+PREFETCH_INSTRUCTION = "\n依据原文回答，注意日期、否定与更正。证据不足只答未知，严格按用户要求的格式输出。"
+
+
+def _intent(text):
+    return not _DENY.search(text) and bool(_PERSONAL.search(text) or _HISTORY.search(text))
+
+
+def _terms(text):
+    """有界字面子串：切指令后缀、去填充词，中文二元组（排除通用词）、ASCII 整词。
+
+    禁空查与单字查，上限 16 键。与 assist.terms 同语义（生产侧契约参考）。
+    """
+    core = _SPLIT.split(text, 1)[0]
+    parts = re.findall(r"[一-鿿]{2,}|[a-zA-Z0-9]{2,}", _FILLER.sub(" ", core))
+    keys = {}
+    for part in parts:
+        if part.isascii():
+            keys[part] = None
+        else:
+            for i in range(len(part) - 1):
+                key = part[i:i + 2]
+                if key not in _GENERIC:
+                    keys[key] = None
+    return tuple(keys)[:16]
 
 
 class JsonlTraceSink:
@@ -49,6 +87,95 @@ class RecallGateway:
     def budget(self):
         """宿主固定的最终交付字符预算（未显式给定时用工具内容默认）。"""
         return self._budget if self._budget is not None else RECALL_CONTENT_CHARS
+
+    def prefetch(self, text):
+        """宿主绑定的隔离预取：非记忆意图 None；未命中/不可判定 []；命中消息列表。
+
+        off 不查询、不记 trace；非记忆意图不查询。意图通过后记一条脱敏
+        stage="prefetch" trace（request_id/状态/命中数/耗时，不落原文）。
+        """
+        if self._mode == "off":
+            return None
+        text = str(text or "")
+        if not _intent(text):
+            return None
+        started = time.perf_counter()
+        now = self._as_of if self._as_of is not None else datetime.now(TZ)
+        if now.utcoffset() is None:
+            raise ValueError("aware cutoff required")
+        hits = self._prefetch_hits(text, now)
+        if self._trace is not None:
+            try:
+                self._trace.record({
+                    "request_id": current_recall_request_id(),
+                    "stage": "prefetch",
+                    "status": "ok" if hits else "insufficient",
+                    "hits": len(hits),
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                })
+            except Exception:
+                pass  # trace 是旁路，记录失败不影响预取
+        return hits
+
+    def _prefetch_hits(self, text, now):
+        keys = _terms(text)
+        if not keys:
+            return []
+        lower = (datetime.fromisoformat(self._since).replace(tzinfo=TZ)
+                 if self._since else None)
+        rows = {}
+        try:
+            for key in keys:
+                # LIMIT 先于角色过滤：满页可能被助手噪声占满而藏住用户证据/更正。
+                # 先 MAX_HITS+1 页，角色噪声重试 8*MAX_HITS+1 页；仍饱和则完整性
+                # 不可判，拒答。行数超 MAX_HITS 同样拒答。
+                for limit in (MAX_HITS + 1, 8 * MAX_HITS + 1):
+                    page = self._memory.search_timeline(key, as_of=now, since=lower,
+                                                        limit=limit)
+                    for row in page:
+                        occurred = datetime.fromisoformat(row["at"])
+                        if (row["role"] == "user" and occurred <= now
+                                and (lower is None or occurred >= lower)):
+                            rows[row["event_id"]] = self._hit(row)
+                    if len(rows) > MAX_HITS:
+                        return []
+                    if len(page) < limit:
+                        break
+                else:
+                    return []
+            if rows and self._unresolved_update(rows, now, lower):
+                return []
+        except Exception:
+            # 授权视图不可用：显式证据不足，不回落旧索引。
+            return []
+        return sorted(rows.values(), key=lambda h: self._rank(h, keys), reverse=True)
+
+    def _unresolved_update(self, rows, now, lower=None):
+        """证据区间内额外查「更正」：饱和或晚于首条证据、指代未消解的用户更正 → 拒答。
+
+        只查不注入这些无关消息；已被键命中的更正留在 rows 里参与排序，不算未消解。
+        """
+        first = min((h["occurred_at"], h["event_id"]) for h in rows.values())
+        limit = 8 * MAX_HITS + 1
+        since = first[0]
+        if lower is not None and lower > datetime.fromisoformat(first[0]):
+            since = lower
+        updates = self._memory.search_timeline("更正", since=since, as_of=now, limit=limit)
+        return len(updates) >= limit or any(
+            r["role"] == "user" and r["event_id"] not in rows
+            and (r["at"], r["event_id"]) > first and _REFERENCE.search(r["text"])
+            for r in updates)
+
+    @staticmethod
+    def _hit(row):
+        return {"event_id": row["event_id"], "conversation_id": row["conversation_id"],
+                "role": row["role"], "text": row["text"],
+                "event_date": row["at"][:10], "occurred_at": row["at"]}
+
+    @staticmethod
+    def _rank(hit, keys):
+        return (sum(k.casefold() in hit["text"].casefold() for k in keys),
+                hit["occurred_at"], hit["event_id"])
 
     def query(self, text, *, request_id, since=None, until=None):
         started = time.perf_counter()
@@ -159,6 +286,36 @@ class RecallGateway:
                     "budget": budget,
                     "delivered": delivered,
                     "version": self._version(result),
+                })
+            except Exception:
+                pass  # trace 是旁路，记录失败不影响交付
+        return text
+
+    def deliver_prefetch(self, rows):
+        """注入侧交付（assist 同款）：[] → 未知文案；命中须全量装入宿主预算。
+
+        装不下任何一条或装不全 → 整体改未知文案，不交付半截证据；尾部加指令。
+        记一条脱敏 stage="prefetch_delivery" trace（状态 ok/unknown 供链路核验）。
+        """
+        budget = self.budget
+        if not rows:
+            text, delivered, status = PREFETCH_UNKNOWN, 0, "unknown"
+        else:
+            payload, count = injection_preview(
+                {"hits": rows}, max_chars=budget - len(PREFETCH_INSTRUCTION))
+            if not payload or count != len(rows):
+                text, delivered, status = PREFETCH_UNKNOWN, 0, "unknown"
+            else:
+                text, delivered, status = payload + PREFETCH_INSTRUCTION, count, "ok"
+        if self._trace is not None:
+            try:
+                self._trace.record({
+                    "request_id": current_recall_request_id(),
+                    "stage": "prefetch_delivery",
+                    "status": status,
+                    "chars": len(text),
+                    "budget": budget,
+                    "delivered": delivered,
                 })
             except Exception:
                 pass  # trace 是旁路，记录失败不影响交付

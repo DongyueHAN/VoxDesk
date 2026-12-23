@@ -40,7 +40,6 @@ from recall import (  # noqa: E402
     recall as recall_history,
     recall_mode as resolve_recall_mode,
     recall_request_context,
-    current_recall_request_id,
 )
 from skills import SkillStore  # noqa: E402
 from store import ChatNotFound, ConversationStore  # noqa: E402
@@ -658,18 +657,19 @@ class VoiceApp:
         """inject 模式下检索本轮相关回忆并格式化为 system 内容；其余模式空串。
 
         无命中或事件库不可用时返回空串（不插消息、不编造、不阻断聊天）。
-        绑定授权入口（MEM-17 S3）时改走宿主绑定视图与预算交付；未绑定保持
-        原 A1 路径逐字不变。
+        绑定授权入口（MEM-17 S3 / P1）时改走宿主绑定隔离预取 prefetch：
+        非记忆意图 None → 不注入；[] → 注入「证据不足只答未知」文案；命中 →
+        全量装入宿主预算（装不全则整体改未知文案）+ assist 同款指令。未绑定
+        保持原 A1 路径逐字不变。工具侧 query+deliver 路径不受影响。
         """
         if self._recall_mode != "inject":
             return ""
         try:
             if self._recall_gateway is not None:
-                import uuid
-
-                result = self._recall_gateway.query(
-                    text, request_id=current_recall_request_id() or uuid.uuid4().hex)
-                return self._recall_gateway.deliver(result)
+                rows = self._recall_gateway.prefetch(text)
+                if rows is None:
+                    return ""
+                return self._recall_gateway.deliver_prefetch(rows)
             result = recall_history(text, store=self.events())
         except Exception as exc:  # noqa: BLE001 - 回忆是旁路，失败不影响主链路
             print(

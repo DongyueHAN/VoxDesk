@@ -1,5 +1,8 @@
 """MEM-17 S1：宿主绑定授权 Recall 入口。逐片红绿，第一片 off 零查询。"""
+from datetime import datetime, timedelta
+
 from events import EventStore
+from events import TZ
 from g1 import Host, Memory
 
 from recall_gateway import RecallGateway
@@ -48,3 +51,17 @@ def test_legacy_messages_without_attribution_are_invisible():
         db.store.append_message("legacy", dict(role="user", text="我住在杭州市"))
         gateway = RecallGateway(db, mode="tool")
         assert gateway.query("杭州市", request_id="r1")["hits"] == []
+
+
+def test_host_fixed_as_of_hides_facts_recorded_later():
+    start = datetime(2026, 12, 20, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        writer = Memory(store, host, clock=lambda: start)
+        writer.record_fact("profile", "我", "居住地", "上海市", request_id="1")
+        later = Memory(store, host, clock=lambda: start + timedelta(days=2))
+        later.record_fact("entity", "猫", "名字", "汤圆", request_id="2")
+        gateway = RecallGateway(writer, mode="tool", as_of=start)
+        assert gateway.query("汤圆", request_id="r1")["hits"] == []
+        result = gateway.query("上海市", request_id="r2")
+        assert [hit["value"] for hit in result["hits"]] == ["上海市"]

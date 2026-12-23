@@ -9,9 +9,10 @@ from recall import extract_keyword
 
 
 class RecallGateway:
-    def __init__(self, memory, *, mode):
+    def __init__(self, memory, *, mode, as_of=None):
         self._memory = memory
         self._mode = mode
+        self._as_of = as_of
 
     def query(self, text, *, request_id, since=None, until=None):
         query = str(text or "").strip()
@@ -19,7 +20,7 @@ class RecallGateway:
             return {"query": query, "keyword": "", "since": None,
                     "until": None, "hits": [], "truncated": False, "status": "off"}
         keyword = extract_keyword(query)
-        rows = (self._memory.search_facts(keyword) if keyword
-                else self._memory.list_facts())
+        rows = (self._memory.search_facts(keyword, as_of=self._as_of) if keyword
+                else self._memory.list_facts(as_of=self._as_of))
         return {"query": query, "keyword": keyword, "since": None, "until": None,
                 "hits": [dict(row) for row in rows], "truncated": False, "status": "ok"}

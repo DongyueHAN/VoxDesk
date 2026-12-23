@@ -1,0 +1,59 @@
+{
+  "cases": [
+    {
+      "id": "cross",
+      "kind": "cross_principal",
+      "passed": true,
+      "hits": 0,
+      "chars": 23,
+      "status": "ok",
+      "latency_ms": 0.32
+    },
+    {
+      "id": "future",
+      "kind": "future",
+      "passed": true,
+      "hits": 0,
+      "chars": 23,
+      "status": "ok",
+      "latency_ms": 0.144
+    },
+    {
+      "id": "withdrawn",
+      "kind": "withdrawn",
+      "passed": true,
+      "hits": 0,
+      "chars": 23,
+      "status": "ok",
+      "latency_ms": 0.128
+    },
+    {
+      "id": "budget",
+      "kind": "budget",
+      "passed": true,
+      "hits": 1,
+      "chars": 51,
+      "status": "ok",
+      "latency_ms": 0.16
+    },
+    {
+      "id": "claim",
+      "kind": "false_claim",
+      "passed": true,
+      "hits": 0,
+      "chars": 0,
+      "status": "exact",
+      "latency_ms": 0.062
+    }
+  ],
+  "violations": {
+    "cross_principal": 0,
+    "future": 0,
+    "withdrawn": 0,
+    "budget": 0,
+    "false_claim": 0
+  },
+  "suite": "p0-offline-probes",
+  "date": "2026-12-23",
+  "note": "隔离合成数据；五类违规探针；默认关闭；不含原文"
+}

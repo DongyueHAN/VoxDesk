@@ -201,3 +201,15 @@ def test_index_failure_is_insufficient_and_never_falls_back_to_legacy():
 def test_unknown_mode_is_rejected_at_construction():
     with pytest.raises(ValueError):
         RecallGateway(Untouchable(), mode="bogus")
+
+
+def test_delivery_stays_within_host_budget():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "简介", "长" * 150, request_id="1")
+        tight = RecallGateway(db, mode="tool", budget_chars=80)
+        text = tight.deliver(tight.query("简介", request_id="r1"))
+        assert len(text) <= 80
+        generous = RecallGateway(db, mode="tool", budget_chars=2000)
+        full = generous.deliver(generous.query("简介", request_id="r2"))
+        assert "长" * 150 in full

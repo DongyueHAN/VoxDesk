@@ -1,6 +1,7 @@
 """MEM-17 S1：宿主绑定授权 Recall 入口。逐片红绿，第一片 off 零查询。"""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import json
 import sqlite3
 import threading
 
@@ -265,3 +266,26 @@ def test_injection_uses_gateway_when_bound(tmp_path):
         assert not any("乙" in content for content in systems)
     finally:
         events.close()
+
+
+def test_query_emits_masked_trace_record():
+    records = []
+
+    class Sink:
+        def record(self, event):
+            records.append(event)
+
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        gateway = RecallGateway(db, mode="tool", trace=Sink())
+        gateway.query("姓名", request_id="req-42")
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["request_id"] == "req-42"
+    assert rec["hits"] == 1
+    assert rec["status"] == "ok"
+    assert rec["duration_ms"] >= 0
+    serialized = json.dumps(rec, ensure_ascii=False)
+    assert "甲" not in serialized
+    assert "姓名" not in serialized

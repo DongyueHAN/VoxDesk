@@ -28,6 +28,11 @@ class RecallGateway:
         self._budget = budget_chars
         self._trace = trace
 
+    @property
+    def budget(self):
+        """宿主固定的最终交付字符预算（未显式给定时用工具内容默认）。"""
+        return self._budget if self._budget is not None else RECALL_CONTENT_CHARS
+
     def query(self, text, *, request_id, since=None, until=None):
         started = time.perf_counter()
         query = str(text or "").strip()

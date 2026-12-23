@@ -54,7 +54,7 @@ M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色�
 | MEM-18 | — | done | 无 | [真实执行器回执接线](../task_receipts.py)：opt-in 门禁（executor 宿主 + 结构化 last_outcome，不伪造 outcome），真实 run_tool_loop 驱动，执行/验证独立回执，封口不继承上次验证，歧义一律澄清（唯一相似匹配也不推断），模型自述无证据入口。[16 测试](../tests/test_task_receipts.py)覆盖仅计划/失败/未验证/重试未封口/同名/异常/二次调用。遗留：歧义登记表 per-coordinator，跨实例模糊歧义待 G1 列任务读 API |
 | MEM-19 | — | done | MEM-17, MEM-18 | 脱敏请求 ID 全链路 trace：查询/交付落盘（JsonlTraceSink），隔离 runner 逐题串联命中→交付→回答，核验版本与字符预算；[五类违规 harness](../memory_lab/acceptance.py) 离线全零（[证据](../memory_lab/results/p0-acceptance-20261223.json)），牙齿测试验证泄漏/超预算/虚报必被标记；长历史逐题退化与延迟入[报告](../memory_lab/results/g1-long-20261223.json)；默认关闭 |
 | MEM-20 | — | done | 无 | Q3 裁决落地（2026-12-23 用户 yes）：严格更新的新消息可 supersede 用户更正，旧消息重放永远 blocked，撤回后新抽取不复活。[语义与守卫测试](../tests/test_g1.py)（supersede / 延迟关会话 / 撤回不复活），契约文档同步 |
-| MEM-21 | ready-for-agent | in-progress | 无 | P1 效果对照：冻结未参与调试的新留出集（跨会话指代、同名对象、无关更正、连续更新、未知、长干扰），把 assist 扩检与更正保护迁入授权入口（生产不依赖 memory_lab），同宿主同模型同语料对照旧路径与 G1，分报内容/严格格式/错误断言/误拒/延迟与逐题退化；对照通过后交用户决定灰度与发布 |
+| MEM-21 | — | done | 无 | P1 效果对照完成：[冻结八题六类](../memory_lab/holdout.py)（指纹 6f487a7f…），assist 扩检与更正保护迁入授权入口（含宿主 since 下界强制），三臂同条件对照（旧注入/assist/G1）：G1 与 assist 逐题回答逐字一致（迁移忠实），内容 5/8 vs 旧注入 2/8，严格 1/8 为模型格式边界，p1-07 指代误拒两臂同；[报告](../memory_lab/results/p1-comparison-20261223.json)含内容评审附层（lead 非盲）与逐题延迟。灰度与发布待用户裁决 |
 
 ### M1 票状态
 

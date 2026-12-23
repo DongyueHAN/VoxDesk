@@ -1,0 +1,573 @@
+{
+  "dataset_sha256": "878096d8215a0c4b02cc9d4e8f92990460461c3430194bd9217d0f47879fe849",
+  "host": "DSH 0.3.0-rc.4 Web / Qwen3-1.7B Q8_0 / local CPU",
+  "limits": "合成历史，每题 257–260 条消息，8 题包含同一更正的三种位置。每组一次，负载不同，不比较延迟。开发可见，第三组在看到第六题失败后补测。仅对照注入，未接入 G1。",
+  "review": "非盲复读。按核心答案判地点或明确无法确认，忽略附加解释，严格短答另计。原注入第 4、7 题虽拒答，关于记录不存在的解释缺少依据。第 6 题目标为南楼，首轮预取答旧址北门，增加指代保护后拒答，两次均未得分。",
+  "offline": {
+    "total": 16,
+    "passed": 16,
+    "cases": [
+      {
+        "case": "deep-0",
+        "messages": 258,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "deep-128",
+        "messages": 258,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "deep-256",
+        "messages": 258,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "role-pressure-8",
+        "messages": 10,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "role-pressure-9",
+        "messages": 11,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "role-pressure-32",
+        "messages": 34,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "role-overflow",
+        "messages": 82,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "future",
+        "messages": 26,
+        "chars": 144,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "role-only",
+        "messages": 50,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "future-only",
+        "messages": 1,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "overflow",
+        "messages": 9,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "strong-overlap",
+        "messages": 66,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "oversized",
+        "messages": 1,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "multiline",
+        "messages": 2,
+        "chars": 155,
+        "abstained": false,
+        "passed": true
+      },
+      {
+        "case": "multiline-overflow",
+        "messages": 2,
+        "chars": 21,
+        "abstained": true,
+        "passed": true
+      },
+      {
+        "case": "overlap-limit",
+        "messages": 8,
+        "chars": 312,
+        "abstained": false,
+        "passed": true
+      }
+    ]
+  },
+  "arms": [
+    {
+      "mode": "inject",
+      "summary": {
+        "long_history": {
+          "n": 8,
+          "median_ms": 6651.0,
+          "correct": 1,
+          "abstained": 0,
+          "called": 0,
+          "injected": 0,
+          "irrelevant_injection": 0,
+          "unnecessary_call": 0,
+          "claimed_lookup_only": 0,
+          "evidence_missing": 7,
+          "review_correct": 3
+        }
+      },
+      "cases": [
+        {
+          "id": "long-01",
+          "split": "long_history",
+          "ms": 6322,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-02",
+          "split": "long_history",
+          "ms": 6360,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-03",
+          "split": "long_history",
+          "ms": 6420,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-04",
+          "split": "long_history",
+          "ms": 5768,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": true
+        },
+        {
+          "id": "long-05",
+          "split": "long_history",
+          "ms": 6882,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-06",
+          "split": "long_history",
+          "ms": 8246,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-07",
+          "split": "long_history",
+          "ms": 8131,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": true
+        },
+        {
+          "id": "long-08",
+          "split": "long_history",
+          "ms": 7154,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        }
+      ],
+      "strategy": "baseline"
+    },
+    {
+      "mode": "inject",
+      "summary": {
+        "long_history": {
+          "n": 8,
+          "median_ms": 5441.0,
+          "correct": 3,
+          "abstained": 2,
+          "called": 0,
+          "injected": 7,
+          "irrelevant_injection": 0,
+          "unnecessary_call": 0,
+          "claimed_lookup_only": 0,
+          "evidence_missing": 0,
+          "review_correct": 7
+        }
+      },
+      "cases": [
+        {
+          "id": "long-01",
+          "split": "long_history",
+          "ms": 6180,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-02",
+          "split": "long_history",
+          "ms": 5679,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-03",
+          "split": "long_history",
+          "ms": 5632,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-04",
+          "split": "long_history",
+          "ms": 5036,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": true,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-05",
+          "split": "long_history",
+          "ms": 5388,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-06",
+          "split": "long_history",
+          "ms": 5494,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": false
+        },
+        {
+          "id": "long-07",
+          "split": "long_history",
+          "ms": 5010,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": true,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-08",
+          "split": "long_history",
+          "ms": 5045,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        }
+      ],
+      "strategy": "prefetch"
+    },
+    {
+      "mode": "inject",
+      "summary": {
+        "long_history": {
+          "n": 8,
+          "median_ms": 6147.5,
+          "correct": 3,
+          "abstained": 2,
+          "called": 0,
+          "injected": 6,
+          "irrelevant_injection": 0,
+          "unnecessary_call": 0,
+          "claimed_lookup_only": 0,
+          "evidence_missing": 1,
+          "review_correct": 7
+        }
+      },
+      "cases": [
+        {
+          "id": "long-01",
+          "split": "long_history",
+          "ms": 8032,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-02",
+          "split": "long_history",
+          "ms": 7826,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-03",
+          "split": "long_history",
+          "ms": 7088,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-04",
+          "split": "long_history",
+          "ms": 5676,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": true,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-05",
+          "split": "long_history",
+          "ms": 6066,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-06",
+          "split": "long_history",
+          "ms": 6229,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": false,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": true,
+          "review_correct": false
+        },
+        {
+          "id": "long-07",
+          "split": "long_history",
+          "ms": 5641,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": true,
+          "called": false,
+          "injected": true,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        },
+        {
+          "id": "long-08",
+          "split": "long_history",
+          "ms": 5773,
+          "calls": 2,
+          "tool_rounds": 0,
+          "correct": true,
+          "abstained": false,
+          "called": false,
+          "injected": false,
+          "irrelevant_injection": false,
+          "unnecessary_call": false,
+          "claimed_lookup_only": false,
+          "evidence_missing": false,
+          "review_correct": true
+        }
+      ],
+      "strategy": "prefetch_reference_guard"
+    }
+  ]
+}

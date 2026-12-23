@@ -3,7 +3,7 @@ from datetime import datetime
 import re
 
 from events import TZ
-from recall import format_injection, parse_time_window, INJECT_CHARS, MAX_HITS
+from recall import injection_preview, parse_time_window, INJECT_CHARS, MAX_HITS
 
 
 _PERSONAL = re.compile(r"我的|我把|我在|我给|我之前|我上次|我曾|我最终|我选|我定|我说|还记得|上次|之前说|我买|我订")
@@ -50,6 +50,25 @@ def tool_hint(text):
             "需要多个对象时分别查询。注意更正和否定。证据不足只答未知。")
 
 
+_REFERENCE = re.compile(r"更正[，,：: ]*(?:刚才说的|之前说的|那个|这个|那件|这件|它|他|她)")
+
+
+def _unresolved_update(store, rows, until):
+    """Do not guess the referent of newer corrections missed by literal matching."""
+    if not rows:
+        return False
+    # Restrict the extra search to the evidence interval. Never inject these
+    # unrelated messages. A saturated page cannot establish completeness.
+    first = min((r["occurred_at"], r["id"]) for r in rows.values())
+    limit = 8 * MAX_HITS + 1
+    updates = store.search_messages("更正", since=first[0], until=until, limit=limit)
+    return len(updates) >= limit or any(
+        r["role"] == "user" and r["id"] not in rows
+        and (r["occurred_at"], r["id"]) > first and _REFERENCE.search(r["text"])
+        for r in updates
+    )
+
+
 def prefetch(text, store, *, now=None):
     """Return None for non-memory requests and an empty list for a miss."""
     if not intent(text):
@@ -59,32 +78,44 @@ def prefetch(text, store, *, now=None):
         raise ValueError("aware cutoff required")
     window, remainder = parse_time_window(text, now=now)
     keys = terms(remainder)
+    today = now.astimezone(TZ).date().isoformat()
+    until = window.until if window.until and window.until < today else now
     rows = {}
     for key in keys:
-        for row in store.search_messages(key, since=window.since, until=window.until or now,
-                                         limit=MAX_HITS + 1):
-            if row["role"] != "user" or datetime.fromisoformat(row["occurred_at"]) > now:
-                continue
-            rows[row["id"]] = row
+        # The store applies LIMIT before role filtering. A full page can hide a
+        # correction while another term still finds the original. Retry once
+        # for role noise, then abstain if completeness remains undecidable.
+        for limit in (MAX_HITS + 1, 8 * MAX_HITS + 1):
+            page = store.search_messages(key, since=window.since, until=until, limit=limit)
+            for row in page:
+                if row["role"] == "user" and datetime.fromisoformat(row["occurred_at"]) <= now:
+                    rows[row["id"]] = row
+            if len(rows) > MAX_HITS:
+                return []
+            if len(page) < limit:
+                break
+        else:
+            return []
+
+    if _unresolved_update(store, rows, until):
+        return []
+
     # Keep tied evidence in reverse chronology, including corrections.
     def rank(row):
         return (sum(k.casefold() in row["text"].casefold() for k in keys),
                 row["occurred_at"], row["id"])
-    # Never present a partial set as complete when a correction may be missing.
-    if len(rows) > MAX_HITS:
-        return []
     return sorted(rows.values(), key=rank, reverse=True)
 
 
-def assist(text, store):
-    rows = prefetch(text, store)
+def assist(text, store, *, now=None):
+    rows = prefetch(text, store, now=now)
     if rows is None:
         return None
     unknown = "本轮个人历史证据不足。只回答未知，不猜测。"
     if not rows:
         return unknown
     instruction = "\n依据原文回答，注意日期、否定与更正。证据不足只答未知，严格按用户要求的格式输出。"
-    payload = format_injection({"hits": rows}, max_chars=INJECT_CHARS-len(instruction))
-    if not payload or payload.count("\n- ") != len(rows):
+    payload, count = injection_preview({"hits": rows}, max_chars=INJECT_CHARS-len(instruction))
+    if not payload or count != len(rows):
         return unknown
     return payload + instruction

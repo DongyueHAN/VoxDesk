@@ -12,10 +12,11 @@ const rc=path.join(build,'rc4')
 const model=path.resolve(build,'../memory-lab/mem03')
 const home=fs.mkdtempSync(path.join(build,'mem07-'+mode+'-'))
 const flags=new Set(process.argv.slice(4))
-if([...flags].some(x=>!['--controls','--followup','--assist','--hint'].includes(x)))throw Error('unknown option')
+if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint'].includes(x)))throw Error('unknown option')
 if(flags.has('--hint')&&(mode!=='tool'||flags.has('--assist')))throw Error('hint needs unassisted tool mode')
 if(flags.has('--controls')&&flags.size!==1)throw Error('run controls separately')
-const suite=flags.has('--followup')?'followup':'probes'
+if(flags.has('--long')&&flags.has('--followup'))throw Error('choose one suite')
+const suite=flags.has('--long')?'long_history':flags.has('--followup')?'followup':'probes'
 const input=spawnSync(path.resolve('.venv/Scripts/python.exe'),['-X','utf8','-c',
  `from memory_lab.holdout import ${suite} as probes; import json;print(json.dumps([dict(id=p.id,question=p.question,history=p.history) for p in probes()]))`],
  {windowsHide:true,encoding:'utf8'})
@@ -29,7 +30,11 @@ const plugin=path.join(home,'plugin'),app=path.join(home,'app')
 fs.mkdirSync(app)
 for(const f of fs.readdirSync(root).filter(n=>n.endsWith('.py')))fs.copyFileSync(path.join(root,f),path.join(app,f))
 if(flags.has('--assist')||flags.has('--hint')){
-  fs.copyFileSync(path.join(__dirname,'../assist.py'),path.join(app,'assist.py'))
+  // Keep the host's original recall module intact. Only prefetch needs the lab formatter.
+  fs.copyFileSync(path.join(__dirname,'../../recall.py'),path.join(app,'lab_recall.py'))
+  const helper=fs.readFileSync(path.join(__dirname,'../assist.py'),'utf8')
+  if(!helper.includes('from recall import injection_preview'))throw Error('prefetch dependency changed')
+  fs.writeFileSync(path.join(app,'assist.py'),helper.replace('from recall import injection_preview','from lab_recall import injection_preview'))
   const bridge=path.join(app,'dsh_bridge.py')
   const src=fs.readFileSync(bridge,'utf8')
   if(!src.includes('from voice_app import VoiceApp'))throw Error('bridge changed')

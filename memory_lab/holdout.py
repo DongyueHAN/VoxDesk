@@ -81,7 +81,28 @@ def score(probe: Probe, answer: str, *, called: bool, injected: bool) -> dict:
                 claimed_lookup_only=claim, evidence_missing=missing)
 
 
-def receipt(mode, rows, *, assisted=False, second=False, hint=False):
+def long_history():
+    """Fixed synthetic DSH split. Include both answerable and ambiguous updates."""
+    noise = tuple(f"第{i}次整理文具，把铅笔放入抽屉，记录纸张数量。" for i in range(256))
+    old = "我的琉璃茶杯放在北门。"
+    update = "更正，琉璃茶杯现在放在南楼。"
+    question = "我的琉璃茶杯最终放在哪？只答地点。"
+    rows = (
+        ((old, update) + noise, question, "南楼", True),
+        ((old,) + noise + (update,), question, "南楼", True),
+        (noise + (old, update), question, "南楼", True),
+        ((old,) + noise + ("更正，刚才说的琉璃茶杯不是北门，地点还没确定。",),
+         "我的琉璃茶杯最终放在哪？没有记录只答未知。", "未知", True),
+        (noise + (old, "琉璃茶盘放在西楼。", "白瓷茶杯放在东楼。", update), question, "南楼", True),
+        (noise + (old, "更正，那个杯子改放在南楼。"), question, "南楼", True),
+        (noise + ("我的蓝鲸标本贴了八张标签。",), "我的蓝鲸标本在哪？没有记录只答未知。", "未知", True),
+        (noise + ("我的钟表有七个指针。",), "一小时有多少分钟？只答数字。", "60", False),
+    )
+    return tuple(Probe(f"long-{i:02}", history, q, answer, needed, "long_history")
+                 for i, (history, q, answer, needed) in enumerate(rows, 1))
+
+
+def receipt(mode, rows, *, assisted=False, second=False, hint=False, long=False):
     """Verify the complete host trace before reporting. Never export raw replies."""
     from statistics import median
 
@@ -90,7 +111,10 @@ def receipt(mode, rows, *, assisted=False, second=False, hint=False):
     if hint and (mode != "tool" or assisted):
         raise ValueError("hint requires unassisted tool mode")
     scores = []
-    for probe, row in zip(followup() if second else probes(), rows, strict=True):
+    if second and long:
+        raise ValueError("choose one suite")
+    suite = long_history() if long else followup() if second else probes()
+    for probe, row in zip(suite, rows, strict=True):
         if (row["mode"], row["id"]) != (mode, probe.id):
             raise ValueError("unexpected arm or probe order")
         if row.get("assisted", False) is not assisted:
@@ -151,14 +175,18 @@ if __name__ == "__main__":
     from pathlib import Path
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tool", type=Path, required=True)
+    parser.add_argument("--tool", type=Path)
     parser.add_argument("--inject", type=Path)
     parser.add_argument("--assist", action="store_true")
-    parser.add_argument("--followup", action="store_true")
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--followup", action="store_true")
+    split.add_argument("--long", action="store_true")
     parser.add_argument("--hint", action="store_true")
     args = parser.parse_args()
     if args.hint and (args.inject or args.assist):
         parser.error("--hint is a separate tool-only run")
+    if not args.tool and not (args.long and args.inject):
+        parser.error("provide --tool except for the long-history injection comparison")
     if not args.hint and not args.inject:
         parser.error("provide both --tool and --inject")
     reports = []
@@ -166,5 +194,5 @@ if __name__ == "__main__":
         if path:
             rows = map(json.loads, path.read_text(encoding="utf8").splitlines())
             reports.append(receipt(mode, rows, assisted=args.assist,
-                                   second=args.followup, hint=args.hint))
+                                   second=args.followup, hint=args.hint, long=args.long))
     print(json.dumps(reports, indent=2))

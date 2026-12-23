@@ -213,8 +213,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.hint and (args.inject or args.assist):
         parser.error("--hint is a separate tool-only run")
-    if not args.tool and not (args.long and args.inject):
-        parser.error("provide --tool except for the long-history injection comparison")
+    if not args.tool and not ((args.long or args.p1) and args.inject):
+        parser.error("provide --tool except for the long-history or P1 injection comparison")
     if not args.hint and not args.inject:
         parser.error("provide both --tool and --inject")
     reports = []

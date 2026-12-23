@@ -12,8 +12,9 @@ const rc=path.join(build,'rc4')
 const model=path.resolve(build,'../memory-lab/mem03')
 const home=fs.mkdtempSync(path.join(build,'mem07-'+mode+'-'))
 const flags=new Set(process.argv.slice(4))
-if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint'].includes(x)))throw Error('unknown option')
+if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint','--g1'].includes(x)))throw Error('unknown option')
 if(flags.has('--hint')&&(mode!=='tool'||flags.has('--assist')))throw Error('hint needs unassisted tool mode')
+if(flags.has('--g1')&&(flags.has('--assist')||flags.has('--hint')))throw Error('g1 runs separately from prefetch groups')
 if(flags.has('--controls')&&flags.size!==1)throw Error('run controls separately')
 if(flags.has('--long')&&flags.has('--followup'))throw Error('choose one suite')
 const suite=flags.has('--long')?'long_history':flags.has('--followup')?'followup':'probes'
@@ -66,6 +67,7 @@ for(const [key,dir] of Object.entries({USERPROFILE:'home',HOME:'home',APPDATA:'r
  fs.mkdirSync(env[key],{recursive:true});
 }
 Object.assign(env,{MEM07_MODEL:model,MEM07:home,VOXDESK_ROOT:app,VOXDESK_RECALL_MODE:mode,VOXDESK_PYTHON:python,ELECTRON_RUN_AS_NODE:'1'});
+if(flags.has('--g1'))env.VOXDESK_RECALL_GATEWAY='g1';
 function boot(){
  for(const f of [exe,python,path.join(plugin,'node_modules/ws/package.json'),path.join(plugin,'cordis.patch.yml')])fs.accessSync(f);
  const built=spawnSync(process.execPath,[path.join(arch,'build-client.mjs'),'--check'],{cwd:root,stdio:'inherit'});
@@ -126,7 +128,7 @@ function boot(){
        const result=await response.json()
        if(!response.ok())throw Error('chat '+result.code)
        const frames=fs.readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse)
-       const row={id:q.id,mode,hint:flags.has('--hint'),assisted:flags.has('--assist'),ms:Date.now()-start,frames,...result}
+       const row={id:q.id,mode,hint:flags.has('--hint'),assisted:flags.has('--assist'),g1:flags.has('--g1'),ms:Date.now()-start,frames,...result}
        fs.appendFileSync(path.join(home,'results.jsonl'),JSON.stringify(row)+'\n')
        console.log(q.id,result.toolRounds,row.ms)
      }

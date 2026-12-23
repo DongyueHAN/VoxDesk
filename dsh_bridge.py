@@ -1,5 +1,6 @@
 """One local VoxDesk turn. stdin/stdout are private JSON lines to the DSH host."""
 import json
+import os
 import sys
 import time
 from contextlib import redirect_stdout
@@ -7,9 +8,11 @@ from dataclasses import replace
 
 import providers
 from events import EventStore
+from g1 import Host, Memory
 from llm import ChatReply
 from promote import PromotionStore
-from recall import RecallToolExecutor, recall_mode
+from recall import INJECT_CHARS, RECALL_CONTENT_CHARS, RecallToolExecutor, recall_mode
+from recall_gateway import RecallGateway
 from skills import SkillStore, SkillsToolExecutor
 from voice_app import VoiceApp
 
@@ -57,13 +60,21 @@ def turn(request, exchange):
     events = EventStore()
     mode = recall_mode()
     tools = LocalToolsOnly()
+    gateway = None
+    if os.environ.get("VOXDESK_RECALL_GATEWAY") == "g1":
+        # opt-in 隔离接线：与 seed.py 的 G1_HOST 逐字一致；默认不绑定，旧路径不变。
+        memory = Memory(events, Host("isolated-user", "dsh-lab", "companion"))
+        gateway = RecallGateway(
+            memory, mode=mode,
+            budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS)
     if mode == "tool":
-        tools = RecallToolExecutor(tools, events)
+        tools = RecallToolExecutor(tools, events, gateway=gateway)
     skills = SkillStore()
     provider = DshProvider(exchange)
     app = VoiceApp(llm_provider=provider, event_store=events,
                    recall_mode=mode, promotion=PromotionStore(events.db_path),
-                   skills=skills, tools=SkillsToolExecutor(tools, skills))
+                   skills=skills, tools=SkillsToolExecutor(tools, skills),
+                   recall_gateway=gateway)
     result = app.chat(text=request["text"], conversation_id=request.get("conversation", ""),
                       source=request["source"], speak=False, web=False, mode="companion")
     return dict(kind="reply", text=result["reply"], conversation=result["conversation_id"],

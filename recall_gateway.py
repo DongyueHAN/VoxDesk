@@ -5,6 +5,8 @@
 显式返回证据不足，不回落旧索引（后续切片）。本模块不 import memory_lab。
 """
 
+from recall import extract_keyword
+
 
 class RecallGateway:
     def __init__(self, memory, *, mode):
@@ -12,7 +14,12 @@ class RecallGateway:
         self._mode = mode
 
     def query(self, text, *, request_id, since=None, until=None):
+        query = str(text or "").strip()
         if self._mode == "off":
-            return {"query": str(text or "").strip(), "keyword": "", "since": None,
+            return {"query": query, "keyword": "", "since": None,
                     "until": None, "hits": [], "truncated": False, "status": "off"}
-        raise NotImplementedError("授权视图按切片逐片落地")
+        keyword = extract_keyword(query)
+        rows = (self._memory.search_facts(keyword) if keyword
+                else self._memory.list_facts())
+        return {"query": query, "keyword": keyword, "since": None, "until": None,
+                "hits": [dict(row) for row in rows], "truncated": False, "status": "ok"}

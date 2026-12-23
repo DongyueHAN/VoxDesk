@@ -15,7 +15,7 @@ const flags=new Set(process.argv.slice(4))
 if([...flags].some(x=>!['--controls','--long','--followup','--assist','--hint','--g1'].includes(x)))throw Error('unknown option')
 if(flags.has('--hint')&&(mode!=='tool'||flags.has('--assist')))throw Error('hint needs unassisted tool mode')
 if(flags.has('--g1')&&(flags.has('--assist')||flags.has('--hint')))throw Error('g1 runs separately from prefetch groups')
-if(flags.has('--controls')&&flags.size!==1)throw Error('run controls separately')
+if(flags.has('--controls')&&[...flags].some(x=>x!=='--controls'&&x!=='--g1'))throw Error('run controls separately')
 if(flags.has('--long')&&flags.has('--followup'))throw Error('choose one suite')
 const suite=flags.has('--long')?'long_history':flags.has('--followup')?'followup':'probes'
 const input=spawnSync(path.resolve('.venv/Scripts/python.exe'),['-X','utf8','-c',

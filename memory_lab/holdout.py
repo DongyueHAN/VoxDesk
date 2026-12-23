@@ -221,7 +221,7 @@ if __name__ == "__main__":
     for mode, path in (("tool", args.tool), ("inject", args.inject)):
         if path:
             rows = map(json.loads, path.read_text(encoding="utf8").splitlines())
-        reports.append(receipt(mode, rows, assisted=args.assist,
-                               second=args.followup, hint=args.hint, long=args.long,
-                               p1_split=args.p1))
+            reports.append(receipt(mode, rows, assisted=args.assist,
+                                   second=args.followup, hint=args.hint, long=args.long,
+                                   p1_split=args.p1))
     print(json.dumps(reports, indent=2))

@@ -21,7 +21,7 @@ export const local={
  }
  prompt+='<|im_start|>assistant\n<think>\n\n</think>\n\n'
  const trace=x=>fs.appendFileSync(path.join(base,'trace.jsonl'),JSON.stringify(x)+'\n')
- trace({called,injected:(o.system||'').includes('【相关回忆】'),chars:prompt.length})
+  trace({called,injected:/【相关回忆】|本轮个人历史证据不足/.test(o.system||''),chars:prompt.length})
  const m=process.env.MEM07_MODEL
  const answer=execFileSync(path.join(m,'llama/llama-completion.exe'),['-m',path.join(m,'qwen.gguf'),'-ngl','0','-t','8','-c','8192','--no-conversation','--no-display-prompt','--temp','0','-n','96','--simple-io','-p',prompt],{encoding:'utf8',windowsHide:true,timeout:65000,stdio:['ignore','pipe','ignore']}).replace(/ \[end of text\]\s*$/,'').trim()
  const match=answer.match(/<tool_call>\s*(.*?)\s*<\/tool_call>/s)

@@ -91,8 +91,16 @@ def project(conn, event_id, kind, at, p):
         raise ValueError("fact withdrawn")
     if kind == "fact.recorded":
         fields = data["kind"], data["subject"], data["predicate"]
-        if obj != _id(*fields) or (old and (old["origin"] != "boundary" or not refs)):
+        if obj != _id(*fields):
             raise ValueError("conflicting fact")
+        if old:
+            if old["origin"] == "boundary":
+                if not refs:
+                    raise ValueError("conflicting fact")
+            elif not refs or refs[0] <= old["event_id"]:
+                # Q3 裁决：只有严格更新的消息能 supersede 用户更正/记录；
+                # 旧消息重放永远 blocked。
+                raise ValueError("conflicting fact")
     else:
         if not old or refs:
             raise ValueError("missing fact or unexpected source")
@@ -174,12 +182,16 @@ class Facts:
                 fact = _id(data["kind"], data["subject"], data["predicate"])
                 old = _latest(conn, self.key, fact)
                 if old:
-                    if old["origin"] != "boundary":
-                        continue
-                    # Closing an older conversation late must not undo newer information.
-                    latest = conn.execute("SELECT message_id FROM knowledge_source WHERE event_id=?",
-                                          (old["event_id"],)).fetchone()[0]
-                    if latest >= msg["event_id"]:
+                    if old["status"] == "forgotten":
+                        continue  # 撤回不复活：新抽取也不重新晋升，需用户显式操作
+                    if old["origin"] == "boundary":
+                        # Closing an older conversation late must not undo newer information.
+                        latest = conn.execute("SELECT message_id FROM knowledge_source WHERE event_id=?",
+                                              (old["event_id"],)).fetchone()[0]
+                        if latest >= msg["event_id"]:
+                            continue
+                    elif old["event_id"] >= msg["event_id"]:
+                        # Q3 裁决：用户更正优先于旧消息重放；严格更新的消息才可 supersede。
                         continue
                 self._append(conn, "fact.recorded", fact, f"auto:{msg['event_id']}",
                              old["event_id"] if old else None, data, [msg["event_id"], boundary], at)

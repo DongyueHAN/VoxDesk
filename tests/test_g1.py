@@ -63,8 +63,11 @@ def test_correction_then_forget_blocks_even_historical_evidence(db):
         msg = later.record_message("x", "user", "我叫小明", request_id=f"repeat{i}")
         later.close_session("x", msg)
         if i == 1:
-            assert later.get_fact(obj)["value"] == "李小明"
-            later.forget_fact(obj, request_id="forget", previous_event_id=corrected)
+            # Q3 裁决：这是严格更新的新话语（新事件），可 supersede 更正；
+            # 旧消息重放不在此列（见 test_delayed_close_cannot_undo_user_correction）。
+            assert later.get_fact(obj)["value"] == "小明"
+            later.forget_fact(obj, request_id="forget",
+                              previous_event_id=later.get_fact(obj)["event_id"])
     later.rebuild()
     assert later.get_fact(obj, as_of=START) is None
     assert not later.search_facts("小明")
@@ -163,3 +166,26 @@ def test_host_grants_cannot_expand_by_mutation(tmp_path):
     host = Host("u", "s", "c", roots=roots)
     roots["timbre-packs"] = tmp_path
     assert "timbre-packs" not in host.roots
+
+
+def test_strictly_newer_message_supersedes_user_correction(db):
+    first = db.record_message("x", "user", "我叫小明", request_id="m1")
+    db.close_session("x", first)
+    row, = db.list_facts()
+    obj = row["object_id"]
+    db.correct_fact(obj, "李小明", request_id="fix", previous_event_id=row["event_id"])
+    newer = db.record_message("x", "user", "我叫王小明", request_id="m2")
+    db.close_session("x", newer)
+    assert db.get_fact(obj)["value"] == "王小明"
+    assert db.get_fact(obj)["origin"] == "boundary"
+
+
+def test_delayed_close_cannot_undo_user_correction(db):
+    old = db.record_message("old", "user", "我叫小明", request_id="o1")
+    newer = db.record_message("new", "user", "我叫王小明", request_id="n1")
+    db.close_session("new", newer)
+    obj = db.list_facts()[0]["object_id"]
+    db.correct_fact(obj, "李小明", request_id="fix",
+                    previous_event_id=db.get_fact(obj)["event_id"])
+    db.close_session("old", old)
+    assert db.get_fact(obj)["value"] == "李小明"

@@ -60,7 +60,7 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 | 命令 | 事件及约束 |
 |---|---|
 | record_message / close_session(conversation_id, last_message_id) | session.message 与旧 timeline 隔离，按会话与末消息去重。只在边界对该截止点以前可见的消息抽取事实。记录抽取器版本、原文事件与字符区间。无法定位的候选不写入事实。 |
-| record_fact / correct_fact / forget_fact | fact.recorded、fact.corrected、fact.forgotten。事实性偏好可纠错，行为命令交候选确认。用户更正优先于重复抽取，删除保留撤回事件，禁止旧来源重新晋升。 |
+| record_fact / correct_fact / forget_fact | fact.recorded、fact.corrected、fact.forgotten。事实性偏好可纠错，行为命令交候选确认。用户更正优先于重复抽取与旧消息重放；**严格更新的新消息可 supersede 更正**（2026-12-23 Q3 裁决，MEM-20）；删除保留撤回事件，禁止旧来源重新晋升，撤回后新抽取也不复活。 |
 | record_attempt(task_id, revision, receipts) | task.snapshot。只收可信执行器回执，验证与执行分别引用独立调用及结果。重试不得继承上次验证。见[执行证据对照](../../memory_lab/execution.py)。 |
 | register_asset / withdraw_asset | asset.registered、asset.withdrawn。验证根目录、解析后路径、权限和内容摘要。登记授权依据，不写 BLOB，未获发行权的素材不得打包。 |
 | bind_character(character_id, persona_version, portrait_id, voice_id) | character.bound。仅引用已确认 Persona 和有效授权资产，禁止通过绑定操作修改 Policy 或越权读取原角色。 |

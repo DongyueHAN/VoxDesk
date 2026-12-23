@@ -53,7 +53,8 @@ M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色�
 | MEM-17 | — | done | 无 | [宿主绑定只读查询入口](../recall_gateway.py)：off 零查询、模型只能缩窄时点、宿主固定预算、授权缺失/索引异常显式证据不足且不回落旧库、影子候选不送模型、生产不依赖 memory_lab。双轨视图（授权时间线 hits + 类型化事实 facts），工具/注入 opt-in 绑定，请求 ID 贯穿，[影子比较器](../memory_lab/shadow.py)。[21 项入口测试](../tests/test_recall_gateway.py)覆盖九类边界；隔离 DSH 控制组答对石榴柜，长历史与旧路径持平（[报告](../memory_lab/results/g1-long-20261223.json)）。Q3 语义裁决转 MEM-20 |
 | MEM-18 | — | done | 无 | [真实执行器回执接线](../task_receipts.py)：opt-in 门禁（executor 宿主 + 结构化 last_outcome，不伪造 outcome），真实 run_tool_loop 驱动，执行/验证独立回执，封口不继承上次验证，歧义一律澄清（唯一相似匹配也不推断），模型自述无证据入口。[16 测试](../tests/test_task_receipts.py)覆盖仅计划/失败/未验证/重试未封口/同名/异常/二次调用。遗留：歧义登记表 per-coordinator，跨实例模糊歧义待 G1 列任务读 API |
 | MEM-19 | — | done | MEM-17, MEM-18 | 脱敏请求 ID 全链路 trace：查询/交付落盘（JsonlTraceSink），隔离 runner 逐题串联命中→交付→回答，核验版本与字符预算；[五类违规 harness](../memory_lab/acceptance.py) 离线全零（[证据](../memory_lab/results/p0-acceptance-20261223.json)），牙齿测试验证泄漏/超预算/虚报必被标记；长历史逐题退化与延迟入[报告](../memory_lab/results/g1-long-20261223.json)；默认关闭 |
-| MEM-20 | ready-for-human | proposed | 无 | Q3 裁决：用户更正与后续新事实优先级（推荐：严格更新的消息可 supersede 更正，旧消息重放永远 blocked；备选 a 永久封锁 / c 转候选确认）。裁决后实现语义与测试，并启动 P1：冻结新留出集，把 assist 扩检与更正保护迁入授权入口，同宿主同模型同语料对照旧路径与 G1，灰度与发布由用户决定 |
+| MEM-20 | — | done | 无 | Q3 裁决落地（2026-12-23 用户 yes）：严格更新的新消息可 supersede 用户更正，旧消息重放永远 blocked，撤回后新抽取不复活。[语义与守卫测试](../tests/test_g1.py)（supersede / 延迟关会话 / 撤回不复活），契约文档同步 |
+| MEM-21 | ready-for-agent | in-progress | 无 | P1 效果对照：冻结未参与调试的新留出集（跨会话指代、同名对象、无关更正、连续更新、未知、长干扰），把 assist 扩检与更正保护迁入授权入口（生产不依赖 memory_lab），同宿主同模型同语料对照旧路径与 G1，分报内容/严格格式/错误断言/误拒/延迟与逐题退化；对照通过后交用户决定灰度与发布 |
 
 ### M1 票状态
 

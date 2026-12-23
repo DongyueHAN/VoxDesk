@@ -49,6 +49,47 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 - 用户追问“定过、执行过、验证过吗”时，分别以当时的决定、执行记录和验证结果为据。缺少后一类证据，不推定已完成。回答当前状态应保留更正、否定和时间限定。
 - 检验 Recall 时分别检查工具返回与自动注入的最终文本。长消息优先保留关键词附近原文，命中会话不能代替命中内容。回放要能从事件与原文位置复核片段。记录仅供本地诊断，无需逐项口播。
 
+## G1 数据契约草案
+
+依据 [ADR-0003](../adr/0003-event-log-beside-legacy-json.md)、[ADR-0007](../adr/0007-borrow-openviking-paradigm-single-file.md) 和 [ADR-0008](../adr/0008-data-carrier-single-file-typed-projections.md)。以下接口供后端实现和组员评审，本次不迁移生产数据。
+
+### 写入与回放
+
+所有命令由宿主绑定当前主体、工作域与角色，拒绝未授权请求。沿用 [events](../../events.py)，JSON 继续承担展示。新增事件的 payload 带 schema_version、scope、character_id、对象 ID、revision、previous_event_id、source_event_ids。共享必须明确授权，旧记录缺少归属时不自动共享。external_key 绑定主体、命令与请求 ID。同键同载荷返回原事件，异载荷或前序版本不符返回冲突。写事件、更新投影与全文索引在同一事务完成。
+
+| 命令 | 事件及约束 |
+|---|---|
+| close_session(conversation_id, last_message_id) | 按会话与末消息去重。只在边界对该截止点以前可见的消息抽取事实。记录抽取器版本、原文事件与字符区间。无法定位的候选不写入事实。 |
+| record_fact / correct_fact / forget_fact | fact.recorded、fact.corrected、fact.forgotten。事实性偏好可纠错，行为命令交候选确认。用户更正优先于重复抽取，删除保留撤回事件，禁止旧来源重新晋升。 |
+| record_attempt(task_id, revision, receipts) | task.snapshot。只收可信执行器回执，验证与执行分别引用独立调用及结果。重试不得继承上次验证。见[执行证据对照](../../memory_lab/execution.py)。 |
+| register_asset / withdraw_asset | asset.registered、asset.withdrawn。验证根目录、解析后路径、权限和内容摘要。登记授权依据，不写 BLOB，未获发行权的素材不得打包。 |
+| bind_character(character_id, persona_version, portrait_id, voice_id) | character.bound。仅引用已确认 Persona 和有效授权资产，禁止通过绑定操作修改 Policy 或越权读取原角色。 |
+
+### 读模型与接口
+
+单库 `data/events.db`。各版本表以 (scope, character_id, object_id, revision) 为唯一键，event_id 关联 events.id。保留旧版本，当前视图按前序链取最新状态，过期或撤回后不复活旧值。
+
+| 投影 | 关键列与读接口 |
+|---|---|
+| timeline、task_attempt | 保留会话消息时间线。任务另存 execution、verification、call_event_id、check_event_id。get_attempt(task_id, as_of) 分报执行和验证，缺记录返回未知。 |
+| knowledge、knowledge_source、knowledge_fts | kind 限画像、事实性偏好、实体、事件。保存 subject、predicate、value、valid_from、valid_to、状态。来源表以知识事件和原文事件及半开字符区间关联。list_facts / get_fact / search_facts 支持分页和证据回查。 |
+| assets、characters | root_kind、relative_path、sha256、media_type、授权状态，以及 persona_version、portrait_id、voice_id。get_character / resolve_asset 读取时复核文件与授权，缺失或摘要变化显式报告。 |
+
+按事件 ID 顺序重建，事件发生时间决定历史查询范围。回放已记录的抽取结果，不重跑模型。用临时投影校验行数、引用和全文命中，再事务替换，异常回滚。资产只重建清单。撤回立即阻止检索、缓存与原文回查，逻辑撤回不承诺擦除原始事件。验收覆盖重复写、过期、旧版本竞争、跨域访问、重建前后等价、缺失文件与中途失败。
+
+## 生产 Recall 接入方案
+
+1. 保留 [recall](../../recall.py) 的调用和返回契约。工具与注入共用一个授权查询入口。宿主固定身份、角色、时点和预算，模型只能提供查询词和更窄的时间范围。off 直接结束。任务状态有确定任务 ID 时查结构化回执，歧义时澄清，不从相似文本推断完成。
+2. 先给既有词法路径增加分阶段观测。按请求关联工具请求、执行器结果、非空命中、最终交付和模型答案，日志只保留脱敏标识、数量、原因与耗时。只说要查不算执行。单独统计模型附属调用，不能把总调用数当作检索次数。
+3. 待 G1 提供授权视图后，在隔离副本比较现行关键词与分块词法检索。只读影子运行，不注入候选结果。先审权限与时间，再按版本回查并核验最终工具和注入文本的预算。不可用、冲突、关键更正缺失均返回证据不足。生产代码不得直接依赖实验库。向量方案另按 ADR-0008 决策。
+4. 上线前冻结新留出集，在同宿主、同模型、同语料上比较主动和注入。越权、未来泄漏、错误宣称完成或超预算均阻断。逐题复核退化，分报答对、漏查、无关注入和延迟。独立验证后再人工选择默认值。灰度开关默认关闭，出错关闭新路径，权限不明时拒绝查询，禁止绕过权限回落到旧索引。
+
+### DSH 复核
+
+仅在隔离的 Windows 构建目录使用 [运行器](../../memory_lab/dsh/run.cjs)。从组合工作树执行 `node memory_lab/dsh/run.cjs tool ../../dsh-build`，再把 tool 换为 inject。依赖相邻的 dsh-integration、rc4 Web 宿主、已构建的插件和依赖、ui 下的 playwright-core、本机 Chrome、仓内 impl-venv 和 memory-lab/mem03 的 llama.cpp 与 Qwen3 GGUF。每次新建独立配置，逐题更换数据库和会话。追加 `--controls` 仅验证链路，不计入留出集。
+
+用 `python -m memory_lab.holdout --tool TOOL/results.jsonl --inject INJECT/results.jsonl` 复核。按模型收到的 recall 工具返回及非空注入判断通路，工具轮数包含其他工具。短答按冻结规则评分，旧题与查询意向标记另行复读。已用于诊断的题转为回归题，不能再次作为独立选型依据。
+
 ## 记忆检索架构标准
 
 按[检索流水线的职责划分](https://www.joyehuang.me/notes/0426-rag-retrieval-details-and-pipeline-design)评审设计。标准约束阶段接口与验收，允许实验替换、合并或跳过阶段，须注明实际执行路径。写入、晋升、撤回及存储沿用既有 ADR。向量方案限离线对照，生产启用另行决策。

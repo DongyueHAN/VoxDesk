@@ -21,9 +21,9 @@ M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色�
 | MEM-02 | — | done | MEM-01 | 固定排名、交叉片段定位与分额，按预算和题型[复核退化](../memory_lab/results/paired-20261221.json)，冻结已测实验号 |
 | MEM-03 | — | done | MEM-02 | [本地模型六组问答与触发诊断](../memory_lab/results/live-20261221.json)，含拒答、成本与 zh-088、zh-093。真实 DSH 另验 |
 | MEM-04 | ready-for-agent | proposed | 无 | 临时更正本轮可见，换角色不带私有历史，调速不改变 Persona，覆盖失效和回退 |
-| MEM-05 | ready-for-agent | proposed | 无 | 用户区分计划、执行和验证，可回查证据，只有计划时不宣称已完成。回归尚未执行、已测失败与未测试的区别 |
+| MEM-05 | — | done | 无 | [结构化执行与验证回执](../memory_lab/execution.py)，[独立操作与版本回查](../tests/test_execution.py)。限离线，真实执行器接入随 G1 验收。 |
 | MEM-06 | — | done | MEM-02 | 固定可见性和预算，对照词法、精确向量与混合检索，独立比较加速前后输出 |
-| MEM-07 | ready-for-agent | proposed | MEM-03 | 在隔离 DSH 上复核主动漏查、无关注入和工具链，区分说要查与实际调用。按宿主报告答案与延迟，独立题验证后再选默认策略 |
+| MEM-07 | — | done | MEM-03 | [隔离 DSH Web 文本实测](../memory_lab/results/dsh-20261223.json)。两路均漏掉必要历史，维持默认值。 |
 | VOICE-01 | ready-for-human | proposed | 无 | 确认本地声线缺失时的降级策略，分别验收设备出声与文字可用性 |
 
 ### 记忆追加功能计划（离线）
@@ -40,9 +40,11 @@ M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色�
 | MEM-15 | — | done | MEM-09 | [交付、冲突与预算](../tests/test_postprocess.py) |
 | MEM-16 | — | done | MEM-10 至 MEM-15 | [交叉评测与历史回放](../memory_lab/results/retrieval-20261222.json) |
 
+[生产 Recall 接入方案](spec/conditioning.md#生产-recall-接入方案)待评审。先解决主动漏调与长问句关键词失配，再用新留出题复验。
+
 ## G 线（数据架构 · M2 重开）
 
-**G1 三种数据 CQRS 后端**（proposed）：按 ADR-0007/0008 实现会话 / 个人知识 / 角色的 CQRS——写侧事件只追加，读侧类型化知识投影 + 资产清单 + FTS5 检索；大文件原件放 `data/`，发行音色包放 `assets/timbre-packs/`。接口契约 = DB schema + 命令/查询接口（grilling B3 裁决），供组员分支消费；先 spec 后实现（I4）。验收：投影可从事件全量重建；事实知识会话边界抽取且可查看/纠错/删除；规范性改动走候选确认（ADR-0002/0004）。
+**G1 三种数据 CQRS 后端**（[契约草案](spec/conditioning.md#g1-数据契约草案)待评审，后端待实现）：按 ADR-0007/0008 实现会话 / 个人知识 / 角色的 CQRS——写侧事件只追加，读侧类型化知识投影 + 资产清单 + FTS5 检索；大文件原件放 `data/`，发行音色包放 `assets/timbre-packs/`。接口契约 = DB schema + 命令/查询接口（grilling B3 裁决），供组员分支消费；先 spec 后实现（I4）。验收：投影可从事件全量重建；事实知识会话边界抽取且可查看/纠错/删除；规范性改动走候选确认（ADR-0002/0004）。
 
 ### M1 票状态
 

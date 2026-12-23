@@ -416,6 +416,24 @@ class EventStore:
                     "used": False,
                 }
             )
+        try:
+            g1_rows = conn.execute(
+                "SELECT event_id,role,text,at FROM session_message WHERE conversation_id=?",
+                (chat_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            g1_rows = ()
+        known_ids = {item["id"] for item in candidates}
+        for row in g1_rows:
+            if int(row["event_id"]) in known_ids:
+                continue
+            candidates.append({
+                "id": int(row["event_id"]),
+                "role": str(row["role"] or ""),
+                "text": str(row["text"] or ""),
+                "occurred_at": str(row["at"] or ""),
+                "used": False,
+            })
         return keys, candidates
 
     def migrate_legacy_store(

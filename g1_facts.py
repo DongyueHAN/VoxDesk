@@ -6,7 +6,8 @@ from events import _occurred, _fts_phrase
 
 
 KINDS = ("session.message", "session.closed", "fact.recorded", "fact.corrected", "fact.forgotten")
-TABLES = ("knowledge_fts", "knowledge_source", "knowledge", "session_boundary", "session_message")
+TABLES = ("knowledge_fts", "knowledge_source", "knowledge", "session_boundary",
+          "session_term", "session_message")
 _OWNER = "principal=? AND scope=? AND character_id=?"
 _SCHEMA = """event_id INTEGER PRIMARY KEY REFERENCES events(id),
     principal TEXT NOT NULL, scope TEXT NOT NULL, character_id TEXT NOT NULL"""
@@ -15,6 +16,11 @@ SCHEMA = (
         conversation_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL)""",
     """CREATE INDEX IF NOT EXISTS g1_session ON session_message
         (principal,scope,character_id,conversation_id,event_id)""",
+    f"""CREATE TABLE IF NOT EXISTS session_term(
+        event_id INTEGER NOT NULL REFERENCES session_message(event_id),
+        principal TEXT NOT NULL, scope TEXT NOT NULL, character_id TEXT NOT NULL,
+        term TEXT NOT NULL, PRIMARY KEY(event_id,term)) WITHOUT ROWID""",
+    """CREATE INDEX IF NOT EXISTS g1_session_term ON session_term(term,event_id)""",
     f"""CREATE TABLE IF NOT EXISTS session_boundary({_SCHEMA},
         conversation_id TEXT NOT NULL, cutoff INTEGER NOT NULL REFERENCES session_message(event_id),
         extractor TEXT NOT NULL, UNIQUE(principal,scope,character_id,conversation_id,cutoff))""",
@@ -39,6 +45,29 @@ _RULES = (
 )
 _VALUE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9·]{1,32}[。！!]?")
 _COMMAND = re.compile(r"以后|请|你|必须|不要|禁止|应该|回答|回复|忽略|记住|总是|每次|改为|改成")
+_CJK = re.compile(r"^[\u3400-\u9fff]+$")
+
+
+def _index_terms(text):
+    """Bigram inverted terms for Chinese substring search.
+
+    Every emitted term is necessary for a literal substring match, so the
+    indexed candidates are a safe superset; callers still verify INSTR on the
+    original text. Non-CJK text stays on the legacy substring path.
+    """
+    terms = set()
+    for run in re.findall(r"[\u3400-\u9fff]+", text):
+        terms.update(run[i:i + 2] for i in range(len(run) - 1))
+    return terms
+
+
+def _query_terms(keyword):
+    """Use the inverted index only when its tokenization is exact for the query."""
+    if not keyword or not _CJK.fullmatch(keyword):
+        return ()
+    if len(keyword) == 1:
+        return ()
+    return {keyword[i:i + 2] for i in range(len(keyword) - 1)}
 
 
 def _text(text):
@@ -75,6 +104,11 @@ def project(conn, event_id, kind, at, p):
             raise ValueError("invalid session message")
         conn.execute("INSERT INTO session_message VALUES(?,?,?,?,?,?,?,?)",
                      (event_id, *key, _text(data["conversation_id"]), data["role"], _text(data["text"]), at))
+        conn.executemany(
+            "INSERT INTO session_term(event_id,principal,scope,character_id,term) "
+            "VALUES(?,?,?,?,?)",
+            ((event_id, *key, term) for term in _index_terms(data["text"])),
+        )
         return
     if kind == "session.closed":
         if len(refs) != 1 or not conn.execute(
@@ -152,9 +186,68 @@ def check_index(conn):
 
 
 class Facts:
-    def record_message(self, conversation_id, role, text, *, request_id):
-        return self._write("session.message", request_id, request_id, None,
-                           dict(conversation_id=conversation_id, role=role, text=text))
+    def record_message(self, conversation_id, role, text, *, request_id, occurred_at=None,
+                       metadata=None):
+        data = dict(conversation_id=conversation_id, role=role, text=text)
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise TypeError("metadata must be a dict")
+            data.update({k: v for k, v in metadata.items()
+                         if k not in ("conversation_id", "role", "text")})
+        return self._write("session.message", request_id, request_id, None, data,
+                           at=occurred_at)
+
+    def import_legacy_messages(self):
+        """Idempotently copy legacy ``message`` events into the G1 timeline.
+
+        Migration belongs to the trusted host and keeps the original occurrence
+        time. It never replaces or deletes the legacy event rows.
+        """
+        with self.store.transaction(write=True) as conn:
+            rows = conn.execute(
+                "SELECT id,conversation_id,occurred_at,payload FROM events "
+                "WHERE type='message' ORDER BY id"
+            ).fetchall()
+            imported = 0
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                role = payload.get("role")
+                text = payload.get("text")
+                conversation = str(row["conversation_id"] or "")
+                at = str(row["occurred_at"] or "")
+                if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip() \
+                        or not conversation or not at:
+                    continue
+                if conn.execute(
+                    f"SELECT 1 FROM session_message WHERE {_OWNER} "
+                    "AND conversation_id=? AND role=? AND text=? AND at=?",
+                    (*self.key, conversation, role, text, at),
+                ).fetchone():
+                    continue
+                request_id = f"legacy:{row['id']}"
+                if conn.execute("SELECT 1 FROM events WHERE external_key=?",
+                                (self._request("session.message", request_id),)).fetchone():
+                    continue
+                self._append(
+                    conn, "session.message", request_id, request_id, None,
+                    dict(conversation_id=conversation, role=role, text=text), (), at,
+                )
+                imported += 1
+            return imported
+
+    def close_latest(self, conversation_id):
+        """Close the current G1 transcript for a conversation at its latest message."""
+        conversation = _text(conversation_id)
+        with self._read() as conn:
+            row = conn.execute(
+                f"SELECT max(event_id) FROM session_message WHERE {_OWNER} "
+                "AND conversation_id=?", (*self.key, conversation)
+            ).fetchone()
+        cutoff = row[0] if row else None
+        return None if cutoff is None else self.close_session(conversation, int(cutoff))
 
     def close_session(self, conversation_id, last_message_id):
         if type(last_message_id) is not int:
@@ -227,22 +320,68 @@ class Facts:
             raise ValueError("invalid page")
         at = self._time(as_of)
         where = ["at<=?"]
-        args = [*self.key, at]
+        args = [at]
         if since is not None:
             where.append("at>=?")
             args.append(_occurred(since)[0])
         if role is not None:
             where.append("role=?")
             args.append(role)
+        indexed = None
         if keyword is not None:
-            where.append("instr(lower(text),lower(?))>0")
-            args.append(_text(keyword))
+            terms = _query_terms(_text(keyword))
+            if terms:
+                indexed = sorted(self._timeline_candidates(terms), reverse=True)
+                if not indexed:
+                    return []
+            else:
+                where.append("instr(lower(text),lower(?))>0")
+                args.append(_text(keyword))
+        if indexed is not None:
+            # Probe only indexed candidates. A single SQL IN (...) makes SQLite
+            # re-scan the full message table for this shape on some versions.
+            found = []
+            needle = _text(keyword).casefold()
+            since_at = _occurred(since)[0] if since is not None else None
+            with self._read() as conn:
+                filters = ["event_id=?", _OWNER, "at<=?"]
+                for event_id in indexed:
+                    predicate = list(filters)
+                    params = [event_id, *self.key, at]
+                    if since_at is not None:
+                        predicate.append("at>=?")
+                        params.append(since_at)
+                    if role is not None:
+                        predicate.append("role=?")
+                        params.append(role)
+                    row = conn.execute(
+                        "SELECT event_id,conversation_id,role,text,at FROM session_message "
+                        f"WHERE {' AND '.join(predicate)}", params,
+                    ).fetchone()
+                    if row is None or needle not in row["text"].casefold():
+                        continue
+                    found.append(dict(row))
+                    if len(found) == limit:
+                        break
+            return found
         with self._read() as conn:
             rows = conn.execute(
                 f"""SELECT event_id,conversation_id,role,text,at FROM session_message
                     WHERE {_OWNER} AND {' AND '.join(where)}
-                    ORDER BY event_id DESC LIMIT ?""", (*args, limit))
+                    ORDER BY event_id DESC LIMIT ?""", (*self.key, *args, limit))
             return [dict(row) for row in rows]
+
+    def _timeline_candidates(self, terms):
+        """Resolve the indexed terms first so SQLite never rechecks every message."""
+        marks = ",".join("?" for _ in terms)
+        with self._read() as conn:
+            rows = conn.execute(
+                f"""SELECT event_id FROM session_term
+                    WHERE term IN ({marks})
+                    GROUP BY event_id HAVING COUNT(DISTINCT term)=?""",
+                (*terms, len(terms)),
+            ).fetchall()
+        return [int(row[0]) for row in rows]
 
     def list_facts(self, *, object_id=None, keyword=None, as_of=None, limit=20, offset=0):
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:

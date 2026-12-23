@@ -1,6 +1,8 @@
-"""Recall（A6）：从 A1 事件投影里检索历史对话，可做成工具或每轮注入。
+"""Legacy lexical Recall kernels kept for offline experiments and compatibility.
 
-`recall(query, *, store, since=None, until=None)` 是读侧唯一入口：
+The running app uses the host-bound G1 ``RecallGateway`` instead. The low-level
+`recall(query, *, store, since=None, until=None)` remains the reference lexical
+implementation for `memory_lab` and formatting tests:
 
 - 从 `EventStore.search_messages`（A1 的 message 投影，含迁移旧消息）检索，
   中文关键词走 FTS trigram / LIKE，时间范围走 `event_date`；
@@ -388,18 +390,16 @@ def recall_mode(value: str | None = None) -> str:
 
 
 class RecallToolExecutor:
-    """在既有 `ToolExecutor` 上组合出 `recall` 工具（组合模式，不继承）。
+    """Expose the host-bound G1 recall as a tool beside an existing executor.
 
-    `schemas` = 内层工具 schema 列表 + `prompts.RECALL_TOOL`（不原地改内层
-    列表）；`execute("recall", ...)` 自己查 A1 事件投影，其余工具原样委托
-    内层。按 `ToolExecutor` 契约，失败回填 content 不抛穿（recall 失败单独
-    成「回忆检索失败」文本，内层异常成「工具执行异常」文本）。工具结果是
-    **事实数据**（role=tool 消息），不是指令。
+    The extra positional ``store`` argument is accepted only for source
+    compatibility; it is unused. Constructing without a gateway is an error.
     """
 
-    def __init__(self, inner, store, gateway=None) -> None:
+    def __init__(self, inner, store=None, *, gateway=None) -> None:
+        if gateway is None:
+            raise ValueError("G1 RecallGateway is required")
         self._inner = inner
-        self._store = store
         self._gateway = gateway
 
     @property
@@ -408,9 +408,8 @@ class RecallToolExecutor:
         return self._inner
 
     @property
-    def store(self):
-        """Recall 读取的事件库（与组合根注入 VoiceApp 的 A1 实例共用）。"""
-        return self._store
+    def gateway(self):
+        return self._gateway
 
     @property
     def schemas(self) -> list[dict]:
@@ -430,21 +429,13 @@ class RecallToolExecutor:
             query = str(args.get("query") or "").strip()
             if not query:
                 return "recall 需要 query 参数：要回忆的内容或用户原话。", []
-            if self._gateway is not None:
-                import uuid
+            import uuid
 
-                result = self._gateway.query(
-                    query, request_id=current_recall_request_id() or uuid.uuid4().hex,
-                    since=args.get("since") or None,
-                    until=args.get("until") or None,
-                )
-                return self._gateway.deliver(result), []
-            result = recall(
-                query,
-                store=self._store,
+            result = self._gateway.query(
+                query, request_id=current_recall_request_id() or uuid.uuid4().hex,
                 since=args.get("since") or None,
                 until=args.get("until") or None,
             )
-            return format_hits(result), []
+            return self._gateway.deliver(result), []
         except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
             return failure_content("回忆检索失败", exc), []

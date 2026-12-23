@@ -25,6 +25,7 @@ import signals
 paths.install_sys_path()
 
 from events import EventStore, message_external_key  # noqa: E402
+from g1 import Memory  # noqa: E402
 from llm import get_api_key  # noqa: E402
 from promote import PERSONA_SECTION, PromotionStore  # noqa: E402
 from prompts import system_prompt  # noqa: E402
@@ -36,11 +37,11 @@ from providers import (  # noqa: E402
     ToolExecutor,
 )
 from recall import (  # noqa: E402
-    format_injection as format_recall_injection,
-    recall as recall_history,
+    INJECT_CHARS,
     recall_mode as resolve_recall_mode,
     recall_request_context,
 )
+from recall_gateway import RecallGateway  # noqa: E402
 from skills import SkillStore  # noqa: E402
 from store import ChatNotFound, ConversationStore  # noqa: E402
 from voxdesk_tts import TTSEngine  # noqa: E402  （仅 Protocol 类型；具体引擎不在此 import）
@@ -85,6 +86,7 @@ class VoiceApp:
         tools: ToolExecutor | None = None,
         turn_manager: TurnManager | None = None,
         event_store: EventStore | None = None,
+        memory: Memory | None = None,
         tts_service: object | None = None,
         recall_mode: str | None = None,
         recall_gateway: object | None = None,
@@ -151,6 +153,7 @@ class VoiceApp:
         self._tools: ToolExecutor | None = tools
         self._tts: TTSEngine | None = tts_engine
         self._event_store: EventStore | None = event_store
+        self._memory: Memory | None = memory
         self._tts_service: object | None = tts_service
         self._recall_mode = resolve_recall_mode(recall_mode)
         self._recall_gateway = recall_gateway
@@ -299,6 +302,13 @@ class VoiceApp:
                 )
             self._promotion = PromotionStore(db_path)
         return self._promotion
+
+    def memory(self) -> Memory:
+        """G1 authoritative memory, lazily bound to the same event store and local host."""
+        if self._memory is None:
+            from g1 import local_host
+            self._memory = Memory(self.events(), local_host())
+        return self._memory
 
     def skills(self) -> SkillStore:
         """技能库（A7）：组合根注入的 `SkillStore`；未注入时懒创建默认实例。
@@ -556,7 +566,13 @@ class VoiceApp:
             replaced_response = replaced.get("response_id") if isinstance(replaced, dict) else None
             if replaced_response:
                 payload["replaces_response"] = replaced_response
-            self.events().append_message(conversation_id, payload, source="live")
+            self.memory().record_message(
+                conversation_id, "assistant", str(payload.get("text") or ""),
+                request_id=f"replace:{conversation_id}:{uuid.uuid4().hex}",
+                occurred_at=payload.get("created_at"),
+                metadata={key: value for key, value in payload.items()
+                          if key not in ("role", "text")},
+            )
         except Exception as exc:  # noqa: BLE001 - 事件是旁路，失败不影响重新生成
             print(
                 f"[voice_app] 重新生成事件追加失败（不影响结果）：{type(exc).__name__}: {exc}",
@@ -654,30 +670,23 @@ class VoiceApp:
         return messages
 
     def _recall_injection(self, text: str) -> str:
-        """inject 模式下检索本轮相关回忆并格式化为 system 内容；其余模式空串。
-
-        无命中或事件库不可用时返回空串（不插消息、不编造、不阻断聊天）。
-        绑定授权入口（MEM-17 S3 / P1）时改走宿主绑定隔离预取 prefetch：
-        非记忆意图 None → 不注入；[] → 注入「证据不足只答未知」文案；命中 →
-        全量装入宿主预算（装不全则整体改未知文案）+ assist 同款指令。未绑定
-        保持原 A1 路径逐字不变。工具侧 query+deliver 路径不受影响。
-        """
+        """Inject the G1 host-bound prefetch; retrieval failure never breaks chat."""
         if self._recall_mode != "inject":
             return ""
         try:
-            if self._recall_gateway is not None:
-                rows = self._recall_gateway.prefetch(text)
-                if rows is None:
-                    return ""
-                return self._recall_gateway.deliver_prefetch(rows)
-            result = recall_history(text, store=self.events())
+            gateway = self._recall_gateway
+            if gateway is None:
+                gateway = RecallGateway(self.memory(), mode="inject", budget_chars=INJECT_CHARS)
+            rows = gateway.prefetch(text)
+            if rows is None:
+                return ""
+            return gateway.deliver_prefetch(rows)
         except Exception as exc:  # noqa: BLE001 - 回忆是旁路，失败不影响主链路
             print(
                 f"[voice_app] 回忆检索失败（不影响聊天）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
             return ""
-        return format_recall_injection(result)
 
     def _answer(
         self, messages: list[dict], *, web: bool, llm: LLMProvider | None = None
@@ -826,18 +835,12 @@ class VoiceApp:
         *,
         first_index: int | None = None,
     ) -> None:
-        """把本轮 user/assistant 追加为 message 事件（A1；旁路，失败只告警）。
-
-        JSON 会话历史（`store.append_turns`）是主记录，事件供投影/Recall；
-        事件库坏了不能让聊天失败，所以这里兜住全部异常，只打印警告。
-        `first_index` 非空时给两条事件写稳定幂等键 `msg:<会话>:<下标>`（与
-        迁移回填同形状），避免重启后迁移重复回填。
-        """
+        """Append this turn to the authoritative G1 projection; failures stay non-fatal."""
         try:
-            event_store = self.events()
+            memory = self.memory()
         except Exception as exc:  # noqa: BLE001 - 事件是旁路
             print(
-                f"[voice_app] 事件库初始化失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                f"[voice_app] G1 初始化失败（不影响聊天）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
             return
@@ -848,12 +851,17 @@ class VoiceApp:
                 else message_external_key(conversation_id, first_index + offset)
             )
             try:
-                event_store.append_message(
-                    conversation_id, message, source="live", external_key=external_key
+                memory.record_message(
+                    conversation_id, str(message.get("role") or ""),
+                    str(message.get("text") or ""),
+                    request_id=external_key or f"live:{conversation_id}:{uuid.uuid4().hex}",
+                    occurred_at=message.get("created_at"),
+                    metadata={key: value for key, value in message.items()
+                              if key not in ("role", "text")},
                 )
             except Exception as exc:  # noqa: BLE001 - 事件是旁路
                 print(
-                    f"[voice_app] 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",
+                    f"[voice_app] G1 事件追加失败（不影响聊天）：{type(exc).__name__}: {exc}",
                     flush=True,
                 )
 
@@ -993,6 +1001,7 @@ class VoiceApp:
                 if last is not None and history_chars - last < CONTEXT_PROMOTE_STEP_CHARS:
                     return
                 self._context_promote_marks[conversation_id] = history_chars
+            self._close_g1_boundary(conversation_id)
             result = self.promotion().promote(
                 "context_window",
                 conversation_id=conversation_id,
@@ -1009,6 +1018,16 @@ class VoiceApp:
         except Exception as exc:  # noqa: BLE001 - 晋升是旁路，失败不影响回复
             print(
                 f"[voice_app] 上下文边界晋升失败（不影响回复）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+
+    def _close_g1_boundary(self, conversation_id: str) -> None:
+        """Close the current G1 transcript at a session boundary, as a side path."""
+        try:
+            self.memory().close_latest(conversation_id)
+        except Exception as exc:  # noqa: BLE001 - fact extraction must not break the reply
+            print(
+                f"[voice_app] G1 会话边界抽取失败（不影响回复）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
 

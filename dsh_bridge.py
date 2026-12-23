@@ -65,23 +65,23 @@ def turn(request, exchange):
     events = EventStore()
     mode = recall_mode()
     tools = LocalToolsOnly()
-    gateway = None
-    if os.environ.get("VOXDESK_RECALL_GATEWAY") == "g1":
-        # opt-in 隔离接线：与 seed.py 的 G1_HOST 逐字一致；默认不绑定，旧路径不变。
-        memory = Memory(events, Host("isolated-user", "dsh-lab", "companion"))
-        trace_path = os.environ.get("VOXDESK_RECALL_TRACE")
-        gateway = RecallGateway(
-            memory, mode=mode,
-            budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS,
-            trace=JsonlTraceSink(trace_path) if trace_path else None)
+    # G1 is the only memory backend. The isolated host keeps the DSH lab separate
+    # from the desktop app's local principal.
+    memory = Memory(events, Host("isolated-user", "dsh-lab", "companion"))
+    memory.import_legacy_messages()
+    trace_path = os.environ.get("VOXDESK_RECALL_TRACE")
+    gateway = RecallGateway(
+        memory, mode=mode,
+        budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS,
+        trace=JsonlTraceSink(trace_path) if trace_path else None)
     if mode == "tool":
-        tools = RecallToolExecutor(tools, events, gateway=gateway)
+        tools = RecallToolExecutor(tools, gateway=gateway)
     skills = SkillStore()
     provider = DshProvider(exchange)
     app = VoiceApp(llm_provider=provider, event_store=events,
                    recall_mode=mode, promotion=PromotionStore(events.db_path),
                    skills=skills, tools=SkillsToolExecutor(tools, skills),
-                   recall_gateway=gateway)
+                   memory=memory, recall_gateway=gateway)
     result = app.chat(text=request["text"], conversation_id=request.get("conversation", ""),
                       source=request["source"], speak=False, web=False, mode="companion")
     return dict(kind="reply", text=result["reply"], conversation=result["conversation_id"],

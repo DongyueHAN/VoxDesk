@@ -695,12 +695,13 @@ class ToolBoundaryTests(OrchestrationCase):
 
     def build_chain(self, *, with_recall: bool = True):
         from recall import RecallToolExecutor
+        from recall_gateway import RecallGateway
         from skills import SkillStore, SkillsToolExecutor
 
         inner = FakeTools()  # schemas 只有 web_search（模拟组合根里的 SearchTools）
         chain = inner
         if with_recall:
-            chain = RecallToolExecutor(chain, self.event_store)
+            chain = RecallToolExecutor(chain, gateway=RecallGateway(self.app.memory(), mode="tool"))
         return SkillsToolExecutor(chain, SkillStore(Path(self._tmp.name) / "skills"))
 
     @staticmethod

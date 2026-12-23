@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from types import MappingProxyType
 from collections.abc import Mapping
@@ -34,6 +35,15 @@ class Host:
         if any(not path.is_absolute() for path in roots.values()):
             raise ValueError("expected absolute asset roots")
         object.__setattr__(self, "roots", MappingProxyType(roots))
+
+
+def local_host():
+    """Trusted single-instance identity; deployments may override all three parts."""
+    return Host(
+        os.environ.get("VOXDESK_MEMORY_PRINCIPAL", "local-user"),
+        os.environ.get("VOXDESK_MEMORY_SCOPE", "local"),
+        os.environ.get("VOXDESK_MEMORY_CHARACTER", "default"),
+    )
 
 
 def _identifier(value):
@@ -104,10 +114,11 @@ class Memory(g1_facts.Facts, g1_assets.Assets, g1_tasks.Tasks):
     def _read(self):
         return self.store.transaction()
 
-    def _write(self, kind, object_id, request_id, previous_event_id, data, source_event_ids=()):
+    def _write(self, kind, object_id, request_id, previous_event_id, data, source_event_ids=(),
+               *, at=None):
         with self.store.transaction(write=True) as conn:
             return self._append(conn, kind, object_id, request_id, previous_event_id,
-                                data, source_event_ids, self._time())
+                                data, source_event_ids, self._time(at))
 
     def _request(self, kind, request_id):
         return "g1:" + _encode([*self.key, kind, _identifier(request_id)])

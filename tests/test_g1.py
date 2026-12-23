@@ -189,3 +189,31 @@ def test_delayed_close_cannot_undo_user_correction(db):
                     previous_event_id=db.get_fact(obj)["event_id"])
     db.close_session("old", old)
     assert db.get_fact(obj)["value"] == "李小明"
+
+
+def test_timeline_term_index_keeps_literal_search_and_rebuilds(db):
+    first = db.record_message("c", "user", "青瓷书签放在石榴柜ABC", request_id="m1")
+    db.record_message("c", "user", "青瓷摆件在二楼", request_id="m2")
+    assert [row["event_id"] for row in db.search_timeline("书签")] == [first]
+    assert [row["event_id"] for row in db.search_timeline("青瓷书签")] == [first]
+    assert db.search_timeline("青瓷书签ABC") == []
+    assert [row["event_id"] for row in db.search_timeline("abc")] == [first]
+    count = db.rebuild()
+    assert count == 2
+    assert [row["event_id"] for row in db.search_timeline("书签")] == [first]
+
+
+def test_legacy_message_import_preserves_time_and_closes_latest(tmp_path):
+    with EventStore(tmp_path / "events.db") as store:
+        store.append_message(
+            "old-chat", {"role": "user", "text": "我住在杭州市",
+                         "created_at": START.isoformat()},
+            source="migration", external_key="legacy:m1",
+        )
+        db = Memory(store, HOST, clock=lambda: START + timedelta(hours=1))
+        assert db.import_legacy_messages() == 1
+        assert db.import_legacy_messages() == 0
+        row, = db.search_timeline("杭州市", as_of=START + timedelta(hours=1))
+        assert row["at"] == START.isoformat(timespec="seconds")
+        db.close_latest("old-chat")
+        assert db.search_facts("杭州市", as_of=START + timedelta(hours=1))[0]["value"] == "杭州市"

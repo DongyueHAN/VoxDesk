@@ -612,24 +612,26 @@ class VoiceAppEventsTests(unittest.TestCase):
     def test_chat_appends_user_and_assistant_message_events(self):
         result = self.chat(text="你好")
         conversation_id = result["conversation_id"]
-        timeline = self.store.timeline(conversation_id)
-        self.assertEqual([m["role"] for m in timeline], ["user", "assistant"])
-        self.assertEqual([m["text"] for m in timeline], ["你好", "回答"])
+        message_events = self.store.list_events("session.message")
+        self.assertEqual(
+            [(e["payload"]["data"]["role"], e["payload"]["data"]["text"]) for e in message_events],
+            [("user", "你好"), ("assistant", "回答")],
+        )
 
-        user_event = self.store.get_event(timeline[0]["id"])
-        self.assertEqual(user_event["type"], "message")
+        user_event = message_events[0]
+        self.assertEqual(user_event["type"], "session.message")
         self.assertEqual(user_event["source"], "live")
-        self.assertEqual(user_event["conversation_id"], conversation_id)
-        user_payload = user_event["payload"]
+        user_payload = user_event["payload"]["data"]
+        self.assertEqual(user_payload["conversation_id"], conversation_id)
         self.assertEqual(user_payload["role"], "user")
         self.assertEqual(user_payload["text"], "你好")
         self.assertEqual(user_payload["source"], "text")
         self.assertIn("created_at", user_payload)
         self.assertNotIn("response_id", user_payload)
 
-        assistant_event = self.store.get_event(timeline[1]["id"])
-        assistant_payload = assistant_event["payload"]
-        for key in ("role", "text", "source", "created_at", "sources", "tool_rounds", "model", "llm_ms"):
+        assistant_event = message_events[1]
+        assistant_payload = assistant_event["payload"]["data"]
+        for key in ("role", "text", "created_at", "sources", "tool_rounds", "model", "llm_ms"):
             self.assertIn(key, assistant_payload)
         self.assertEqual(assistant_payload["role"], "assistant")
         self.assertEqual(assistant_payload["model"], "fake-model")
@@ -644,11 +646,10 @@ class VoiceAppEventsTests(unittest.TestCase):
 
     def test_track_playback_binds_response_id_on_assistant_event(self):
         result = self.chat(text="绑定回复", track_playback=True)
-        timeline = self.store.timeline(result["conversation_id"])
-        self.assertNotIn("response_id", self.store.get_event(timeline[0]["id"])["payload"])
-        assistant_event = self.store.get_event(timeline[1]["id"])
-        self.assertEqual(assistant_event["response_id"], result["response_id"])
-        self.assertEqual(assistant_event["payload"]["response_id"], result["response_id"])
+        message_events = self.store.list_events("session.message")
+        self.assertNotIn("response_id", message_events[0]["payload"]["data"])
+        assistant_event = message_events[1]
+        self.assertEqual(assistant_event["payload"]["data"]["response_id"], result["response_id"])
 
     def test_event_failure_does_not_break_chat(self):
         app = voice_app.VoiceApp(llm_provider=self.llm, event_store=BrokenEventStore())
@@ -657,20 +658,17 @@ class VoiceAppEventsTests(unittest.TestCase):
         with redirect_stdout(out):
             result = app.chat(text="事件库坏了", web=False, speak=False)
         self.assertEqual(result["reply"], "回答")
-        self.assertIn("事件追加失败", out.getvalue())
+        self.assertIn("G1 初始化失败", out.getvalue())
         self.assertEqual(len(app.store.get(result["conversation_id"])["messages"]), 2)
 
     def test_default_event_store_is_created_lazily_and_used(self):
         created: list = []
+        lazy_dir = self.base
 
-        class FactoryStore:
+        class FactoryStore(EventStore):
             def __init__(self) -> None:
-                self.appended: list = []
+                super().__init__(lazy_dir / "lazy-events.db")
                 created.append(self)
-
-            def append_message(self, conversation_id, message, source="live", external_key=None):
-                self.appended.append((conversation_id, message["role"], source))
-                return len(self.appended)
 
         with mock.patch.object(voice_app, "EventStore", FactoryStore):
             app = voice_app.VoiceApp(llm_provider=self.llm)
@@ -678,24 +676,28 @@ class VoiceAppEventsTests(unittest.TestCase):
             self.assertEqual(created, [])  # 构造不建库
             result = app.chat(text="懒创建", web=False, speak=False)
         self.assertEqual(len(created), 1)
+        message_events = created[0].list_events("session.message")
         self.assertEqual(
-            created[0].appended,
-            [(result["conversation_id"], "user", "live"),
-             (result["conversation_id"], "assistant", "live")],
+            [(e["payload"]["data"]["role"], e["payload"]["data"]["text"]) for e in message_events],
+            [("user", "懒创建"), ("assistant", "回答")],
         )
+        created[0].close()
 
     def test_live_message_events_carry_stable_keys_and_restart_migration_skips(self):
         # v3.3.1 回归：live 消息带稳定幂等键；重启迁移不得重复回填。
         result = self.chat(text="重启测试")
         conversation_id = result["conversation_id"]
-        keys = [e["external_key"] for e in self.store.list_events("message")]
-        self.assertEqual(keys, [f"msg:{conversation_id}:0", f"msg:{conversation_id}:1"])
+        message_events = self.store.list_events("session.message")
+        keys = [e["external_key"] for e in message_events]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 2)
+        self.assertTrue(all(key.startswith("g1:") for key in keys))
         before = self.store.stats()["events"]
         migrated = self.store.migrate_legacy_store(self.base / "chats", self.base / "archive")
         self.assertEqual(migrated["appended"], 0)
         self.assertEqual(migrated["existing"], 2)
         self.assertEqual(self.store.stats()["events"], before)
-        self.assertEqual(len(self.store.timeline(conversation_id)), 2)
+        self.assertEqual(len(self.store.list_events("session.message")), 2)
 
 
 class DummyVoiceApp:
@@ -767,6 +769,15 @@ class ServerCompositionTests(unittest.TestCase):
             [hit["text"] for hit in event_store.search_messages("香菜")],
             ["迁移前的旧消息：香菜"],
         )
+        memory = app.kwargs["memory"]
+        self.assertEqual(
+            [hit["text"] for hit in memory.search_timeline(
+                "香菜", as_of=datetime.now(timezone(timedelta(hours=8)))
+            )],
+            ["迁移前的旧消息：香菜"],
+        )
+        self.assertIs(app.kwargs["recall_gateway"]._memory, memory)
+        self.assertEqual(app.kwargs["recall_mode"], "tool")
         event_store.close()
 
     def test_app_starts_when_migration_fails(self):

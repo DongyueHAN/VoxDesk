@@ -35,8 +35,10 @@ import prompts  # noqa: E402
 import providers  # noqa: E402
 import recall  # noqa: E402
 from events import EventStore  # noqa: E402
+from g1 import Host, Memory  # noqa: E402
 from llm import ChatReply  # noqa: E402
 from recall import parse_time_window, recall as recall_query  # noqa: E402
+from recall_gateway import RecallGateway  # noqa: E402
 
 TZ = timezone(timedelta(hours=8))
 NOW = datetime(2026, 12, 8, 15, 30, tzinfo=TZ)  # 周二；基于它的相对日期见测试注释
@@ -59,6 +61,7 @@ class StoreCase(unittest.TestCase):
         self.base = Path(self._tmp.name)
         self.db_path = self.base / "events.db"
         self.events = EventStore(self.db_path)
+        self.memory = Memory(self.events, Host("test", "test", "test"))
 
     def tearDown(self) -> None:
         self.events.close()
@@ -72,7 +75,14 @@ class StoreCase(unittest.TestCase):
         role: str = "user",
         created_at: str,
     ) -> int:
-        return self.events.append_message(conversation_id, message(text, role=role, created_at=created_at))
+        event_id = self.events.append_message(
+            conversation_id, message(text, role=role, created_at=created_at)
+        )
+        self.memory.record_message(
+            conversation_id, role, text, request_id=f"test:{event_id}",
+            occurred_at=created_at,
+        )
+        return event_id
 
     @staticmethod
     def texts(result: dict) -> list[str]:
@@ -265,8 +275,6 @@ class RecallSearchTests(StoreCase):
                 for text in turns:
                     db.append_message("s", {"role": "user", "text": text})
                 result = recall.recall("紫藤计划", store=db)
-                tool = recall.RecallToolExecutor(FakeTools(), db)
-                self.assertIn(fact, tool.execute("recall", {"query": "紫藤计划"})[0])
                 self.assertIn(fact, recall.format_injection(result))
                 self.assertLessEqual(len(result["hits"][0]["text"]), 300)
 
@@ -340,7 +348,9 @@ class RecallToolExecutorTests(StoreCase):
         self.add("c1", "上周四开会讨论了预算", created_at=stamp(2026, 12, 3, 9, 0))
         self.add("c2", "我最近在学做红烧肉", created_at=stamp(2026, 12, 1, 12, 0))
         self.inner = FakeTools()
-        self.executor = recall.RecallToolExecutor(self.inner, self.events)
+        self.executor = recall.RecallToolExecutor(
+            self.inner, gateway=RecallGateway(self.memory, mode="tool")
+        )
 
     def test_schemas_combine_inner_web_tools_and_recall(self) -> None:
         names = [tool["function"]["name"] for tool in self.executor.schemas]
@@ -388,7 +398,11 @@ class RecallToolExecutorTests(StoreCase):
         self.assertEqual(sources, [])
 
     def test_recall_exception_becomes_content_not_raise(self) -> None:
-        executor = recall.RecallToolExecutor(self.inner, BrokenStore())
+        class BrokenGateway:
+            def query(self, *args, **kwargs):
+                raise RuntimeError("events db down")
+
+        executor = recall.RecallToolExecutor(self.inner, gateway=BrokenGateway())
         content, sources = executor.execute("recall", {"query": "预算"})
         self.assertIn("回忆检索失败", content)
         self.assertIn("events db down", content)
@@ -413,9 +427,10 @@ class InjectionTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
         self.events = EventStore(base / "events.db")
-        self.events.append_message(
-            "c-old",
-            message("我喜欢吃火锅，不吃香菜", created_at=stamp(2026, 12, 7, 20, 0)),
+        self.memory = Memory(self.events, Host("test", "test", "test"))
+        self.memory.record_message(
+            "c-old", "user", "我喜欢吃火锅，不吃香菜", request_id="seed",
+            occurred_at=stamp(2026, 12, 7, 20, 0),
         )
         self.llm = ScriptedLLM()
         self.tools = FakeTools()
@@ -435,6 +450,7 @@ class InjectionTests(unittest.TestCase):
             llm_provider=self.llm,
             tools=self.tools,
             event_store=event_store if event_store is not None else self.events,
+            memory=self.memory,
             recall_mode=mode,
         )
 
@@ -495,14 +511,12 @@ class InjectionTests(unittest.TestCase):
         self.assertEqual(len(self.system_messages()), 1)
 
     def test_inject_store_failure_keeps_chat_working(self) -> None:
-        class BrokenStore:
-            def search_messages(self, *args, **kwargs):
+        class BrokenGateway:
+            def prefetch(self, *args, **kwargs):
                 raise RuntimeError("events db down")
 
-            def append_message(self, *args, **kwargs):
-                raise RuntimeError("events db down")
-
-        app = self._make_app("inject", event_store=BrokenStore())
+        app = self._make_app("inject")
+        app._recall_gateway = BrokenGateway()  # noqa: SLF001 - failure injection
         app.store = self.app.store
         result = app.chat(text="我上次说过喜欢吃什么", web=True, speak=False)
         self.assertEqual(result["reply"], "默认回答")
@@ -603,7 +617,9 @@ class ToolLoopEndToEndTests(StoreCase):
         super().setUp()
         self.add("c1", "上周四开会讨论了预算", created_at=stamp(2026, 12, 3, 9, 0))
         self.inner = FakeTools()
-        self.executor = recall.RecallToolExecutor(self.inner, self.events)
+        self.executor = recall.RecallToolExecutor(
+            self.inner, gateway=RecallGateway(self.memory, mode="tool")
+        )
 
     def test_run_tool_loop_executes_recall_and_feeds_result_back(self) -> None:
         transport = ScriptedTransport(
@@ -738,7 +754,8 @@ class CompositionRootTests(unittest.TestCase):
             self.assertIsInstance(tools, skills.SkillsToolExecutor)
             self.assertIsInstance(tools.inner, recall.RecallToolExecutor)
             self.assertIs(tools.inner.inner, inner)
-            self.assertIs(tools.inner.store, app.kwargs["event_store"])
+            self.assertIs(tools.inner.gateway, app.kwargs["recall_gateway"])
+            self.assertIs(app.kwargs["memory"].store, app.kwargs["event_store"])
             self.assertIs(tools.skills, app.kwargs["skills"])
             names = [tool["function"]["name"] for tool in tools.schemas]
             self.assertEqual(names, ["web_search", "web_fetch", "recall", "read_skill"])

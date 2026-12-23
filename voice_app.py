@@ -86,6 +86,7 @@ class VoiceApp:
         event_store: EventStore | None = None,
         tts_service: object | None = None,
         recall_mode: str | None = None,
+        recall_gateway: object | None = None,
         promotion: PromotionStore | None = None,
         skills: SkillStore | None = None,
         byok_llm_factory: Callable[[str], LLMProvider] | None = None,
@@ -151,6 +152,7 @@ class VoiceApp:
         self._event_store: EventStore | None = event_store
         self._tts_service: object | None = tts_service
         self._recall_mode = resolve_recall_mode(recall_mode)
+        self._recall_gateway = recall_gateway
         self._promotion: PromotionStore | None = promotion
         self._skills: SkillStore | None = skills
         self._byok_llm_factory: Callable[[str], LLMProvider] | None = byok_llm_factory
@@ -653,10 +655,17 @@ class VoiceApp:
         """inject 模式下检索本轮相关回忆并格式化为 system 内容；其余模式空串。
 
         无命中或事件库不可用时返回空串（不插消息、不编造、不阻断聊天）。
+        绑定授权入口（MEM-17 S3）时改走宿主绑定视图与预算交付；未绑定保持
+        原 A1 路径逐字不变。
         """
         if self._recall_mode != "inject":
             return ""
         try:
+            if self._recall_gateway is not None:
+                import uuid
+
+                result = self._recall_gateway.query(text, request_id=uuid.uuid4().hex)
+                return self._recall_gateway.deliver(result)
             result = recall_history(text, store=self.events())
         except Exception as exc:  # noqa: BLE001 - 回忆是旁路，失败不影响主链路
             print(

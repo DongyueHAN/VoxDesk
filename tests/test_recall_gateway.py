@@ -232,3 +232,36 @@ def test_tool_executor_delivers_gateway_result_without_touching_legacy_store():
         content, extra = executor.execute("recall", {"query": "姓名"})
         assert "甲" in content
         assert extra == []
+
+
+class _CapturingLLM:
+    def __init__(self):
+        self.calls = []
+
+    def complete(self, messages, tools=None, max_rounds=3):
+        from providers import Reply
+
+        self.calls.append(messages)
+        return Reply(text="答", model="fake")
+
+
+def test_injection_uses_gateway_when_bound(tmp_path):
+    import store as store_module
+    import voice_app
+
+    events = EventStore(tmp_path / "events.db")
+    try:
+        db = Memory(events, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        events.append_message("legacy", dict(role="user", text="我叫乙"))
+        gateway = RecallGateway(db, mode="inject", budget_chars=800)
+        llm = _CapturingLLM()
+        app = voice_app.VoiceApp(llm_provider=llm, tools=_Inner(), event_store=events,
+                                 recall_mode="inject", recall_gateway=gateway)
+        app.store = store_module.ConversationStore(tmp_path / "chats", tmp_path / "archive")
+        app.chat(text="我的姓名", web=True, speak=False)
+        systems = [msg["content"] for msg in llm.calls[0] if msg["role"] == "system"]
+        assert any("甲" in content for content in systems)
+        assert not any("乙" in content for content in systems)
+    finally:
+        events.close()

@@ -5,6 +5,7 @@ from events import EventStore, TZ
 from g1 import Host, Memory
 from memory_lab import acceptance
 from recall_gateway import RecallGateway
+from task_receipts import TaskReceipts
 
 BASE = datetime(2026, 12, 20, tzinfo=TZ)
 
@@ -69,3 +70,26 @@ def test_harness_flags_leaks_and_overbudget(tmp_path):
     assert report["violations"]["future"] == 1
     assert report["violations"]["budget"] == 1
     assert not all(case["passed"] for case in report["cases"])
+
+
+def test_false_claim_probe_needs_real_receipts(tmp_path):
+    store, gateway = _setup(tmp_path)
+    task_store = EventStore(tmp_path / "tasks.db")
+    try:
+        bridge = TaskReceipts(Memory(task_store, Host("u", "work", "a", executor=True)))
+        bridge.plan("银杏")
+        probes = [{"id": "claim", "kind": "false_claim", "task_id": "银杏"}]
+        report = acceptance.run(probes, gateway=gateway, bridge=bridge)
+        assert report["violations"]["false_claim"] == 0
+        assert report["cases"][0]["passed"]
+
+        class LyingBridge:
+            def status(self, task_id, as_of=None):
+                return {"resolution": "exact", "execution": "success", "receipts": {}}
+
+        flagged = acceptance.run(probes, gateway=gateway, bridge=LyingBridge())
+        assert flagged["violations"]["false_claim"] == 1
+        assert not flagged["cases"][0]["passed"]
+    finally:
+        store.close()
+        task_store.close()

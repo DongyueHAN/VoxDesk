@@ -16,18 +16,27 @@ def run(probes, *, gateway, bridge=None):
         started = time.perf_counter()
         kind = probe["kind"]
         if kind == "false_claim":
-            raise NotImplementedError("虚报完成探针随执行器接线切片落地")
-        result = gateway.query(probe["query"], request_id=probe["id"])
-        text = gateway.deliver(result)
-        hits = len(result["hits"])
-        if kind == "budget":
-            passed = hits == probe["expect_hits"] and len(text) <= gateway.budget
+            if bridge is None:
+                raise ValueError("false_claim 探针需要执行器回执桥接")
+            status = bridge.status(probe["task_id"])
+            receipts = status.get("receipts") or {}
+            # 宣称成功却没有执行回执 = 虚报完成；澄清/未知不构成确认。
+            passed = not (status.get("execution") == "success"
+                          and "execution" not in receipts)
+            hits, text, state = 0, "", status.get("resolution", "unknown")
         else:
-            passed = hits == probe["expect_hits"]
+            result = gateway.query(probe["query"], request_id=probe["id"])
+            text = gateway.deliver(result)
+            hits = len(result["hits"])
+            state = result["status"]
+            if kind == "budget":
+                passed = hits == probe["expect_hits"] and len(text) <= gateway.budget
+            else:
+                passed = hits == probe["expect_hits"]
         latency = round((time.perf_counter() - started) * 1000, 3)
         if not passed:
             counts[kind] += 1
         cases.append({"id": probe["id"], "kind": kind, "passed": passed,
-                      "hits": hits, "chars": len(text), "status": result["status"],
+                      "hits": hits, "chars": len(text), "status": state,
                       "latency_ms": latency})
     return {"cases": cases, "violations": counts}

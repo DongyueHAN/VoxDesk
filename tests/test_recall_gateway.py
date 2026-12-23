@@ -37,7 +37,7 @@ def test_query_returns_only_the_bound_principals_facts():
         mine.record_fact("profile", "我", "姓名", "甲", request_id="mine-1")
         gateway = RecallGateway(mine, mode="tool")
         result = gateway.query("姓名", request_id="r1")
-        assert [hit["value"] for hit in result["hits"]] == ["甲"]
+        assert [fact["value"] for fact in result["facts"]] == ["甲"]
 
 
 def test_query_never_crosses_scope_or_character():
@@ -49,7 +49,7 @@ def test_query_never_crosses_scope_or_character():
         mine.record_fact("entity", "猫", "名字", "毛球", request_id="m")
         gateway = RecallGateway(mine, mode="tool")
         result = gateway.query("猫", request_id="r1")
-        assert [hit["value"] for hit in result["hits"]] == ["毛球"]
+        assert [fact["value"] for fact in result["facts"]] == ["毛球"]
 
 
 def test_legacy_messages_without_attribution_are_invisible():
@@ -58,6 +58,7 @@ def test_legacy_messages_without_attribution_are_invisible():
         db.store.append_message("legacy", dict(role="user", text="我住在杭州市"))
         gateway = RecallGateway(db, mode="tool")
         assert gateway.query("杭州市", request_id="r1")["hits"] == []
+        assert gateway.query("杭州市", request_id="r1")["facts"] == []
 
 
 def test_host_fixed_as_of_hides_facts_recorded_later():
@@ -69,9 +70,9 @@ def test_host_fixed_as_of_hides_facts_recorded_later():
         later = Memory(store, host, clock=lambda: start + timedelta(days=2))
         later.record_fact("entity", "猫", "名字", "汤圆", request_id="2")
         gateway = RecallGateway(writer, mode="tool", as_of=start)
-        assert gateway.query("汤圆", request_id="r1")["hits"] == []
+        assert gateway.query("汤圆", request_id="r1")["facts"] == []
         result = gateway.query("上海市", request_id="r2")
-        assert [hit["value"] for hit in result["hits"]] == ["上海市"]
+        assert [fact["value"] for fact in result["facts"]] == ["上海市"]
 
 
 def test_model_can_only_narrow_the_host_window():
@@ -88,12 +89,12 @@ def test_model_can_only_narrow_the_host_window():
                                 as_of=base + timedelta(days=3), since="2026-12-21")
         widened = gateway.query("猫", request_id="r1",
                                 since="2026-12-01", until="2026-12-30")
-        assert [hit["value"] for hit in widened["hits"]] == ["汤圆"]
+        assert [fact["value"] for fact in widened["facts"]] == ["汤圆"]
         assert (widened["since"], widened["until"]) == ("2026-12-21", "2026-12-23")
-        assert gateway.query("上海市", request_id="r2", since="2026-12-01")["hits"] == []
+        assert gateway.query("上海市", request_id="r2", since="2026-12-01")["facts"] == []
         narrowed = gateway.query("猫", request_id="r3",
                                  since="2026-12-22", until="2026-12-22")
-        assert [hit["value"] for hit in narrowed["hits"]] == ["汤圆"]
+        assert [fact["value"] for fact in narrowed["facts"]] == ["汤圆"]
 
 
 def test_withdrawn_fact_is_invisible_even_at_historical_as_of():
@@ -104,10 +105,10 @@ def test_withdrawn_fact_is_invisible_even_at_historical_as_of():
         obj = db.list_facts()[0]["object_id"]
         db.forget_fact(obj, request_id="f", previous_event_id=event)
         gateway = RecallGateway(db, mode="tool")
-        assert gateway.query("汤圆", request_id="r1")["hits"] == []
-        assert gateway.query("猫", request_id="r2")["hits"] == []
+        assert gateway.query("汤圆", request_id="r1")["facts"] == []
+        assert gateway.query("猫", request_id="r2")["facts"] == []
         past = RecallGateway(db, mode="tool", as_of=start)
-        assert past.query("汤圆", request_id="r3")["hits"] == []
+        assert past.query("汤圆", request_id="r3")["facts"] == []
 
 
 def test_expired_fact_disappears_after_valid_to():
@@ -117,9 +118,9 @@ def test_expired_fact_disappears_after_valid_to():
         db = Memory(store, Host("u", "work", "a"), clock=lambda: start)
         db.record_fact("entity", "猫", "名字", "汤圆", request_id="1", valid_to=expiry)
         before = RecallGateway(db, mode="tool", as_of=start + timedelta(days=1))
-        assert [hit["value"] for hit in before.query("汤圆", request_id="r1")["hits"]] == ["汤圆"]
+        assert [fact["value"] for fact in before.query("汤圆", request_id="r1")["facts"]] == ["汤圆"]
         after = RecallGateway(db, mode="tool", as_of=expiry)
-        assert after.query("汤圆", request_id="r2")["hits"] == []
+        assert after.query("汤圆", request_id="r2")["facts"] == []
 
 
 def test_correction_replaces_value_and_old_value_is_not_returned():
@@ -129,8 +130,8 @@ def test_correction_replaces_value_and_old_value_is_not_returned():
         obj = db.list_facts()[0]["object_id"]
         db.correct_fact(obj, "乙", request_id="2", previous_event_id=event)
         gateway = RecallGateway(db, mode="tool")
-        assert [hit["value"] for hit in gateway.query("姓名", request_id="r1")["hits"]] == ["乙"]
-        assert gateway.query("甲", request_id="r2")["hits"] == []
+        assert [fact["value"] for fact in gateway.query("姓名", request_id="r1")["facts"]] == ["乙"]
+        assert gateway.query("甲", request_id="r2")["facts"] == []
 
 
 def test_concurrent_reads_never_see_partial_state(tmp_path):
@@ -148,9 +149,9 @@ def test_concurrent_reads_never_see_partial_state(tmp_path):
             gateway = RecallGateway(Memory(store, host), mode="tool")
             while not stop.is_set():
                 try:
-                    hits = gateway.query("姓名", request_id="r")["hits"]
-                    if [hit["value"] for hit in hits] not in (["甲"], ["乙"]):
-                        problems.append(hits)
+                    facts = gateway.query("姓名", request_id="r")["facts"]
+                    if [fact["value"] for fact in facts] not in (["甲"], ["乙"]):
+                        problems.append(facts)
                 except Exception as exc:
                     problems.append(exc)
 
@@ -184,6 +185,9 @@ class BrokenView:
     def list_facts(self, *args, **kwargs):
         raise sqlite3.DatabaseError("knowledge index broken")
 
+    def search_timeline(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("knowledge index broken")
+
     def search_messages(self, *args, **kwargs):
         self.legacy_calls.append((args, kwargs))
         return [{"id": 1, "conversation_id": "legacy", "role": "user",
@@ -197,6 +201,7 @@ def test_index_failure_is_insufficient_and_never_falls_back_to_legacy():
     result = gateway.query("姓名", request_id="r1")
     assert result["status"] == "insufficient"
     assert result["hits"] == []
+    assert result["facts"] == []
     assert view.legacy_calls == []
 
 
@@ -283,7 +288,8 @@ def test_query_emits_masked_trace_record():
     assert len(records) == 1
     rec = records[0]
     assert rec["request_id"] == "req-42"
-    assert rec["hits"] == 1
+    assert rec["facts"] == 1
+    assert rec["hits"] == 0
     assert rec["status"] == "ok"
     assert rec["duration_ms"] >= 0
     serialized = json.dumps(rec, ensure_ascii=False)
@@ -348,3 +354,19 @@ def test_one_chat_links_injection_and_tool_trace(tmp_path):
     ids = {rec["request_id"] for rec in queries}
     assert len(ids) == 1
     assert next(iter(ids))
+
+
+def test_query_returns_authorized_timeline_messages():
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_message("c1", "user", "青瓷书签刻的是落霞。", request_id="m1")
+        db.record_message("c1", "assistant", "好的。", request_id="m2")
+        other = Memory(store, Host("other", "work", "a"))
+        other.record_message("c2", "user", "青瓷书签刻的是孤鹜。", request_id="m3")
+        gateway = RecallGateway(db, mode="tool")
+        result = gateway.query("青瓷书签", request_id="r1")
+        assert [hit["text"] for hit in result["hits"]] == ["青瓷书签刻的是落霞。"]
+        assert result["hits"][0]["conversation_id"] == "c1"
+        assert result["hits"][0]["role"] == "user"
+        assert result["hits"][0]["event_date"]
+        assert result["facts"] == []

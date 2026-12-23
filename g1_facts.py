@@ -204,6 +204,23 @@ class Facts:
     def search_facts(self, keyword, **options):
         return self.list_facts(keyword=_text(keyword), **options)
 
+    def search_timeline(self, keyword=None, *, as_of=None, limit=20):
+        """宿主绑定的会话时间线检索：只查当前主体的 G1 消息，不碰旧库。"""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid page")
+        at = self._time(as_of)
+        where = ["at<=?"]
+        args = [*self.key, at]
+        if keyword is not None:
+            where.append("instr(lower(text),lower(?))>0")
+            args.append(_text(keyword))
+        with self._read() as conn:
+            rows = conn.execute(
+                f"""SELECT event_id,conversation_id,role,text,at FROM session_message
+                    WHERE {_OWNER} AND {' AND '.join(where)}
+                    ORDER BY event_id DESC LIMIT ?""", (*args, limit))
+            return [dict(row) for row in rows]
+
     def list_facts(self, *, object_id=None, keyword=None, as_of=None, limit=20, offset=0):
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
             raise ValueError("invalid page")

@@ -57,11 +57,11 @@ def test_harness_flags_leaks_and_overbudget(tmp_path):
 
         def query(self, text, *, request_id, since=None, until=None):
             if text == "雪球":
-                return {"hits": [{"event_id": 99}], "status": "ok"}
+                return {"hits": [], "facts": [{"event_id": 99}], "status": "ok"}
             return gateway.query(text, request_id=request_id, since=since, until=until)
 
         def deliver(self, result):
-            return "超" * 200 if result["hits"] else "空"
+            return "超" * 200 if result["facts"] else "空"
 
     try:
         report = acceptance.run(PROBES, gateway=Leaky())

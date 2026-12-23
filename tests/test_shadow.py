@@ -20,7 +20,8 @@ def test_shadow_compares_both_paths_without_model(tmp_path):
         g1store.close()
     assert report["request_id"] == "p1"
     assert report["legacy"]["hits"] == 1
-    assert report["gateway"]["hits"] == 1
+    assert report["gateway"]["facts"] == 1
+    assert report["gateway"]["hits"] == 0
     assert report["gateway"]["status"] == "ok"
     assert report["budget_ok"] is True
     assert report["model_calls"] == 0
@@ -40,5 +41,6 @@ def test_shadow_exposes_authorization_divergence(tmp_path):
         g1store.close()
     assert report["legacy"]["hits"] == 1
     assert report["gateway"]["hits"] == 0
+    assert report["gateway"]["facts"] == 0
     assert report["gateway"]["status"] == "ok"
     assert report["model_calls"] == 0

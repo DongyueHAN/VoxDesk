@@ -27,7 +27,7 @@ def run(probes, *, gateway, bridge=None):
         else:
             result = gateway.query(probe["query"], request_id=probe["id"])
             text = gateway.deliver(result)
-            hits = len(result["hits"])
+            hits = len(result["facts"])
             state = result["status"]
             if kind == "budget":
                 passed = hits == probe["expect_hits"] and len(text) <= gateway.budget

@@ -23,8 +23,10 @@ def compare_one(query, *, legacy_store, gateway, request_id):
         "legacy": {"hits": len(legacy_result["hits"]), "chars": len(legacy_text),
                    "truncated": legacy_result["truncated"], "duration_ms": legacy_ms},
         "gateway": {"hits": len(result["hits"]), "chars": len(text),
+                    "facts": len(result["facts"]),
                     "status": result["status"],
-                    "version": max((hit["event_id"] for hit in result["hits"]),
+                    "version": max([hit["event_id"] for hit in result["hits"]]
+                                   + [fact["event_id"] for fact in result["facts"]],
                                    default=None),
                     "duration_ms": gateway_ms},
         "budget_ok": len(text) <= gateway.budget,

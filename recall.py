@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import re
 from calendar import monthrange
@@ -39,6 +41,25 @@ TZ = timezone(timedelta(hours=8))
 
 RECALL_MODE_ENV = "VOXDESK_RECALL_MODE"
 """每轮回忆的开关：`tool`（默认）/ `inject` / `off`，见模块 docstring。"""
+
+_REQUEST_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "voxdesk_recall_request_id", default=None
+)
+
+
+def current_recall_request_id() -> str | None:
+    """本请求的脱敏回忆请求 ID；不在请求上下文内时为 None。"""
+    return _REQUEST_ID.get()
+
+
+@contextlib.contextmanager
+def recall_request_context(request_id: str):
+    """一次请求生命周期内绑定回忆请求 ID，注入与工具调用共用（MEM-19）。"""
+    token = _REQUEST_ID.set(request_id)
+    try:
+        yield
+    finally:
+        _REQUEST_ID.reset(token)
 
 RECALL_MODES = ("tool", "inject", "off")
 DEFAULT_RECALL_MODE = "tool"
@@ -413,7 +434,7 @@ class RecallToolExecutor:
                 import uuid
 
                 result = self._gateway.query(
-                    query, request_id=uuid.uuid4().hex,
+                    query, request_id=current_recall_request_id() or uuid.uuid4().hex,
                     since=args.get("since") or None,
                     until=args.get("until") or None,
                 )

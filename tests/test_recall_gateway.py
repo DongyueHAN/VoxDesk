@@ -312,3 +312,39 @@ def test_delivery_emits_masked_trace_record():
     assert delivery["budget"] == 2000
     assert delivery["delivered"] == 1
     assert "甲" not in json.dumps(delivery, ensure_ascii=False)
+
+
+def test_one_chat_links_injection_and_tool_trace(tmp_path):
+    import store as store_module
+    import voice_app
+    from providers import Reply
+
+    records = []
+
+    class Sink:
+        def record(self, event):
+            records.append(event)
+
+    class ToolLLM:
+        def complete(self, messages, tools=None, max_rounds=3):
+            tools.execute("recall", {"query": "姓名"})
+            return Reply(text="答", model="fake")
+
+    events = EventStore(tmp_path / "events.db")
+    try:
+        db = Memory(events, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        inject_gateway = RecallGateway(db, mode="inject", budget_chars=800, trace=Sink())
+        tool_gateway = RecallGateway(db, mode="tool", budget_chars=2000, trace=Sink())
+        executor = RecallToolExecutor(_Inner(), events, gateway=tool_gateway)
+        app = voice_app.VoiceApp(llm_provider=ToolLLM(), tools=executor, event_store=events,
+                                 recall_mode="inject", recall_gateway=inject_gateway)
+        app.store = store_module.ConversationStore(tmp_path / "chats", tmp_path / "archive")
+        app.chat(text="我的姓名", web=True, speak=False)
+    finally:
+        events.close()
+    queries = [rec for rec in records if rec["stage"] == "query"]
+    assert len(queries) == 2
+    ids = {rec["request_id"] for rec in queries}
+    assert len(ids) == 1
+    assert next(iter(ids))

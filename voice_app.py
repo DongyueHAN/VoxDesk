@@ -39,6 +39,8 @@ from recall import (  # noqa: E402
     format_injection as format_recall_injection,
     recall as recall_history,
     recall_mode as resolve_recall_mode,
+    recall_request_context,
+    current_recall_request_id,
 )
 from skills import SkillStore  # noqa: E402
 from store import ChatNotFound, ConversationStore  # noqa: E402
@@ -382,8 +384,9 @@ class VoiceApp:
             # 隐式信号时是纯本地检查、不调模型；有 pending 时分类最多一次。
             # 达到阈值的那一轮起 system 前缀含新规则（回复内容只因此改变）。
             self._maybe_promote_implicit(conversation_id, mode, llm=llm)
-            messages = self._build_messages(chat, mode=mode, text=text, web=web)
-            reply, llm_ms = self._answer(messages, web=web, llm=llm)
+            with recall_request_context(uuid.uuid4().hex):
+                messages = self._build_messages(chat, mode=mode, text=text, web=web)
+                reply, llm_ms = self._answer(messages, web=web, llm=llm)
         except Exception:
             if created_new:
                 try:
@@ -664,7 +667,8 @@ class VoiceApp:
             if self._recall_gateway is not None:
                 import uuid
 
-                result = self._recall_gateway.query(text, request_id=uuid.uuid4().hex)
+                result = self._recall_gateway.query(
+                    text, request_id=current_recall_request_id() or uuid.uuid4().hex)
                 return self._recall_gateway.deliver(result)
             result = recall_history(text, store=self.events())
         except Exception as exc:  # noqa: BLE001 - 回忆是旁路，失败不影响主链路

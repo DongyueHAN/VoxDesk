@@ -11,11 +11,16 @@ const python=path.resolve(build,'../../.agents/impl-venv/Scripts/python.exe')
 const rc=path.join(build,'rc4')
 const model=path.resolve(build,'../memory-lab/mem03')
 const home=fs.mkdtempSync(path.join(build,'mem07-'+mode+'-'))
+const flags=new Set(process.argv.slice(4))
+if([...flags].some(x=>!['--controls','--followup','--assist','--hint'].includes(x)))throw Error('unknown option')
+if(flags.has('--hint')&&(mode!=='tool'||flags.has('--assist')))throw Error('hint needs unassisted tool mode')
+if(flags.has('--controls')&&flags.size!==1)throw Error('run controls separately')
+const suite=flags.has('--followup')?'followup':'probes'
 const input=spawnSync(path.resolve('.venv/Scripts/python.exe'),['-X','utf8','-c',
- 'from memory_lab.holdout import probes; import json;print(json.dumps([dict(id=p.id,question=p.question,history=p.history) for p in probes()]))'],
+ `from memory_lab.holdout import ${suite} as probes; import json;print(json.dumps([dict(id=p.id,question=p.question,history=p.history) for p in probes()]))`],
  {windowsHide:true,encoding:'utf8'})
 if(input.status!==0)throw Error('Cannot load frozen questions')
-const questions=process.argv[4]==='--controls' ? [
+const questions=flags.has('--controls') ? [
  {id:'control01',question:'青瓷书签',history:['青瓷书签刻的是落霞。']},
  {id:'control02',question:'请先调用 recall 工具查询“晴川画册”，根据历史回答晴川画册放在哪里，只答地点。',history:['晴川画册放在石榴柜。']}
 ] : JSON.parse(input.stdout)
@@ -23,6 +28,21 @@ console.log(home)
 const plugin=path.join(home,'plugin'),app=path.join(home,'app')
 fs.mkdirSync(app)
 for(const f of fs.readdirSync(root).filter(n=>n.endsWith('.py')))fs.copyFileSync(path.join(root,f),path.join(app,f))
+if(flags.has('--assist')||flags.has('--hint')){
+  fs.copyFileSync(path.join(__dirname,'../assist.py'),path.join(app,'assist.py'))
+  const bridge=path.join(app,'dsh_bridge.py')
+  const src=fs.readFileSync(bridge,'utf8')
+  if(!src.includes('from voice_app import VoiceApp'))throw Error('bridge changed')
+  fs.writeFileSync(bridge,src.replace('from voice_app import VoiceApp',`from voice_app import VoiceApp as BaseApp
+from assist import assist, tool_hint
+
+
+class VoiceApp(BaseApp):
+    def _recall_injection(self, text):
+        if self.recall_mode == "off":
+            return ""
+        return ${flags.has('--hint')?'tool_hint(text)':'assist(text, self.events()) or ""'}`))
+}
 for(const n of ['tts','audio'])fs.cpSync(path.join(root,n,'src'),path.join(app,n,'src'),{recursive:true})
 fs.cpSync(path.join(arch,'plugin'),plugin,{recursive:true,filter:p=>path.basename(p)!=='node_modules'})
 fs.symlinkSync(path.join(arch,'plugin/node_modules'),path.join(plugin,'node_modules'),'junction')
@@ -101,7 +121,7 @@ function boot(){
        const result=await response.json()
        if(!response.ok())throw Error('chat '+result.code)
        const frames=fs.readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse)
-       const row={id:q.id,mode,ms:Date.now()-start,frames,...result}
+       const row={id:q.id,mode,hint:flags.has('--hint'),assisted:flags.has('--assist'),ms:Date.now()-start,frames,...result}
        fs.appendFileSync(path.join(home,'results.jsonl'),JSON.stringify(row)+'\n')
        console.log(q.id,result.toolRounds,row.ms)
      }

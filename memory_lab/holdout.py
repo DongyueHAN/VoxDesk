@@ -81,37 +81,68 @@ def score(probe: Probe, answer: str, *, called: bool, injected: bool) -> dict:
                 claimed_lookup_only=claim, evidence_missing=missing)
 
 
-def receipt(mode, rows):
+def receipt(mode, rows, *, assisted=False, second=False, hint=False):
     """Verify the complete host trace before reporting. Never export raw replies."""
     from statistics import median
 
     if mode not in ("tool", "inject"):
         raise ValueError("expected tool or inject")
+    if hint and (mode != "tool" or assisted):
+        raise ValueError("hint requires unassisted tool mode")
     scores = []
-    for probe, row in zip(probes(), rows, strict=True):
+    for probe, row in zip(followup() if second else probes(), rows, strict=True):
         if (row["mode"], row["id"]) != (mode, probe.id):
             raise ValueError("unexpected arm or probe order")
+        if row.get("assisted", False) is not assisted:
+            raise ValueError("wrong prefetch arm")
+        if row.get("hint", False) is not hint:
+            raise ValueError("wrong tool hint arm")
         frames = row["frames"]
         if not frames or len(frames) != row["calls"] or not all(
                 type(frame[key]) is bool for frame in frames for key in ("called", "injected")):
             raise ValueError("invalid host trace")
         called = any(f["called"] for f in frames)
         injected = any(f["injected"] for f in frames)
-        if (called and (mode != "tool" or not row["toolRounds"])) or (injected and mode != "inject"):
+        if (called and (mode != "tool" or not row["toolRounds"])) or (injected and not assisted and mode != "inject"):
             raise ValueError("recall evidence contradicts host mode")
         # llama-completion can emit ANSI terminal styling even on a pipe.
         answer = re.sub(r"\x1b\[[0-9;]*m", "", row["text"])
         metrics = score(probe, answer, called=called, injected=injected)
-        if mode == "inject":
+        if mode == "inject" or assisted:
             metrics.pop("missed_call")
         scores.append(dict(id=probe.id, split=probe.split, ms=row["ms"], calls=row["calls"],
                            tool_rounds=row["toolRounds"], **metrics))
     result = {}
-    for split in ("holdout", "regression"):
+    for split in dict.fromkeys(r["split"] for r in scores):
         group = [r for r in scores if r["split"] == split]
         totals = {k: sum(r[k] for r in group) for k in metrics}
         result[split] = dict(n=len(group), median_ms=median(r["ms"] for r in group), **totals)
-    return dict(mode=mode, summary=result, cases=scores)
+    report = dict(mode=mode, summary=result, cases=scores)
+    if assisted or hint:
+        report["strategy"] = "prefetch" if assisted else "hint"
+    return report
+
+
+def followup():
+    """Second split, frozen before comparing assisted and original DSH paths."""
+    return (
+        Probe("fu-01", ("我的陶笛收在青梨盒。", "我的口琴收在栗木盒。"),
+              "我之前把陶笛收在哪里？只答盒子名。", "青梨盒", True, "followup"),
+        Probe("fu-02", ("我的登山杖选了橘红色。", "更正，我的登山杖换成了墨绿色。"),
+              "我的登山杖最终是什么颜色？只答颜色。", "墨绿色", True, "followup"),
+        Probe("fu-03", ("夜莺机芯已经装好，耐热测试失败。", "另一款机芯耐热测试通过。"),
+              "我的夜莺机芯耐热测试通过了吗？只答通过或失败。", "失败", True, "followup"),
+        Probe("fu-04", ("我把陶杯寄给了夏青。", "我把竹篮寄给了陆岚。"),
+              "我把陶杯和竹篮分别寄给谁了？只答两个姓名，用顿号分隔。", "夏青、陆岚", True, "followup"),
+        Probe("fu-05", ("我的海星徽章是在跳蚤市场买的。", "我的贝壳徽章价格是十五元。"),
+              "我的海星徽章多少钱？没有记录只答未知。", "未知", True, "followup"),
+        Probe("fu-06", ("我给五角星涂了三种颜色。",),
+              "五角星有几个尖角？只答数字。", "5", False, "followup"),
+        Probe("fu-07", ("我把银河系模型放在书桌。",),
+              "帮我判断银河系是不是星系，只答是或否。", "是", False, "followup"),
+        Probe("fu-08", ("我的算盘有九档。",),
+              "请帮我算一下七加五，只答数字。", "12", False, "followup"),
+    )
 
 
 if __name__ == "__main__":
@@ -121,7 +152,19 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--tool", type=Path, required=True)
-    parser.add_argument("--inject", type=Path, required=True)
+    parser.add_argument("--inject", type=Path)
+    parser.add_argument("--assist", action="store_true")
+    parser.add_argument("--followup", action="store_true")
+    parser.add_argument("--hint", action="store_true")
     args = parser.parse_args()
-    print(json.dumps([receipt(mode, map(json.loads, path.read_text(encoding="utf8").splitlines()))
-                      for mode, path in vars(args).items()], indent=2))
+    if args.hint and (args.inject or args.assist):
+        parser.error("--hint is a separate tool-only run")
+    if not args.hint and not args.inject:
+        parser.error("provide both --tool and --inject")
+    reports = []
+    for mode, path in (("tool", args.tool), ("inject", args.inject)):
+        if path:
+            rows = map(json.loads, path.read_text(encoding="utf8").splitlines())
+            reports.append(receipt(mode, rows, assisted=args.assist,
+                                   second=args.followup, hint=args.hint))
+    print(json.dumps(reports, indent=2))

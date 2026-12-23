@@ -40,7 +40,7 @@ M1 与受控演示已交付。M2 重开后，数据架构见 G1，发行音色�
 | MEM-15 | — | done | MEM-09 | [交付、冲突与预算](../tests/test_postprocess.py) |
 | MEM-16 | — | done | MEM-10 至 MEM-15 | [交叉评测与历史回放](../memory_lab/results/retrieval-20261222.json) |
 
-[生产 Recall 接入方案](spec/conditioning.md#生产-recall-接入方案)待评审。先解决主动漏调与长问句关键词失配，再用新留出题复验。
+[生产 Recall 接入方案](spec/conditioning.md#生产-recall-接入方案)待评审。[隔离预取与提示对照](../memory_lab/results/assist-20261223.json)完成。上线前仍需验证多角色授权、长历史误召回、模型输出格式与真实延迟。
 
 ## G 线（数据架构 · M2 重开）
 

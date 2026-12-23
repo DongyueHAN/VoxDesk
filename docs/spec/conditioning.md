@@ -90,6 +90,8 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 
 用 `python -m memory_lab.holdout --tool TOOL/results.jsonl --inject INJECT/results.jsonl` 复核。按模型收到的 recall 工具返回及非空注入判断通路，工具轮数包含其他工具。短答按冻结规则评分，旧题与查询意向标记另行复读。已用于诊断的题转为回归题，不能再次作为独立选型依据。
 
+第二组对照在运行器和评分命令同时加 `--followup`。另加 `--hint` 只测 tool 的检索提示，另加 `--assist` 则在两路测试宿主预取。各组分别运行，禁止混合计分。预取只可使用已隔离的单一授权语料，模型是否主动调用、上下文是否含原文、回答是否准确、格式是否合规分别核验。见[分组记录](../../memory_lab/results/assist-20261223.json)。
+
 ## 记忆检索架构标准
 
 按[检索流水线的职责划分](https://www.joyehuang.me/notes/0426-rag-retrieval-details-and-pipeline-design)评审设计。标准约束阶段接口与验收，允许实验替换、合并或跳过阶段，须注明实际执行路径。写入、晋升、撤回及存储沿用既有 ADR。向量方案限离线对照，生产启用另行决策。

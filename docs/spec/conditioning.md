@@ -51,7 +51,7 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 
 ## G1 数据契约草案
 
-依据 [ADR-0003](../adr/0003-event-log-beside-legacy-json.md)、[ADR-0007](../adr/0007-borrow-openviking-paradigm-single-file.md) 和 [ADR-0008](../adr/0008-data-carrier-single-file-typed-projections.md)。以下接口供后端实现和组员评审，本次不迁移生产数据。
+依据 [ADR-0003](../adr/0003-event-log-beside-legacy-json.md)、[ADR-0007](../adr/0007-borrow-openviking-paradigm-single-file.md) 和 [ADR-0008](../adr/0008-data-carrier-single-file-typed-projections.md)。[Memory](../../g1.py) 由可信宿主构造，未授权时不得实例化。禁止向模型开放原始事件库、执行器身份和资产授权配置。不迁移旧消息。
 
 ### 写入与回放
 
@@ -59,7 +59,7 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 
 | 命令 | 事件及约束 |
 |---|---|
-| close_session(conversation_id, last_message_id) | 按会话与末消息去重。只在边界对该截止点以前可见的消息抽取事实。记录抽取器版本、原文事件与字符区间。无法定位的候选不写入事实。 |
+| record_message / close_session(conversation_id, last_message_id) | session.message 与旧 timeline 隔离，按会话与末消息去重。只在边界对该截止点以前可见的消息抽取事实。记录抽取器版本、原文事件与字符区间。无法定位的候选不写入事实。 |
 | record_fact / correct_fact / forget_fact | fact.recorded、fact.corrected、fact.forgotten。事实性偏好可纠错，行为命令交候选确认。用户更正优先于重复抽取，删除保留撤回事件，禁止旧来源重新晋升。 |
 | record_attempt(task_id, revision, receipts) | task.snapshot。只收可信执行器回执，验证与执行分别引用独立调用及结果。重试不得继承上次验证。见[执行证据对照](../../memory_lab/execution.py)。 |
 | register_asset / withdraw_asset | asset.registered、asset.withdrawn。验证根目录、解析后路径、权限和内容摘要。登记授权依据，不写 BLOB，未获发行权的素材不得打包。 |
@@ -75,7 +75,7 @@ Persona（按 mode 选卡）   Policy（有序清单）   Skill（索引常驻�
 | knowledge、knowledge_source、knowledge_fts | kind 限画像、事实性偏好、实体、事件。保存 subject、predicate、value、valid_from、valid_to、状态。来源表以知识事件和原文事件及半开字符区间关联。list_facts / get_fact / search_facts 支持分页和证据回查。 |
 | assets、characters | root_kind、relative_path、sha256、media_type、授权状态，以及 persona_version、portrait_id、voice_id。get_character / resolve_asset 读取时复核文件与授权，缺失或摘要变化显式报告。 |
 
-按事件 ID 顺序重建，事件发生时间决定历史查询范围。回放已记录的抽取结果，不重跑模型。用临时投影校验行数、引用和全文命中，再事务替换，异常回滚。资产只重建清单。撤回立即阻止检索、缓存与原文回查，逻辑撤回不承诺擦除原始事件。验收覆盖重复写、过期、旧版本竞争、跨域访问、重建前后等价、缺失文件与中途失败。
+按事件 ID 顺序重建，事件发生时间决定历史查询范围。回放已记录的抽取结果，不重跑模型。Memory.rebuild 在同一写事务中重建 G1 投影，校验行数、引用和全文命中后提交，异常回滚。资产只重建清单。撤回立即阻止检索、缓存与原文回查，逻辑撤回不承诺擦除原始事件。验收覆盖重复写、过期、旧版本竞争、跨域访问、重建前后等价、缺失文件与中途失败。
 
 ## 生产 Recall 接入方案
 

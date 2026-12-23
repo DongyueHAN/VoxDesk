@@ -25,6 +25,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -263,6 +264,17 @@ class EventStore:
         return self._target()
 
     # ------------------------------------------------------------------ 写侧
+
+    @contextmanager
+    def transaction(self, *, write=False):
+        """给同库投影一个一致快照。写入先取得写锁再检查前序版本。"""
+        with self._lock:
+            conn = self._connect()
+            if conn.in_transaction:
+                raise RuntimeError("nested event transaction")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
 
     def append_event(
         self,

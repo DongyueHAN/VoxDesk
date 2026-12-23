@@ -9,10 +9,11 @@ from recall import extract_keyword
 
 
 class RecallGateway:
-    def __init__(self, memory, *, mode, as_of=None):
+    def __init__(self, memory, *, mode, as_of=None, since=None):
         self._memory = memory
         self._mode = mode
         self._as_of = as_of
+        self._since = since
 
     def query(self, text, *, request_id, since=None, until=None):
         query = str(text or "").strip()
@@ -20,7 +21,20 @@ class RecallGateway:
             return {"query": query, "keyword": "", "since": None,
                     "until": None, "hits": [], "truncated": False, "status": "off"}
         keyword = extract_keyword(query)
+        host_until = self._as_of.date().isoformat() if self._as_of is not None else None
+        lowers = [bound for bound in (self._since, since) if bound]
+        uppers = [bound for bound in (host_until, until) if bound]
+        effective_since = max(lowers) if lowers else None
+        effective_until = min(uppers) if uppers else None
         rows = (self._memory.search_facts(keyword, as_of=self._as_of) if keyword
                 else self._memory.list_facts(as_of=self._as_of))
-        return {"query": query, "keyword": keyword, "since": None, "until": None,
-                "hits": [dict(row) for row in rows], "truncated": False, "status": "ok"}
+        hits = []
+        for row in rows:
+            day = row["valid_from"][:10]
+            if effective_since and day < effective_since:
+                continue
+            if effective_until and day > effective_until:
+                continue
+            hits.append(dict(row))
+        return {"query": query, "keyword": keyword, "since": effective_since,
+                "until": effective_until, "hits": hits, "truncated": False, "status": "ok"}

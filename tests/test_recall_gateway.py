@@ -65,3 +65,25 @@ def test_host_fixed_as_of_hides_facts_recorded_later():
         assert gateway.query("汤圆", request_id="r1")["hits"] == []
         result = gateway.query("上海市", request_id="r2")
         assert [hit["value"] for hit in result["hits"]] == ["上海市"]
+
+
+def test_model_can_only_narrow_the_host_window():
+    base = datetime(2026, 12, 20, tzinfo=TZ)
+    with EventStore(":memory:") as store:
+        host = Host("u", "work", "a")
+        Memory(store, host, clock=lambda: base).record_fact(
+            "profile", "我", "居住地", "上海市", request_id="1")
+        Memory(store, host, clock=lambda: base + timedelta(days=2)).record_fact(
+            "entity", "猫", "名字", "汤圆", request_id="2")
+        writer = Memory(store, host, clock=lambda: base + timedelta(days=5))
+        writer.record_fact("entity", "猫", "昵称", "雪球", request_id="3")
+        gateway = RecallGateway(writer, mode="tool",
+                                as_of=base + timedelta(days=3), since="2026-12-21")
+        widened = gateway.query("猫", request_id="r1",
+                                since="2026-12-01", until="2026-12-30")
+        assert [hit["value"] for hit in widened["hits"]] == ["汤圆"]
+        assert (widened["since"], widened["until"]) == ("2026-12-21", "2026-12-23")
+        assert gateway.query("上海市", request_id="r2", since="2026-12-01")["hits"] == []
+        narrowed = gateway.query("猫", request_id="r3",
+                                 since="2026-12-22", until="2026-12-22")
+        assert [hit["value"] for hit in narrowed["hits"]] == ["汤圆"]

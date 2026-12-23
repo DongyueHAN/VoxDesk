@@ -229,15 +229,16 @@ class VoiceAppRegenerateTests(RegenerateCase):
         self.regenerate()
         after = self.events.stats()["events"]
         self.assertEqual(after, before + 1)  # 只追加一条新 assistant message 事件
-        message_events = self.events.list_events("message")
-        payload = message_events[-1]["payload"]
+        message_events = self.events.list_events("session.message")
+        payload = message_events[-1]["payload"]["data"]
         self.assertEqual(payload["role"], "assistant")
         self.assertEqual(payload["text"], "默认回答")
         self.assertEqual(payload["replaced_index"], 3)
         self.assertEqual(payload["replaces_response"], "resp-old")
-        # 旧回答事件仍在（只追加原则）；recall 可能同时命中旧/新文本（已知限制）。
-        texts = [event["payload"].get("text") for event in message_events]
-        self.assertIn("1. 旧回答\n2. 旧回答", texts)
+        # 旧回答仍保留在旧事件流中；G1 投影也保留新旧两条，只追加不修改。
+        legacy = [e["payload"].get("text") for e in self.events.list_events("message")]
+        self.assertIn("1. 旧回答\n2. 旧回答", legacy)
+        texts = [event["payload"]["data"].get("text") for event in message_events]
         self.assertIn("默认回答", texts)
 
     def test_response_carries_regenerate_markers_additively(self) -> None:

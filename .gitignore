@@ -61,3 +61,14 @@ recordings/
 
 # ---- Agent 工作脚手架（local issue tracker / spec / tickets，不入库）----
 .scratch/
+# 本地开发笔记与测试草稿
+/docs/scripts/
+
+# Windows DSH 本机构建与运行资源
+/platforms/windows/native/target/
+/platforms/windows/arch/plugin/node_modules/
+/platforms/windows/arch/plugin/lib/client.js
+/platforms/windows/arch/plugin/voice/native/
+/platforms/windows/arch/plugin/voice/studio/
+/platforms/windows/arch/plugin/voice/asr/
+/platforms/windows/arch/plugin/voice/kws-wenetspeech/

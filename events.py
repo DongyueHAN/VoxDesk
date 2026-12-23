@@ -25,6 +25,7 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -264,6 +265,17 @@ class EventStore:
 
     # ------------------------------------------------------------------ 写侧
 
+    @contextmanager
+    def transaction(self, *, write=False):
+        """给同库投影一个一致快照。写入先取得写锁再检查前序版本。"""
+        with self._lock:
+            conn = self._connect()
+            if conn.in_transaction:
+                raise RuntimeError("nested event transaction")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
+
     def append_event(
         self,
         type: str,
@@ -404,6 +416,24 @@ class EventStore:
                     "used": False,
                 }
             )
+        try:
+            g1_rows = conn.execute(
+                "SELECT event_id,role,text,at FROM session_message WHERE conversation_id=?",
+                (chat_id,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            g1_rows = ()
+        known_ids = {item["id"] for item in candidates}
+        for row in g1_rows:
+            if int(row["event_id"]) in known_ids:
+                continue
+            candidates.append({
+                "id": int(row["event_id"]),
+                "role": str(row["role"] or ""),
+                "text": str(row["text"] or ""),
+                "occurred_at": str(row["at"] or ""),
+                "used": False,
+            })
         return keys, candidates
 
     def migrate_legacy_store(

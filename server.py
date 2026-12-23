@@ -32,6 +32,7 @@ import signals  # noqa: E402
 import timbre  # noqa: E402
 import voice_app  # noqa: E402  （import 时装好 tts/audio 的 sys.path）
 from llm import DeepSeekError, active_template, load_env  # noqa: E402
+from g1 import Memory, local_host  # noqa: E402
 from providers import (  # noqa: E402
     DeepSeekLLM,
     LLMError,
@@ -39,7 +40,9 @@ from providers import (  # noqa: E402
     SherpaASR,
     build_byok_llm,
 )
-from recall import RecallToolExecutor, recall_mode  # noqa: E402
+from recall import (INJECT_CHARS, RECALL_CONTENT_CHARS, RecallToolExecutor,
+                    recall_mode)  # noqa: E402
+from recall_gateway import RecallGateway  # noqa: E402
 from skills import SkillStore, SkillsToolExecutor  # noqa: E402
 from store import StoreError  # noqa: E402
 from auto_turn import TurnError, TurnManager  # noqa: E402
@@ -189,16 +192,30 @@ def app(
                 f"[events] 遗留会话迁移失败（不阻塞启动）：{type(exc).__name__}: {exc}",
                 flush=True,
             )
+        memory = Memory(event_store, local_host())
+        try:
+            imported = memory.import_legacy_messages()
+            if imported:
+                print(f"[g1] 旧消息回填：{imported} 条", flush=True)
+        except Exception as exc:  # noqa: BLE001 - G1 migration is additive; old data remains
+            print(
+                f"[g1] 旧消息回填失败（不阻塞启动）：{type(exc).__name__}: {exc}",
+                flush=True,
+            )
         if config is None:
             config = load_config(paths.TTS_CONFIG)
         engine = _build_tts_engine(config)
         asr = SherpaASR(paths.ASR_MODEL_DIR)
         llm = DeepSeekLLM()
         mode = recall_mode()
+        gateway = RecallGateway(
+            memory, mode=mode,
+            budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS,
+        )
         skill_store = SkillStore()  # A7：索引常驻 + read_skill 按需取正文
         tools = SearchTools()
         if mode == "tool":
-            tools = RecallToolExecutor(tools, event_store)  # 与 A1 事件库同一实例
+            tools = RecallToolExecutor(tools, gateway=gateway)
         # 顺序：search（+ recall）→ skill；read_skill 始终挂（与 recall 开关无关）。
         tools = SkillsToolExecutor(tools, skill_store)
         promotion = promote.PromotionStore(event_store.db_path)  # 与事件库同一 SQLite 文件
@@ -209,7 +226,8 @@ def app(
         APP = voice_app.VoiceApp(
             tts_engine=engine, asr_provider=asr, llm_provider=llm, tools=tools,
             turn_manager=turns, event_store=event_store, tts_service=supervisor,
-            recall_mode=mode, promotion=promotion, skills=skill_store,
+            memory=memory, recall_mode=mode, recall_gateway=gateway,
+            promotion=promotion, skills=skill_store,
             byok_llm_factory=build_byok_llm,
         )
     return APP
@@ -413,6 +431,7 @@ def archive_boundary_promote(application: voice_app.VoiceApp, conversation_id: s
     从已归档会话读取（Persona 修订落到对应 Persona 卡，Policy 全局）。
     返回晋升结果（changed 时打印一行日志），任何异常都不抛给 HTTP 层。
     """
+    application._close_g1_boundary(conversation_id)  # noqa: SLF001 - side path, never raises
     try:
         mode = "general"
         try:

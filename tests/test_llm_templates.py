@@ -1,17 +1,6 @@
 """C1 模板注册与密钥解析：五厂商模板 + 双协议族假厂商。
 
-测试面（ADR-0012 内部 seam）：
-- `llm_templates` 是**纯数据表**：五条严格照 `docs/spec/llm-providers.md` 的
-  模板列（协议族 / 默认端点 / key 环境变量 / 缓存命中原始字段 + 默认模型），
-  当前选择走 `VOXDESK_LLM_TEMPLATE`（默认 deepseek）；
-- `llm.build_transport()` 按模板构造单轮 transport：OpenAI 兼容族共用
-  `OpenAIChat`，claude 走独立 `llm_claude.ClaudeChat`；
-- 假厂商 = 本地 stdlib `http.server`（端口 0），记录请求路径/头/JSON body，
-  五个模板各跑一轮对话并断言请求形状与响应解析；
-- **DeepSeek 默认路径逐字不变**作为回归基线：payload（含 `thinking: disabled`
-  的键序与字节）、错误文案、`ChatReply` 字段；
-- 缺 key 的错误可读，且组合根构造/health 不报错、首次 complete 才失败。
-
+固定厂商配置与请求形状，保留 DeepSeek 字节级兼容性和缺密钥时的降级行为。
 不接真厂商、不发外网请求（假 server 只绑 127.0.0.1:0）。
 
 跑法（仓库根）：
@@ -43,7 +32,7 @@ from llm import ChatReply, DeepSeekChat, DeepSeekError  # noqa: E402
 
 NO_ENV_FILES = [ROOT / "tests" / "_no_such_env_file.env"]
 
-# spec 表五列（docs/spec/llm-providers.md）+ 本票面的默认模型。
+# 独立于运行时注册表的兼容性基线。
 SPEC_ROWS = {
     "openai": (
         "openai",
@@ -79,7 +68,7 @@ SPEC_ROWS = {
 
 
 class TemplateRegistryTests(unittest.TestCase):
-    """模板 = 数据：五条严格照 spec 表，选择走配置，未知名字明确报错。"""
+    """验证配置选择和未知模板报错。"""
 
     def test_five_templates_registered_in_spec_order(self) -> None:
         self.assertEqual(

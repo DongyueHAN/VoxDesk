@@ -1,6 +1,8 @@
-"""Recall（A6）：从 A1 事件投影里检索历史对话，可做成工具或每轮注入。
+"""Legacy lexical Recall kernels kept for offline experiments and compatibility.
 
-`recall(query, *, store, since=None, until=None)` 是读侧唯一入口：
+The running app uses the host-bound G1 ``RecallGateway`` instead. The low-level
+`recall(query, *, store, since=None, until=None)` remains the reference lexical
+implementation for `memory_lab` and formatting tests:
 
 - 从 `EventStore.search_messages`（A1 的 message 投影，含迁移旧消息）检索，
   中文关键词走 FTS trigram / LIKE，时间范围走 `event_date`；
@@ -26,6 +28,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import re
 from calendar import monthrange
@@ -39,6 +43,25 @@ TZ = timezone(timedelta(hours=8))
 
 RECALL_MODE_ENV = "VOXDESK_RECALL_MODE"
 """每轮回忆的开关：`tool`（默认）/ `inject` / `off`，见模块 docstring。"""
+
+_REQUEST_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "voxdesk_recall_request_id", default=None
+)
+
+
+def current_recall_request_id() -> str | None:
+    """本请求的脱敏回忆请求 ID；不在请求上下文内时为 None。"""
+    return _REQUEST_ID.get()
+
+
+@contextlib.contextmanager
+def recall_request_context(request_id: str):
+    """一次请求生命周期内绑定回忆请求 ID，注入与工具调用共用（MEM-19）。"""
+    token = _REQUEST_ID.set(request_id)
+    try:
+        yield
+    finally:
+        _REQUEST_ID.reset(token)
 
 RECALL_MODES = ("tool", "inject", "off")
 DEFAULT_RECALL_MODE = "tool"
@@ -229,6 +252,18 @@ def _keyword_variant(keyword: str) -> str | None:
     return None
 
 
+def excerpt_span(body: str, keyword: str) -> tuple[int, int]:
+    """Offsets in stripped message text. Time-only queries keep the prefix."""
+    size = HIT_TEXT_CHARS
+    start = 0
+    if len(body) > size and keyword:
+        match = re.search(re.escape(keyword), body, re.IGNORECASE)
+        if match:
+            before = max(0, (size - len(keyword)) // 3)
+            start = min(len(body) - size, max(0, match.start() - before))
+    return start, min(len(body), start + size)
+
+
 def recall(
     query: str,
     *,
@@ -270,7 +305,8 @@ def recall(
     for row in reversed(rows):  # search_messages 升序返回；回忆要最近优先
         body = str(row.get("text") or "").strip()
         if len(body) > HIT_TEXT_CHARS:
-            body = body[:HIT_TEXT_CHARS]
+            start, end = excerpt_span(body, keyword)
+            body = body[start:end]
             truncated = True
         cost = len(body) + 48
         if used + cost > max_chars:
@@ -321,10 +357,12 @@ def format_hits(result: dict) -> str:
 
 
 def format_injection(result: dict, *, max_chars: int = INJECT_CHARS) -> str:
-    """把 recall 结果整理成每轮注入的 system 内容；无命中返回空串（不插）。"""
+    return injection_preview(result, max_chars=max_chars)[0]
+
+
+def injection_preview(result: dict, *, max_chars: int = INJECT_CHARS) -> tuple[str, int]:
+    """最终注入文本及按顺序实际装入的命中条数。"""
     hits = result.get("hits") or []
-    if not hits:
-        return ""
     lines = [INJECT_HEADER]
     used = len(INJECT_HEADER)
     for hit in hits:
@@ -334,9 +372,7 @@ def format_injection(result: dict, *, max_chars: int = INJECT_CHARS) -> str:
             break
         lines.append(line)
         used += len(line) + 1
-    if len(lines) == 1:
-        return ""
-    return "\n".join(lines)
+    return ("\n".join(lines) if len(lines) > 1 else ""), len(lines) - 1
 
 
 def recall_mode(value: str | None = None) -> str:
@@ -354,18 +390,17 @@ def recall_mode(value: str | None = None) -> str:
 
 
 class RecallToolExecutor:
-    """在既有 `ToolExecutor` 上组合出 `recall` 工具（组合模式，不继承）。
+    """Expose the host-bound G1 recall as a tool beside an existing executor.
 
-    `schemas` = 内层工具 schema 列表 + `prompts.RECALL_TOOL`（不原地改内层
-    列表）；`execute("recall", ...)` 自己查 A1 事件投影，其余工具原样委托
-    内层。按 `ToolExecutor` 契约，失败回填 content 不抛穿（recall 失败单独
-    成「回忆检索失败」文本，内层异常成「工具执行异常」文本）。工具结果是
-    **事实数据**（role=tool 消息），不是指令。
+    The extra positional ``store`` argument is accepted only for source
+    compatibility; it is unused. Constructing without a gateway is an error.
     """
 
-    def __init__(self, inner, store) -> None:
+    def __init__(self, inner, store=None, *, gateway=None) -> None:
+        if gateway is None:
+            raise ValueError("G1 RecallGateway is required")
         self._inner = inner
-        self._store = store
+        self._gateway = gateway
 
     @property
     def inner(self):
@@ -373,9 +408,8 @@ class RecallToolExecutor:
         return self._inner
 
     @property
-    def store(self):
-        """Recall 读取的事件库（与组合根注入 VoiceApp 的 A1 实例共用）。"""
-        return self._store
+    def gateway(self):
+        return self._gateway
 
     @property
     def schemas(self) -> list[dict]:
@@ -395,12 +429,13 @@ class RecallToolExecutor:
             query = str(args.get("query") or "").strip()
             if not query:
                 return "recall 需要 query 参数：要回忆的内容或用户原话。", []
-            result = recall(
-                query,
-                store=self._store,
+            import uuid
+
+            result = self._gateway.query(
+                query, request_id=current_recall_request_id() or uuid.uuid4().hex,
                 since=args.get("since") or None,
                 until=args.get("until") or None,
             )
-            return format_hits(result), []
+            return self._gateway.deliver(result), []
         except Exception as exc:  # noqa: BLE001 - ToolExecutor 契约：异常回填 content
             return failure_content("回忆检索失败", exc), []

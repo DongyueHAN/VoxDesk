@@ -1,0 +1,260 @@
+const purpleWorkGroupDefs=Object.freeze([
+  {name:'completed',label:'已完成',empty:'暂无今天已核实的完成事项'},
+  {name:'running',label:'进行中',empty:'暂无可见的运行中会话'},
+  {name:'waiting',label:'等我处理',empty:'暂无可见的待处理会话'}
+]);
+const purpleWorkStateLabels=Object.freeze({completed:'已完成',running:'进行中',waiting:'等我处理',unknown:'待核实'});
+const purpleEmptyWork=Object.freeze({phase:'loading',scope:'personal-visible',day:null,zone:null,
+  sessions:Object.freeze([]),report:Object.freeze({completed:Object.freeze([]),running:Object.freeze([]),waiting:Object.freeze([])})});
+const purpleReadNoWork=()=>purpleEmptyWork;
+const purpleSubscribeNoWork=()=>()=>{};
+function purpleWorkNorm(title){
+  return title.normalize('NFKC').toLowerCase().replace(/[\s\p{Cc}\p{Cf}]/gu,'');
+}
+function purpleWorkReady(snapshot){
+  return snapshot?.scope==='personal-visible'&&['ready','partial'].includes(snapshot.phase);
+}
+function findPurpleWorkRow(snapshot,ref){
+  if(!purpleWorkReady(snapshot)||!ref)return null;
+  const hits=snapshot.sessions.filter(row=>row.sessionId===ref.sessionId&&row.key===ref.key);
+  return hits.length===1?hits[0]:null;
+}
+function createPurpleWorkCommands(channel){
+  const result=(kind,headline,rows=[])=>({kind,headline,rows});
+  return function execute(text){
+    const intent=parsePurpleWorkCommand(text);
+    if(!intent)return null;
+    if(intent.kind==='blocked'){
+      const reason=intent.localNotice||{
+        date:'目前只支持今日日报，按本机时区计算。',
+        scope:'小紫只能整理你有权访问的 DSH 会话，不能查询团队或他人的工作日报。',
+        action:'这里可以在本机查看日报和进度。打开原会话、授权、处理或分享请由你操作。',
+        title:'要查哪个会话？请说出会话标题，例如「查『构建验收』的进度」。',
+        clarify:'你想查待办、今日日报，还是哪个会话的进度？',
+        unsupported:'可以问「今天做了什么」「哪些会话还在跑」或「会话名做到哪了」。'
+      }[intent.reason];
+      return result('blocked',reason||'暂不支持这个工作查询。');
+    }
+    try{
+      const now=channel.readWork();
+      if(!purpleWorkReady(now))return result('error','暂时无法核实工作状态，请稍后再查。');
+      if(intent.kind==='report')return {...result('report','今日日报'),report:now.report,day:now.day,zone:now.zone};
+      if(intent.kind==='overview'){
+        const unfinished=intent.filter==='unfinished';
+        const active=unfinished?[...now.report.waiting,...now.report.running]:now.report.running;
+        return result('overview',active.length?(unfinished?'当前进行中或等你处理的会话':'当前进行中的会话'):now.phase==='partial'?
+          '还没有核实到正在运行的会话。':'没有可见的会话正在运行。',active);
+      }
+      const norm=purpleWorkNorm(intent.title);
+      if(!norm)return result('blocked','请用会话标题查询进度。');
+      const found=now.sessions.filter(row=>{
+        const title=purpleWorkNorm(row.title);
+        return intent.exact?title===norm:title.includes(norm);
+      });
+      if(!found.length)return result('error',now.phase==='partial'?'暂时无法核实匹配的会话，请稍后再查。':
+        '没有找到你可访问、且标题匹配的会话。请核对标题。');
+      if(found.length>1)return result('choose','找到多个匹配会话。请选一条查看进度。',found);
+      return result('progress','会话进度',found);
+    }catch{return result('error','暂时无法核实工作状态，请稍后再查。')}
+  }
+}
+const purpleWorkCSS=String.raw`
+.vp70-work-tabs{flex:none;display:flex;gap:4px;align-items:center;padding:5px clamp(14px,3vw,28px);border-bottom:.5px solid var(--dsw-alias-border-l3,GrayText);}
+.vp70-work-tabs button[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover,#8882);color:var(--dsw-alias-label-primary,CanvasText);font-weight:650}
+.vp70-report,.vp70-local-work{overflow-wrap:anywhere;min-width:0}
+.vp70-local-work{padding:12px 0 6px}
+.vp70-report .vp70-report-today{margin-bottom:4px}
+.vp70-report .vp70-report-meta,.vp70-local-work .vp70-sub{font-size:12px;color:var(--dsw-alias-label-secondary,GrayText);line-height:1.65;margin:0 0 12px}
+.vp70-report .vp70-report-group{margin:20px 0}
+.vp70-report .vp70-report-group h3{font-size:14px;margin:0 0 8px;line-height:1.5}
+.vp70-report .vp70-report-empty{font-size:13px;color:var(--dsw-alias-label-secondary,GrayText);margin:0}
+.vp70-report ul,.vp70-local-work ul{list-style:none;margin:0;padding:0;border:.5px solid var(--dsw-alias-border-l3,GrayText);border-radius:var(--dsw-radius-md,10px);overflow:hidden}
+.vp70-report-row+li{border-top:.5px solid var(--dsw-alias-border-l3,GrayText)}
+.vp70-report-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;padding:9px 11px;min-width:0}
+.vp70-row-copy{flex:1 1 150px;min-width:0}
+.vp70-row-copy strong{font-weight:600;line-height:1.6}
+.vp70-report-carry{font-size:11px;line-height:1.6;margin-inline:6px;padding:0 6px;border-radius:100px;color:var(--dsw-alias-label-secondary,GrayText);background:var(--dsw-alias-interactive-bg-hover,#8882);white-space:nowrap}
+.vp70-row-state{display:block;color:var(--dsw-alias-label-secondary,GrayText);font-size:12px;line-height:1.5}
+.vp70-local-work .vp70-progress-detail{padding:11px 13px;border:.5px solid var(--dsw-alias-border-l3,GrayText);border-radius:10px}
+.vp70-progress-detail dt{margin-block-start:6px;font-size:12px;color:var(--dsw-alias-label-secondary,GrayText)}
+.vp70-progress-detail dd{margin:0}
+.vp70-report-row button,.vp70-progress-detail button{margin-inline-start:auto;flex:none;}
+.vp70-work-prompt{margin-top:16px}
+`;
+function createPurpleWorkView(React,Button,channel){
+  const {createElement:h,useSyncExternalStore}=React;
+  function useWorkSnapshot(){
+    const sub=channel.subscribeWork??purpleSubscribeNoWork;
+    const snap=channel.getWorkSnapshot??purpleReadNoWork;
+    return useSyncExternalStore(sub,snap,snap);
+  }
+  function clock(timestamp,zone){
+    if(!Number.isFinite(timestamp)||timestamp<=0||!zone)return '';
+    try{return new Intl.DateTimeFormat('zh-CN',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(timestamp)}
+    catch{return ''}
+  }
+  function label(row){
+    return row.uncertain?'状态待核实':purpleWorkStateLabels[row.state]??'状态待核实';
+  }
+  function detailsText(row,date){
+    return [label(row),row.latest&&!row.uncertain&&row.latest!==label(row)?purplePendingTitle(row.latest):'',
+      date,row.needs&&!row.uncertain&&row.needs!==row.latest?purplePendingTitle(row.needs):''].filter(Boolean).join(' · ');
+  }
+  function open(event,row,onError){
+    if(event.nativeEvent?.isTrusted!==true)return;
+    let ok=false;
+    try{ok=channel.openWorkVerified(row)===true}catch{}
+    if(!ok)onError('这个会话已变化、无权访问或暂时打不开。请重新查询。');
+  }
+  function rowsList(rows,{zone,onError,onPick}={}){
+    return h('ul',{},rows.map(row=>{
+      const title=purplePendingTitle(row.title);
+      const time=clock(row.state==='waiting'?row.waitSince:row.latestAt,zone);
+      return h('li',{key:row.sessionId,className:'vp70-report-row'},
+        h('div',{className:'vp70-row-copy'},h('strong',{},title),
+          row.state==='waiting'&&row.legacy&&h('span',{className:'vp70-report-carry'},'遗留'),
+          h('span',{className:'vp70-row-state'},detailsText(row,row.state==='waiting'&&row.legacy?'':time))),
+        h(Button,{type:'button',size:'sm',
+          'aria-label':(onPick?'查看会话进度：':'打开原会话：')+title,
+          onClick:ev=>onPick?onPick(ev,row):open(ev,row,onError)},onPick?'查看进度':'打开原会话'));
+    }));
+  }
+  function report(snapshot,onError){
+    const {phase,day,zone,report}=snapshot,ready=purpleWorkReady(snapshot);
+    return h('div',{className:'vp70-report','aria-label':'今日日报'},
+      h('h2',{className:'vp70-report-today'},'今日日报'),
+      h('p',{className:'vp70-report-meta'},
+        [day,zone&&'本机时区 '+zone].filter(Boolean).join(' · ')||'按本机时区统计'),
+      h('p',{className:'vp70-report-meta'},'只统计你有权访问的 DSH 会话，不包含其他来源，也不代表整个团队。'),
+      phase==='loading'?h('p',{className:'vp68-unverified',role:'status'},'正在核实 DSH 会话…'):
+        !ready?h('p',{className:'vp68-unverified',role:'status'},'暂时无法核实日报，请稍后再看。'):
+          phase==='partial'?h('p',{className:'vp68-unverified',role:'status'},'部分会话状态待核实。以下只展示当前可见记录。'):null,
+      ready&&purpleWorkGroupDefs.map(({name,label:group,empty})=>{
+        const rows=report[name];
+        return h('section',{key:name,className:'vp70-report-group','data-vp-work-state':name,'aria-label':group},
+          h('h3',{},group,rows.length?h('span',{className:'vp68-total'},String(rows.length)):null),
+          rows.length?rowsList(rows,{zone,onError}):
+            h('p',{className:'vp70-report-empty'},phase==='partial'?'暂未核实到此类会话':empty));
+      }),
+      ready&&h('p',{className:'vp70-report-meta vp70-work-prompt'},
+        '完成项只统计小紫运行期间核实到的明确完成事件。进行中和待处理按当前状态显示，跨日且仍在等待的标为「遗留」。'));
+  }
+  function WorkReport({onError}){
+    return report(useWorkSnapshot(),onError);
+  }
+  function WorkResult({view,onError,onPick}){
+    const snapshot=useWorkSnapshot(),ready=purpleWorkReady(snapshot);
+    const showRows=ready?view.rows.map(ref=>findPurpleWorkRow(snapshot,ref)).filter(Boolean):[];
+    const row=view.kind==='progress'?showRows[0]:null;
+    const heading=!ready&&['progress','choose','overview'].includes(view.kind)?'暂时无法核实工作状态，请稍后再查。':
+      !showRows.length&&view.rows.length?'原结果已变化或不可见。请重新查询。':view.headline;
+    return h('aside',{className:'vp70-local-work','aria-label':'本机工作查询结果'},
+      h('p',{className:'vp70-sub'},'工作查询 · 仅本机，不写入对话历史'),
+      view.kind==='report'?report(snapshot,onError):
+        h('div',{},
+          h('p',{role:'status'},heading),
+          row?h('div',{className:'vp70-progress-detail'},
+            h('strong',{},purplePendingTitle(row.title)),
+            h('dl',{},
+              h('dt',{},'状态'),h('dd',{},label(row)),
+              h('dt',{},'最新可核实结果'),h('dd',{},row.latest?purplePendingTitle(row.latest):'暂无可核实结果'),
+              h('dt',{},'需不需要你介入'),h('dd',{},row.uncertain||row.state==='unknown'?'待核实':
+                row.needs?purplePendingTitle(row.needs):'没有明确待你操作的事项')),
+            h(Button,{type:'button',size:'sm',onClick:event=>open(event,row,onError)},'打开原会话')):
+            showRows.length?rowsList(showRows,{zone:snapshot.zone,onError,onPick:view.kind==='choose'?onPick:null}):null));
+  }
+  return {WorkReport,WorkResult};
+}
+const purpleWorkbenchCSS=String.raw`
+.vp68-work{container-type:inline-size;min-height:0;height:100%;display:flex;flex-direction:column;color:var(--dsw-alias-label-primary,CanvasText);background:var(--dsw-alias-bg-base,Canvas);}
+.vp68-head{flex:none;min-height:52px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px clamp(14px,3vw,28px);border-bottom:.5px solid var(--dsw-alias-border-l3,GrayText);}
+.vp68-head h1{font-size:15px;line-height:22px;font-weight:650;margin:0;text-wrap:balance}
+.vp68-scroll{overflow:auto;min-height:0;overscroll-behavior:contain;}
+.vp68-body{width:min(700px,100%);margin:0 auto;padding:clamp(18px,3vw,36px) clamp(14px,3vw,26px) 42px;box-sizing:border-box}
+@container (width>=780px){.vp68-body{width:min(700px,calc(100% - 310px));margin-left:clamp(42px,9cqi,94px)}}
+.vp68-body h2{font-size:17px;line-height:24px;display:flex;align-items:center;gap:8px;margin:0 0 13px;font-weight:650}
+.vp68-total{border-radius:100px;padding:0 7px;color:var(--dsw-alias-label-secondary,GrayText);font-size:11px;line-height:18px;background:var(--dsw-alias-interactive-bg-hover,#8882)}
+.vp68-guide,.vp68-unverified{margin:0 0 14px;font-size:12px;color:var(--dsw-alias-label-secondary,GrayText);line-height:1.5}
+.vp68-unverified{padding:8px 10px;border-radius:var(--dsw-radius-sm,7px);background:var(--dsw-alias-interactive-bg-hover,#8882)}
+.vp68-items{list-style:none;margin:0;padding:0;border:.5px solid var(--dsw-alias-border-l3,GrayText);border-radius:var(--dsw-radius-md,10px);overflow:hidden;}
+.vp68-items li+li{border-top:.5px solid var(--dsw-alias-border-l3,GrayText)}
+.vp68-work .vp68-row{display:flex;text-align:left;justify-content:flex-start;width:100%;padding:10px 12px;gap:10px;min-height:54px;height:auto;border-radius:0;}
+.vp68-work .vp68-row-main{display:flex;flex:1;min-width:0;flex-direction:column;gap:2px;}
+.vp68-row-name{font-weight:620;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vp68-row-meta{color:var(--dsw-alias-label-secondary,GrayText);font-size:12px;line-height:17px;white-space:normal;}
+.vp68-row-mark{color:var(--dsw-alias-label-tertiary,GrayText);font-size:14px;line-height:1}
+.vp68-row:focus-visible{outline:2px solid var(--dsw-alias-border-selected,Highlight);outline-offset:-2px;}
+.vp68-empty{text-align:center;color:var(--dsw-alias-label-secondary,GrayText);padding:clamp(30px,7vh,54px) 8px 16px;font-size:13px;line-height:22px;}
+.vp68-empty svg{display:block;margin:0 auto 8px;opacity:.72}
+.vp68-empty strong{color:var(--dsw-alias-label-primary,CanvasText);font-weight:620}
+`;
+function registerPurpleWorkbench(ctx,require,channel){
+  if(!ctx.slots?.inject||!ctx.layout?.panelInfo||typeof require!=='function')return;
+  const React=require('react');
+  const {createElement:h,useEffect,useState,useSyncExternalStore}=React;
+  let ui={};try{ui=require('@deepseek-ai/dsh-client-ui-primitives/client')}catch{}
+  const Button=ui.Button??'button';
+  const {WorkReport}=createPurpleWorkView(React,Button,channel);
+  const labels={approval:'等待授权',choice:'等你判断',manual:'需要你手动处理'};
+  const icon=(size=20)=>h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',
+    strokeWidth:1.6,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},
+    h('rect',{x:4,y:5,width:16,height:14,rx:2}),
+    h('path',{d:'M4 13h5l1.4 2h3.2l1.4-2h5'}));
+  const activePanel=()=>ctx.layout.panelInfo.getSnapshot().activePanelId;
+  const subscribe=fn=>ctx.layout.panelInfo.subscribe(fn);
+  function WorkbenchPanel(){
+    const active=useSyncExternalStore(subscribe,activePanel,()=>null);
+    const {pending,phase}=useSyncExternalStore(channel.subscribe,channel.getSnapshot,channel.getSnapshot);
+    const [notice,setNotice]=useState('');
+    const [tab,setTab]=useState('pending');
+    useEffect(()=>{if(active!==purpleWorkbenchId){setTab('pending');setNotice('')}},[active]);
+    const select=(event,next)=>{if(event.nativeEvent?.isTrusted===true){setTab(next);setNotice('')}};
+    if(active!==purpleWorkbenchId)return null;
+    const anyUncertain=phase==='unverified'||phase==='partial'||pending.some(row=>row.uncertain);
+    return h('section',{className:'vp68-work','aria-label':'小紫工作台'},
+      h('style',{},purpleWorkbenchCSS+purpleWorkCSS),
+      h('header',{className:'vp68-head'},
+        h('h1',{},'小紫工作台'),
+        h(Button,{type:'button',size:'sm',onClick:e=>{
+          if(e.nativeEvent?.isTrusted)ctx.layout.selectPanel('voxdesk-chat');
+        }},'打开文字聊天')),
+      h('div',{className:'vp70-work-tabs',role:'group','aria-label':'工作台视图'},
+        h(Button,{type:'button',size:'sm','aria-pressed':tab==='pending',onClick:e=>select(e,'pending')},'待处理'),
+        h(Button,{type:'button',size:'sm','aria-pressed':tab==='report',onClick:e=>select(e,'report')},'日报')),
+      h('div',{className:'vp68-scroll'},
+        h('div',{className:'vp68-body'},
+          tab==='report'?h(React.Fragment,{},
+            notice&&h('p',{className:'vp68-unverified',role:'status'},notice),
+            h(WorkReport,{onError:setNotice})):h(React.Fragment,{},
+          h('h2',{},'待处理',pending.length>0&&h('span',{className:'vp68-total'},String(pending.length))),
+          pending.length>0&&h('p',{className:'vp68-guide'},'按小紫首次发现等待的时间排列。点一条回原会话处理。'),
+          anyUncertain&&h('p',{className:'vp68-unverified',role:'status'},pending.length
+            ?'有些会话状态暂时无法核实，已知待处理仍保留。'
+            :'暂时无法核实会话状态。'),
+          notice&&h('p',{className:'vp68-unverified',role:'status'},notice),
+          pending.length?h('ul',{className:'vp68-items','aria-label':'待处理会话'},
+            ...pending.map(row=>h('li',{key:row.sessionId},
+              h(Button,{type:'button',variant:'ghost',className:'vp68-row','data-vp-work-item':'',
+                'data-uncertain':String(row.uncertain),'aria-label':row.title+'，'+labels[row.kind]+(row.uncertain?'，待核实':'')+'，打开原会话',
+                onClick:e=>{
+                  if(!e.nativeEvent?.isTrusted)return;
+                  let opened=false;try{opened=channel.visit(row.sessionId,e.nativeEvent)}catch{}
+                  if(!opened)setNotice('暂时无法打开这个会话。它还在待处理里。');
+                  else setNotice('');
+                }},
+                h('span',{className:'vp68-row-main'},
+                  h('span',{className:'vp68-row-name'},row.title),
+                  h('span',{className:'vp68-row-meta'},labels[row.kind]+(row.uncertain?' · 待核实':''))),
+                h('span',{className:'vp68-row-mark','aria-hidden':true},'›'))))):
+            phase==='ready'?h('div',{className:'vp68-empty',role:'status'},icon(26),h('strong',{},'没有会话等你处理')):
+            phase==='loading'?h('p',{className:'vp68-empty',role:'status'},'正在核实待处理…'):null))));
+  }
+  ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:purpleWorkbenchId},WorkbenchPanel));
+  ctx.slots.inject('sidebar.panellist',()=>ctx.slots.register({
+    name:'sidebar.panellist',id:purpleWorkbenchId,order:45,label:()=>'小紫工作台'
+  },()=>icon()));
+}
+function registerPurpleVoiceSidebar(ctx,require,channel){
+  if(!ctx.slots?.inject||!ctx.layout?.panelInfo||typeof require!=='function')return;
+  const React=require('react');
+  const {createElement:h,useEffect,useState,useRef}=React;

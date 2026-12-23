@@ -1,0 +1,1180 @@
+g.VoxPurpleLive={mount};
+})(globalThis);
+;
+(function(g){'use strict';
+const base='/dsh-purple-p1a/',path=base+'call';
+const text={idle:'待机',connecting:'连接中',thinking:'思考中',speaking:'正在说话',listening:'等待操作',interrupted:'已打断',ended:'已挂断',error:'未连接'};
+function hostSocket(requestPath){const carrier=g.__DSH_TRANSPORT__;
+ // DSH desktop populates streamBaseUrl before injecting scripts. Never compose ws://app or guess a loopback port.
+ const url=new URL(requestPath,carrier?.streamBaseUrl||document.baseURI);
+ if(url.protocol!=='http:'&&url.protocol!=='https:')throw Error('宿主没有提供通话桥接地址');
+ url.protocol=url.protocol==='https:'?'wss:':'ws:';
+ return typeof carrier?.createWebSocket==='function'?carrier.createWebSocket(url.href):new WebSocket(url.href)
+}
+function mount({container=document.body,openWebSocket=hostSocket,avatarOptions, bridge, liveVoice, onPending, dockTop=false, startOpen=false,makeAudioContext=()=>new (g.AudioContext||g.webkitAudioContext)(),styleUrl=null}={}){
+ const shell=document.createElement('div');shell.className='vox-purple';shell.dataset.open=startOpen?'yes':'no';
+ shell.innerHTML='<button type="button" class="vp-launch" data-vox="toggle" aria-expanded="false"><span class="vp-avatar avatar-mount" data-vox="avatar"></span></button><section class="vp-panel" aria-label="小紫 · 会话助手"><header><img class="vp-mark" alt="" draggable="false"><strong>小紫</strong><span class="vp-mode"></span><button type="button" data-vox="skin"></button><button type="button" data-vox="press-sound" aria-label="按压音效" aria-pressed="false"></button><button type="button" data-vox="sound" aria-pressed="true" aria-label="关闭提示音"></button><button type="button" aria-label="收起小紫" data-vox="close"></button></header><section class="vp-workspace" aria-label="会话与上下文"></section><div class="vp-inner"><div class="vp-title"><h2>语音陪伴</h2><span class="vp-badge"><i></i><span data-vox="phase">待机</span></span></div><div class="vp-line" data-vox="caption" role="status">播放时可以打断我，再继续听。</div><div class="vp-actions"><button type="button" data-vox="start">播放演示</button><button type="button" data-vox="barge">打断</button><button type="button" data-vox="again">继续回复</button><button type="button" data-vox="end">挂断</button></div><p class="vp-note">固定语音 · 麦克风未开启</p></div></section>';
+ const q=k=>shell.querySelector('[data-vox="'+k+'"]');container.appendChild(shell);
+ const {icon}=g.VoxPurpleWorkspace;
+ q('skin').innerHTML=icon('shirt');
+ shell.querySelector('.vp-mode').textContent=g.__VOX_PURPLE_DEMO__?'本地模拟':'DSH 助手';
+ q('close').innerHTML=icon('mini');q('sound').innerHTML=icon('bell');
+ shell.querySelector('h2').insertAdjacentHTML('afterbegin',icon('audio'));
+ let link;if(styleUrl){link=document.createElement('link');link.rel='stylesheet';link.href=styleUrl;document.head.appendChild(link)}
+ const skinButton=q('skin'), portrait=q('avatar'), toggle=q('toggle');
+ const skinPref='voxPurple.skin.v1';
+ let avatar, skin='kitten';
+ try{if(localStorage.getItem(skinPref)==='classic')skin='classic'}catch{}
+ function wear(next){
+   // The kitten is a standalone illustration. Only the classic portrait has a rig.
+   const kitten=next==='kitten';
+   const options=kitten
+     ? {portraitSrc:avatarOptions?.kittenSrc||base+'avatar-kitten.png',allowLive2D:false}
+     : {portraitSrc:base+'avatar.png',...avatarOptions};
+   avatar?.dispose();
+   avatar=null;
+   portrait.replaceChildren();
+   try{avatar=g.VoxPurpleAvatar?.mount(portrait,options)}catch{}
+   if(!avatar){
+     const img=document.createElement('img');
+     img.src=options.portraitSrc;img.alt='';
+     portrait.replaceChildren(img);
+   }
+   const img=portrait.querySelector('img');
+   if(kitten)img?.addEventListener('error',()=>{
+     if(portrait.contains(img)&&shell.isConnected)wear('classic');
+   },{once:true});
+   avatar?.setState(shell.dataset.phase||'idle');
+   shell.querySelector('.vp-mark').src=options.portraitSrc;
+   skin=toggle.dataset.skin=next;
+   skinButton.title=kitten?'当前为猫团子，切换到经典小紫':'当前为经典小紫，切换到猫团子';
+   skinButton.setAttribute('aria-label',skinButton.title);
+ }
+ wear(skin);
+ skinButton.onclick=()=>{
+   wear(skin==='kitten'?'classic':'kitten');
+   try{localStorage.setItem(skinPref,skin)}catch{}
+ };
+ let disposed=false,sock=null,ctx=null,analyser=null,sources=new Set(),next=0,frame=0,openTimer=0;
+ function resetAudio(){for(const s of sources){s.onended=null;try{s.stop();s.disconnect()}catch{}}sources.clear();next=0;avatar?.setMouth(0)}
+ function mouth(){if(frame||!analyser||!sources.size)return;const a=new Uint8Array(analyser.fftSize);
+ function tick(){frame=0;if(disposed||!analyser||!sources.size){avatar?.setMouth(0);return}analyser.getByteTimeDomainData(a);let v=0;for(const x of a)v+=((x-128)/128)**2;avatar?.setMouth(Math.min(1,Math.max(0,(Math.sqrt(v/a.length)-.008)*6)));frame=requestAnimationFrame(tick)}tick()}
+ function pcm(m){if(!ctx||ctx.state==='closed')return;let bytes;try{bytes=atob(m.b64)}catch{return}if(!bytes.length||bytes.length%2)return;
+ const n=bytes.length/2,b=ctx.createBuffer(1,n,m.rate),d=b.getChannelData(0);for(let i=0;i<n;i++){let v=bytes.charCodeAt(i*2)|(bytes.charCodeAt(i*2+1)<<8);d[i]=(v>=32768?v-65536:v)/32768}
+ if(next>ctx.currentTime+1.2){resetAudio()}const s=ctx.createBufferSource();s.buffer=b;s.connect(analyser);sources.add(s);const at=Math.max(ctx.currentTime+.012,next);next=at+b.duration;
+ s.onended=()=>{sources.delete(s);try{s.disconnect()}catch{};if(!sources.size)avatar?.setMouth(0)};s.start(at);mouth()}
+ function controls(state){shell.dataset.phase=state.phase;q('phase').textContent=text[state.phase]||'';q('caption').textContent=state.caption;avatar?.setState(state.phase);
+ q('start').hidden=state.active;q('barge').hidden=!state.active||state.interrupted;q('barge').disabled=state.phase==='connecting';q('again').hidden=!state.active||!state.interrupted;q('end').hidden=!state.active;q('toggle').setAttribute('aria-expanded',String(shell.dataset.open==='yes'))}
+ const gate=g.VoxPurpleState.createGate({reset:resetAudio,paint:controls,audio:pcm});
+ function release(){clearTimeout(openTimer);openTimer=0;if(frame)cancelAnimationFrame(frame);frame=0;resetAudio();analyser=null;const ac=ctx;ctx=null;if(ac)Promise.resolve(ac.close()).catch(()=>{});const w=sock;sock=null;if(w)try{w.close()}catch{}}
+ function send(c){if(!c)return;if(sock?.readyState===1){try{sock.send(JSON.stringify(c))}catch{finish('error','通话连接已断开，请重拨。')}}}
+ function finish(p='ended',msg){const c=gate.end(p,msg);if(c&&sock?.readyState===1)try{sock.send(JSON.stringify(c))}catch{}release()}
+ async function start(){if(disposed||gate.snapshot().active)return;let k={};let command=gate.open(k);
+ try{const ac=makeAudioContext();ctx=ac;await ac.resume();if(disposed||!gate.valid(k,command))return;
+ analyser=ac.createAnalyser();analyser.fftSize=256;analyser.connect(ac.destination);const w=openWebSocket(path,ac);sock=w;
+ openTimer=setTimeout(()=>{if(w===sock)finish('error','连接超时，请确认插件和 Python 可用。')},5000);
+ const opened=()=>{if(sock!==w||disposed)return;clearTimeout(openTimer);send(command)};
+ w.addEventListener('open',opened);w.addEventListener('message',ev=>{if(w!==sock||disposed||typeof ev.data!=='string'||ev.data.length>16000)return;try{const m=JSON.parse(ev.data);if(gate.accept(k,m)&&m.t==='error')release()}catch{}});
+ w.addEventListener('close',()=>{if(w===sock)finish('error','通话已断开，可以重拨。')});w.addEventListener('error',()=>{if(w===sock)finish('error','无法连接演示服务，请重试。')});if(w.readyState===1)opened()
+ }catch{if(gate.valid(k,command))finish('error','不能开启演示，请检查宿主连接或音频输出。')}}
+ // Keep our movable dock entirely local. Never inspect or write another plugin's position or user preferences.
+ let reminders,workspace,live; const launch=q('toggle');let drag=null,pos=null,swallow=false;
+ const safeDock=g.VoxPurpleDock?.mount({shell,launch,dockTop,getPosition:()=>pos});
+ try {const saved=JSON.parse(localStorage.getItem('voxPurple.position.v3'));if(Number.isFinite(saved?.x)&&Number.isFinite(saved?.y))pos=saved}catch{}
+ const savePosition=()=>{try{localStorage.setItem('voxPurple.position.v3',JSON.stringify(pos))}catch{}};
+ launch.title='点击展开；拖动更换位置；Alt + 方向键微调。';launch.setAttribute('aria-label','小紫：点击展开，拖动移动，Alt 加方向键微调');
+ function dock(){if(disposed)return;reminders?.layout();if(safeDock){safeDock.update();return} const w=innerWidth,h=innerHeight,br=launch.getBoundingClientRect();if(br.width<1||br.height<1)return;
+ const clamp=(v,min,max)=>Math.max(min,Math.min(v,Math.max(min,max)));const bx=br.width,by=br.height;
+ const x=clamp(pos?.x??(w-bx-18),8,w-bx-8),y=clamp(pos?.y??(dockTop?18+Math.min(185,Math.max(100,(h-16)*.39)):(h-by-(w<620?18:98))),8,h-by-8);if(pos)pos={x,y};
+ shell.style.setProperty('--vp-bx',x+'px');shell.style.setProperty('--vp-by',y+'px');
+ const pw=Math.min(354,w-24),middle=x+bx/2;
+ const px=clamp(middle-(middle>w/2?pw-48:48),10,w-pw-10);
+ const above=y-22,below=h-y-by-22;
+ const useAbove=above>=154||above>=below,bubbleUp=above>=82||above>=below;
+ const avail=Math.max(1,useAbove?above:below);
+ shell.dataset.side=middle>w/2?'right':'left';
+ shell.dataset.panelEdge=useAbove?'above':'below';
+ shell.dataset.edge=bubbleUp?'above':'below';
+ const bw=Math.min(222,w-24);
+ const bl=clamp(middle-(middle>w/2?bw-22:22),12,w-bw-12);
+ const set=(key,n)=>shell.style.setProperty('--vp-'+key,n===null?'auto':n+'px');
+ set('px',px);set('ph',avail);set('pt',useAbove?null:y+by+10);set('pb',useAbove?h-y+10:null);
+ set('bl',bl);set('bt',bubbleUp?null:y+by+12);set('bb',bubbleUp?h-y+12:null);
+ set('bh',Math.max(1,bubbleUp?above:below));
+ set('grip',clamp((middle>w/2?x+bx-12:x+12)-px,12,pw-12));
+ set('tail',clamp(middle-bl,30,bw-30));
+ }
+ // Animate only the artwork. The button, badge and dock keep their original bounds.
+ const figure=q('avatar'), reduce=g.matchMedia('(prefers-reduced-motion: reduce)');
+ let spring=null, heldKey=null;
+ function stopSpring(){
+   if(spring){spring.onfinish=null;spring.cancel();spring=null}
+   delete launch.dataset.press;
+ }
+ function press(){
+   const from=spring ? getComputedStyle(figure).scale : '1 1';
+   stopSpring();
+   launch.dataset.press='down';
+   reminders?.pressTone(false);
+   if(reduce.matches)return;
+   spring=figure.animate([{scale:from},{scale:'1.05 .88'}],
+     {duration:86,easing:'cubic-bezier(.2,.72,.32,1)',fill:'forwards'});
+ }
+ function lift(){
+   launch.dataset.press='up';
+   reminders?.pressTone(true);
+   if(!spring||reduce.matches){stopSpring();return}
+   // Finish the squeeze even when down and up arrive in the same frame.
+   function rebound(){
+     spring.onfinish=null;
+     spring.cancel();
+     spring=figure.animate([
+       {scale:'1.05 .88',offset:0,easing:'cubic-bezier(.2,.5,.35,1)'},
+       {scale:'.983 1.041',offset:.39,easing:'ease-in-out'},
+       {scale:'1.005 .988',offset:.69,easing:'ease-out'},
+       {scale:'1 1',offset:1}
+     ],{duration:240});
+     spring.onfinish=stopSpring;
+   }
+   if(spring.playState==='finished')rebound();
+   else spring.onfinish=rebound;
+ }
+ function down(e){
+   if(!e.isPrimary||e.button!==0||drag||heldKey)return;
+   swallow=false;
+   const r=launch.getBoundingClientRect();
+   drag={id:e.pointerId,dx:e.clientX,dy:e.clientY,x:r.left,y:r.top,original:pos,moved:false};
+   try{launch.setPointerCapture(e.pointerId)}catch{}
+   press();
+ }
+ function move(e){
+   if(!drag||drag.id!==e.pointerId)return;
+   const dx=e.clientX-drag.dx,dy=e.clientY-drag.dy;
+   if(!drag.moved&&Math.hypot(dx,dy)<5)return;
+   drag.moved=true;shell.dataset.dragging='true';
+   pos={x:drag.x+dx,y:drag.y+dy};dock();e.preventDefault();
+ }
+ function endPointer(cancelled){
+   const last=drag;
+   drag=null;swallow=cancelled||last.moved;
+   delete shell.dataset.dragging;
+   if(last.moved){
+     if(cancelled){pos=last.original;dock()}
+     else {pos=safeDock?.position()??pos;savePosition()}
+   }
+   if(cancelled)stopSpring();else lift();
+   try{launch.releasePointerCapture(last.id)}catch{}
+ }
+ function up(e){
+   if(drag&&e.pointerId===drag.id)endPointer(e.type!=='pointerup');
+ }
+ function cancelInput(){
+   if(drag)endPointer(true);
+   heldKey=null;
+   stopSpring();
+ }
+ function onVisibility(){if(document.hidden)cancelInput()}
+ function keyDown(e){
+   if(e.key!==' '&&e.key!=='Enter'){keys(e);return}
+   if(e.repeat||drag||heldKey){e.preventDefault();return}
+   heldKey=e.key;press();
+ }
+ function keyUp(e){
+   if(e.key===heldKey){heldKey=null;lift()}
+ }
+ function keys(e){const dir={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];if(!dir||!e.altKey)return;e.preventDefault();const r=launch.getBoundingClientRect();pos={x:r.left+dir[0]*14,y:r.top+dir[1]*14};dock();pos=safeDock?.position()??pos;savePosition()}
+ launch.addEventListener('pointerdown',down);launch.addEventListener('pointermove',move);launch.addEventListener('pointerup',up);launch.addEventListener('pointercancel',up);launch.addEventListener('lostpointercapture',up);
+ launch.addEventListener('keydown',keyDown);
+ launch.addEventListener('keyup',keyUp);
+ launch.addEventListener('blur',()=>{if(heldKey)cancelInput()});
+ g.addEventListener('blur',cancelInput);
+ document.addEventListener('visibilitychange',onVisibility);
+ reduce.addEventListener('change',stopSpring);
+ g.addEventListener('resize',dock);
+ if(link)link.addEventListener('load',dock,{once:true});requestAnimationFrame(dock);
+ let voiceBox=null,voiceHome=null,voicePortal=null,voiceWhere=null;
+ function show(on){
+   if(!on){if(!voicePortal)live?.collapse();if(gate.snapshot().active)finish()}
+   if(!on){
+     workspace?.reset();
+     if(shell.contains(document.activeElement))launch.focus({preventScroll:true});
+   }
+   shell.dataset.open=on?'yes':'no';
+   q('toggle').setAttribute('aria-expanded',String(on));dock();
+   if(on)shell.querySelector('.vp-panel').scrollTop=0;
+ }
+ shell.addEventListener('keydown',e=>{
+   if(e.key==='Escape'&&!e.isComposing&&shell.dataset.open==='yes'){e.stopPropagation();show(false)}
+ });
+ q('start').onclick=start;q('barge').onclick=()=>send(gate.barge());q('again').onclick=()=>send(gate.again());q('end').onclick=()=>finish();q('toggle').onclick=e=>{if(swallow&&e.detail!==0){swallow=false;return}show(shell.dataset.open!=='yes');dock()};q('close').onclick=()=>show(false);
+ function dispose(){if(disposed)return;disposed=true;
+   cancelInput();safeDock?.dispose();
+   g.removeEventListener('blur',cancelInput);
+   document.removeEventListener('visibilitychange',onVisibility);
+   reduce.removeEventListener('change',stopSpring);
+   workspace?.dispose();reminders?.dispose();live?.dispose();voiceBox?.remove();voicePortal=null;finish();avatar?.dispose();shell.remove();link?.remove();g.removeEventListener('pagehide',dispose);g.removeEventListener('resize',dock)}
+ workspace=g.VoxPurpleWorkspace.mount(shell,dock);
+ reminders=g.VoxPurpleInboxUI?.mount(shell,dock,()=>show(false),workspace,onPending);
+ const connectReminders=source=>reminders?.connect(source);
+ connectReminders(bridge ?? g.__VOX_PURPLE_DEMO__ ?? g.__voxPurpleBridge);
+ g.addEventListener('pagehide',dispose);controls({...gate.snapshot(),caption:'播放时可以打断我，再继续听。'});
+ if(liveVoice&&g.VoxPurpleLive){
+   const demo=shell.querySelector('.vp-inner'), box=document.createElement('div'), lamp=document.createElement('span');
+   demo.hidden=true;box.className='vp-inner vp-live';demo.after(box);
+   voiceBox=box;voiceHome=document.createComment('小紫唯一语音控件');box.before(voiceHome);
+   voiceWhere=document.createElement('div');voiceWhere.className='vp67-voice-where';
+   voiceWhere.innerHTML='<span>语音由聊天页控制。</span><p data-vp67-voice-subtitle role="status"></p>';
+   voiceHome.before(voiceWhere);
+   if(liveVoice.dshModels){
+     shell.classList.add('vp-voice-home');
+     const conversations=document.createElement('button');
+     conversations.type='button';conversations.innerHTML=icon('layers');
+     conversations.setAttribute('data-vox','sessions-toggle');
+     conversations.setAttribute('aria-label','会话与待办');
+     conversations.title='会话与待办';
+     conversations.setAttribute('aria-expanded','false');
+     q('skin').before(conversations);
+     conversations.onclick=()=>{
+       const enabled=shell.classList.toggle('vp-show-sessions');
+       conversations.setAttribute('aria-expanded',String(enabled));
+       if(!enabled)workspace.reset();
+       shell.querySelector('.vp-panel').scrollTop=0;dock();
+     };
+   }
+   lamp.className='vp-live-lamp';lamp.hidden=true;launch.appendChild(lamp);
+   const off=document.createElement('button');
+   off.type='button';off.hidden=true;off.className='vp-wake-kill';off.setAttribute('aria-label','关闭小紫唤醒并关麦');
+   off.textContent='关麦';off.onclick=()=>live?.disableWake();shell.appendChild(off);
+   live=g.VoxPurpleLive.mount(box,{...liveVoice,canSpeakWork:()=>!!voicePortal?.target?.isConnected&&voicePortal.target.contains(box),wakeClips:bundledWakeClips,onWake(armed,next,mic,cloudWake){
+     off.hidden=!armed;off.title=mic?'小紫本机唤醒已开麦，点击立即关闭':'取消本机唤醒';
+     if(armed){
+       lamp.textContent=next==='standby'?(cloudWake?'模型待命 · 开麦':'待命 · 开麦'):
+         next==='modelWait'?'已唤醒，请稍停':next==='cue'?'已唤醒，正在回应':next==='modelReady'||cloudWake&&next==='listening'?'已唤醒，可以说话':
+         mic?(cloudWake?'模型语音 · 开麦':'唤醒 · 开麦'):'准备唤醒';
+       lamp.title=
+         next==='standby'?'待命仅在本机识别「小紫小紫」。':cloudWake?'转写和 VoxDesk 上下文会发送至所选模型，点「关麦」结束。':'本机唤醒语音，点「关麦」结束。';
+     }
+   },onLayout:dock,onMouth:value=>avatar?.setMouth(value),
+     onPhase(next,text,active){
+       const subtitle=voiceWhere?.querySelector('[data-vp67-voice-subtitle]');
+       if(subtitle)subtitle.textContent=active?text:'';
+       lamp.hidden=!active&&next!=='error';lamp.textContent=next==='error'?'语音停止 · 麦关':['listening','capture','thinking','speaking'].includes(next)?'语音开启':'准备语音';
+       lamp.title=next==='error'?text:active?'实时语音工作中。点击小紫可结束。':'';
+       shell.dataset.mic=active?next:'off';
+       const mapped=({standby:'idle',rearming:'connecting',awoken:'listening',modelWait:'connecting',cue:'speaking',modelReady:'listening',off:'ended',starting:'connecting',warming:'connecting',mic:'connecting',capture:'listening'})[next]||next;
+       shell.dataset.phase=mapped;avatar?.setState(mapped);
+     }});
+ }
+ function useVoicePortal(target){
+   if(disposed||!live||!voiceBox||!voiceHome||target?.ownerDocument!==document||!target.isConnected||voicePortal)return null;
+   const lease={target};voicePortal=lease;
+   // There is exactly one mounted controller and its original consent
+   // buttons retain their handlers. No synthetic click and no recording.
+   show(false);
+   shell.setAttribute('data-voice-portal','');
+   shell.classList.remove('vp-voice-active');
+   target.classList.toggle('vp-voice-active',!!live.snapshot().active);
+   target.append(voiceBox);
+   const heading=voiceBox.querySelector('[data-live=config] summary');
+   if(heading)heading.textContent='语音偏好';
+   return ()=>{
+     if(voicePortal!==lease)return;
+     live.collapse(); // Stops a manual call; explicitly armed wake remains local.
+     voicePortal=null;shell.removeAttribute('data-voice-portal');
+     voiceHome.after(voiceBox);
+     if(heading)heading.textContent='DSH 模型设置';
+     shell.classList.toggle('vp-voice-active',!!live.snapshot().active);
+     dock();
+   };
+ }
+ return {dispose,shell,connectReminders,open:()=>show(true),snapshot:gate.snapshot,voice:()=>live?.snapshot(),
+   useVoicePortal,voiceRouteChanged:next=>live?.routeChanged(next),voiceCatalogue:(provider,models)=>live?.catalogueReady(provider,models)}
+}
+g.VoxPurpleWidget={mount,hostSocket};
+})(globalThis);
+;
+// Local UI preference only. The server still sees consent in every manually
+// initiated session and validates the exact registered provider/model.
+(function(g){
+'use strict';
+// The old single-utterance preference cannot authorize this greater scope.
+const key='voxdesk.voiceConsent.v1';
+const id=x=>typeof x==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,159}$/u.test(x);
+const pair=x=>id(x?.provider)&&id(x?.model)?{provider:x.provider,model:x.model}:null;
+const same=(a,b)=>!!a&&!!b&&a.provider===b.provider&&a.model===b.model;
+function mount(box,settings){
+  const card=document.createElement('section');card.className='vp-manual-consent';card.hidden=true;
+  card.setAttribute('role','dialog');card.setAttribute('aria-labelledby','vp-manual-title');
+  card.setAttribute('aria-describedby','vp-manual-route vp-manual-explainer');
+  card.innerHTML=[
+    '<strong id="vp-manual-title">开启连续语音？</strong>',
+    '<p id="vp-manual-route" data-vp-manual="route"></p>',
+    '<p id="vp-manual-explainer">VoxDesk 在本机保存对话，生成后即记录，打断播放不会撤销。转写、对话上下文及召回的记忆可能发送至所选模型并产生用量。音频留在本机。</p>',
+    '<label class="vp-manual-opt"><input type="checkbox" data-vp-manual="remember"> 以后不再提醒此模型</label>',
+    '<div class="vp-manual-actions"><button type="button" data-vp-manual="cancel">取消</button>',
+    '<button type="button" data-vp-manual="continue">继续并开启语音</button></div>'
+  ].join('');
+  box.querySelector('.vp-actions').after(card);
+  const controls=document.createElement('div');controls.className='vp-manual-revoke';
+  controls.innerHTML='<small data-vp-manual="notice" role="status"></small><button type="button" data-vp-manual="revoke" hidden>恢复手动语音确认</button>';
+  settings.append(controls);
+  const at=k=>box.querySelector('[data-vp-manual='+k+']');
+  const opt=at('remember'),cancelButton=at('cancel'),next=at('continue'),revoke=at('revoke'),notice=at('notice');
+  const startButton=box.querySelector('[data-live=start]');
+  let pending=null,granted=null,allowed=null;
+  // Retire only the superseded consent. The durable text histories stay put.
+  try{
+    const saved=JSON.parse(localStorage.getItem(key));
+    if(saved?.consentScope==='voxdesk-v1')allowed=pair(saved);
+  }catch{}
+  function renderNotice(){
+    revoke.hidden=!allowed;
+    notice.textContent=allowed?'已跳过连续语音提示的模型为 '+allowed.provider+' / '+allowed.model+'。':'';
+  }
+  function cancel(restore=false){
+    const old=pending;pending=null;card.hidden=true;opt.checked=false;
+    if(restore&&old?.source?.getClientRects().length)old.source.focus({preventScroll:true});
+  }
+  function forget(show=false){
+    allowed=null;
+    try{localStorage.removeItem(key)}catch{}
+    renderNotice();
+    if(show)notice.textContent='已恢复。下次开启手动语音前会再次确认。';
+  }
+  function confirm(event){
+    if(!pending||!event.isTrusted||event.currentTarget!==next||event.type!=='click')return;
+    const captured=pending,token={route:captured.route,remember:opt.checked};
+    cancel(false);granted=token;
+    try{captured.next(event,token)}finally{granted=null}
+  }
+  function keyboard(e){
+    if(!pending||e.isComposing)return;
+    if(e.key==='Escape'){e.preventDefault();e.stopPropagation();cancel(true);return}
+    if(e.key!=='Tab'||!card.contains(document.activeElement))return;
+    const first=opt;
+    if(e.shiftKey&&document.activeElement===first){e.preventDefault();next.focus()}
+    else if(!e.shiftKey&&document.activeElement===next){e.preventDefault();first.focus()}
+  }
+  cancelButton.onclick=e=>{if(e.isTrusted)cancel(true)};
+  next.onclick=confirm;
+  revoke.onclick=e=>{if(e.isTrusted){cancel(true);forget(true)}};
+  box.addEventListener('keydown',keyboard,true);
+  renderNotice();
+  return {
+    cancel,
+    routeChanged(route){if(allowed&&!same(allowed,route))forget();},
+    authorize(event,route,display,resume,ticket){
+      if(ticket!==undefined){
+        if(!event.isTrusted||event.currentTarget!==next||event.type!=='click'||ticket!==granted||!same(route,ticket.route))
+          return {error:'此模型的确认已失效，请重新点击开启语音。'};
+        granted=null;
+        return {mode:'model',...route,consent:true,rememberManual:ticket.remember};
+      }
+      if(!event.isTrusted||event.currentTarget!==startButton||event.type!=='click')
+        return {error:'请主动点击「开启语音」。'};
+      if(same(route,allowed))return {mode:'model',...route,consent:true};
+      pending={route:{...route},source:event.currentTarget,next:resume};
+      opt.checked=false;at('route').textContent=display;
+      card.hidden=false;cancelButton.focus({preventScroll:true});card.scrollIntoView({block:'nearest',inline:'nearest'});
+      return {pending:true};
+    },
+    remember(route){
+      const checked=pair(route);
+      if(!checked)return;
+      try{
+        localStorage.setItem(key,JSON.stringify({...checked,consentScope:'voxdesk-v1'}));
+        allowed=checked;renderNotice();
+      }catch{renderNotice();notice.textContent='本次可以继续，但没能保存跳过提醒的选择。'}
+    },
+    dispose(){cancel();box.removeEventListener('keydown',keyboard,true);card.remove();controls.remove()}
+  };
+}
+g.VoxPurpleManualConsent={mount};
+})(globalThis);
+;
+// Only known provider/model IDs are stored. Restoring a preference is not consent.
+(function(g){
+'use strict';
+const base='/voxdesk-live/v1/dsh/';
+const pref='voxdesk.route.v1';
+const id=x=>typeof x==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,159}$/u.test(x);
+const pair=x=>id(x?.provider)&&id(x?.model)?{provider:x.provider,model:x.model}:null;
+const same=(a,b)=>!!a&&!!b&&a.provider===b.provider&&a.model===b.model;
+const rows=(a,max)=>Array.isArray(a)?a.slice(0,max).filter(x=>id(x?.id)&&typeof x.name==='string').map(x=>({id:x.id,name:x.name.trim().slice(0,100)||x.id})):null;
+const problems={
+  'dsh-route-provider':'原选服务商已不可用。请检查 DSH 模型设置或主动选另外一个；不会自动切换。',
+  'dsh-route-missing':'原选模型不受该服务商支持，或已不可用。可在模型菜单换选；不会自动切换。',
+  'dsh-route':'所选模型路线不合法或不可用，不会自动换选。'
+};
+function loadSaved(){
+  let store;
+  try{store=pair(JSON.parse(localStorage.getItem(pref)))}catch{}
+  return store??null;
+}
+function mount(box,{modelWake}={}){
+  const settings=box.querySelector('[data-live=config]');
+  const recordRow=document.createElement('div');recordRow.className='vp-record-brief';
+  recordRow.innerHTML=[
+    '<small id="vp-record-scope">VoxDesk 在本机保存对话，生成后即记录，打断播放不会撤销。转写、对话上下文及召回的记忆可能发送至所选模型并产生用量。音频留在本机。</small>'
+  ].join('');
+  box.querySelector('.vp-actions').after(recordRow);
+  box.querySelector('[data-live=start]').setAttribute('aria-describedby','vp-current-model vp-record-scope');
+  const quick=document.createElement('section');quick.className='vp-model-wake-quick';
+  quick.setAttribute('aria-label','模型唤醒');
+  quick.innerHTML=[
+    '<p class="vp-note vp-dsh-choice" id="vp-current-model" data-dsh-voice="current-model"></p>',
+    '<button type="button" class="vp-wake-primary" data-dsh-voice="model-wake" aria-describedby="vp-current-model vp-model-wake-info vp-record-scope" hidden>开启模型唤醒</button>',
+    '<small id="vp-model-wake-info" data-dsh-voice="model-wake-info" hidden></small>',
+    '<div class="vp-dsh-reuse"><p data-dsh-voice="status" role="status" aria-live="polite"></p></div>'
+  ].join('');
+  settings.before(quick);
+  const section=document.createElement('section');section.className='vp-dsh-source';
+  section.innerHTML=[
+    '<p>VoxDesk 负责对话与记忆。请确认所选模型可以接收这些内容。</p>',
+    '<button type="button" data-dsh-voice="providers">读取 DSH 服务商</button>',
+    '<label>服务商 <select data-dsh-voice="provider"></select></label>',
+    '<button type="button" data-dsh-voice="models">读取该服务商的模型</button>',
+    '<small>读取模型列表时，有些 DSH 服务商会在线查询。小紫不读取密钥。</small>',
+    '<label>模型 <select data-dsh-voice="model"></select></label>'
+  ].join('');
+  settings.querySelector('summary').textContent='DSH 模型设置';
+  settings.querySelector('summary').after(section);
+  box.querySelector('h2').textContent='DSH 模型语音';
+  box.querySelector('[data-live=main]').textContent='开口聊就好。这里看字幕，记录由 VoxDesk 保存。';
+  const footer=box.querySelector('p.vp-note:last-child');
+  footer.textContent='收起时手动语音关麦，模型唤醒继续在本机待命。';
+  const at=k=>box.querySelector('[data-dsh-voice='+k+']');
+  const summary=at('current-model');
+  const provider=at('provider'),model=at('model'),status=at('status');
+  const providersButton=at('providers'),modelsButton=at('models'),wakeButton=at('model-wake'),wakeInfo=at('model-wake-info');
+  const manual=g.VoxPurpleManualConsent?.mount(box,settings);
+  const reuse=quick.querySelector('.vp-dsh-reuse');
+  let busy=false,dead=false,getting=null;
+  let saved=loadSaved(),providerRows=[],modelRows=[],rowsFor='';
+  const selected=()=>pair({provider:provider.value,model:model.value});
+  const label=(items,key)=>items.find(e=>e.id===key)?.name||key;
+  function fill(target,placeholder,list,chosen=''){
+    target.replaceChildren();
+    for(const item of [{id:'',name:placeholder},...list]){
+      const option=document.createElement('option');option.value=item.id;option.textContent=item.name;target.append(option);
+    }
+    target.value=list.some(x=>x.id===chosen)?chosen:'';
+  }
+  function add(list,id,name){return list.some(x=>x.id===id)?list:[{id,name:name||id},...list]}
+  function showPair(route){
+    fill(provider,'请选择服务商',add(providerRows,route.provider),route.provider);
+    const items=rowsFor===route.provider?modelRows:[];
+    fill(model,'请选择模型',add(items,route.model),route.model);
+  }
+  function pickText(route){
+    return label(providerRows,route.provider)+' / '+label(rowsFor===route.provider?modelRows:[],route.model);
+  }
+  function save(route){
+    const changed=!same(saved,route);
+    saved={provider:route.provider,model:route.model};
+    manual?.routeChanged(route);
+    try{localStorage.setItem(pref,JSON.stringify(saved))}catch{}
+    if(changed)window.dispatchEvent(new Event('purple-dsh-route-changed'));
+  }
+  function cancel(){getting?.abort();getting=null}
+  function render(){
+    const route=selected(),ok=!!route&&!getting;
+    const named=route?pickText(route):'';
+    const ids=route?route.provider+' / '+route.model:'';
+    summary.textContent=route?'已选模型：'+named+(named===ids?'':'（'+ids+'）'):'先在语音设置中选模型。';
+    provider.disabled=busy||!!getting||provider.options.length<=1;
+    model.disabled=busy||!!getting||model.options.length<=1;
+    providersButton.disabled=busy||!!getting;
+    modelsButton.disabled=busy||!!getting||!provider.value;
+    wakeButton.hidden=wakeInfo.hidden=!modelWake||busy;
+    wakeButton.disabled=busy||!!getting;
+    settings.hidden=busy;
+    footer.hidden=busy||ok;
+    reuse.hidden=busy||status.hidden||!status.textContent;
+    wakeInfo.textContent=ok
+      ?'点击即同意上方记录范围。待命仅在本机识别「小紫小紫」；唤醒后才发送转写。随时可关麦。'
+      :'尚未选择模型，麦克风保持关闭。';
+  }
+  function reset(){
+    cancel();manual?.cancel();status.textContent='';
+    if(saved)showPair(saved);
+    else{fill(provider,'请读取服务商',providerRows);fill(model,'请读取模型',[])}
+    render();
+  }
+  async function request(kind){
+    if(dead||busy||getting)return;
+    const requested=provider.value;
+    if(kind==='models'&&!id(requested))return;
+    manual?.cancel();
+    const a=getting=new AbortController();
+    status.textContent=kind==='providers'?'正在读取服务商…':'正在读取所选服务商的目录…';
+    render();
+    let timer;
+    try{
+      const path=kind==='providers'?'providers':'models?provider='+encodeURIComponent(requested);
+      const io=async()=>{
+        const response=await fetch(new URL(base+path,document.baseURI),{
+          cache:'no-store',credentials:'same-origin',signal:a.signal});
+        return {ok:response.ok,body:await response.json()};
+      };
+      const deadline=new Promise((_,reject)=>timer=setTimeout(()=>{
+        a.abort();reject(Error('timeout'));
+      },12000));
+      const {ok,body}=await Promise.race([io(),deadline]);
+      if(getting!==a||dead)return;
+      if(!ok){
+        status.textContent=problems[body?.code]??(body?.code==='dsh-catalog-timeout'
+          ?'这次读取模型超时。可重试目录；已选模型不会改变。':'目录暂时不可用，已选模型不变。');
+        return;
+      }
+      const list=rows(body[kind==='providers'?'providers':'models'],kind==='providers'?64:512);
+      if(!list)throw Error('directory');
+      if(kind==='providers'){
+        providerRows=list;
+        if(saved)showPair(saved);
+        else{fill(provider,'请选择服务商',list);fill(model,'请读取模型',[])}
+        status.textContent=list.length?'选择想浏览的服务商，再读取其目录。':'DSH 暂未注册可用服务商。';
+        return;
+      }
+      if(provider.value!==requested)return; // A stale click response is advisory only.
+      modelRows=list;rowsFor=requested;
+      if(saved?.provider===requested)showPair(saved);
+      else fill(model,'请选择模型',modelRows);
+      status.textContent=list.length?'请选择新的模型；已选模型不自动更换。':'未收到模型目录；已选模型不变。';
+    }catch{
+      if(getting===a&&!dead)
+        status.textContent=a.signal.aborted?'读取模型目录超时，可以重试。已选模型不变。':'目录暂时不可用。已选模型不变。';
+    }finally{
+      clearTimeout(timer);
+      if(getting===a){getting=null;render()}
+    }
+  }
+  wakeButton.onclick=e=>{
+    if(!e.isTrusted||wakeButton.disabled||!modelWake)return;
+    if(!selected()){
+      settings.open=true;providersButton.focus();status.textContent='先选一个 DSH 模型；未开启麦克风。';render();return;
+    }
+    modelWake(e);
+  };
+  providersButton.onclick=e=>{if(e.isTrusted)void request('providers')};
+  modelsButton.onclick=e=>{if(e.isTrusted)void request('models')};
+  provider.onchange=e=>{
+    if(!e.isTrusted)return;
+    manual?.cancel();rowsFor='';modelRows=[];
+    if(saved&&provider.value===saved.provider)showPair(saved);
+    else fill(model,'请读取该服务商的模型',[]);
+    status.textContent='选好服务商后，可按需浏览模型目录。';render();
+  };
+  model.onchange=e=>{
+    if(!e.isTrusted)return;
+    manual?.cancel();
+    const route=selected();
+    if(route&&route.provider===rowsFor&&modelRows.some(x=>x.id===route.model)){save(route);status.textContent='已记住这个选择。'}
+    else if(route&&same(route,saved))status.textContent='';
+    else status.textContent='请在目录中选一个模型。';
+    render();
+  };
+  function chosenInSidebar(){
+    const next=loadSaved();
+    if(dead||busy||!next||same(saved,next))return;
+    saved=next;manual?.routeChanged(next);reset();
+  }
+  window.addEventListener('purple-dsh-route-changed',chosenInSidebar);
+  reset();
+  return {
+    setBusy(value){busy=value;render()},
+    catalogueReady(source,list){
+      const route=loadSaved();
+      if(dead||busy||!route||source!==route.provider||!Array.isArray(list))return;
+      const candidates=rows(list,512);
+      if(!candidates)return;
+      const changed=!same(saved,route);
+      cancel();saved=route;rowsFor=source;modelRows=candidates;
+      if(changed)manual?.routeChanged(route);
+      showPair(route);render();
+    },
+    cancelConfirmation(){manual?.cancel();render()},
+    end(){const next=loadSaved();if(next&&!same(next,saved)){saved=next;manual?.routeChanged(next)}reset()},
+    recover(code){
+      if(!Object.hasOwn(problems,code))return false;
+      if(!selected()&&!saved)return false;
+      manual?.cancel();status.textContent=problems[code];render();return true;
+    },
+    showRecovery(){status.scrollIntoView({block:'nearest',inline:'nearest'})},
+    manualPayload(event,ticket,resume){
+      const route=selected();
+      if(getting||!route){
+        if(!route){settings.open=true;providersButton.focus()}
+        render();
+        return {error:getting?'正在读取目录。请稍后再点开启语音；麦克风未开。':'先选一个 DSH 模型；请打开语音设置。麦克风未开。'};
+      }
+      if(!manual)return {error:'手动语音确认未加载，麦克风保持关闭。'};
+      const ids=route.provider+' / '+route.model;
+      const display=pickText(route);
+      const approval=manual.authorize(event,route,display===ids?ids:display+'（'+ids+'）',resume,ticket);
+      if(approval.consent===true)save(route);
+      return approval;
+    },
+    rememberManual(route){
+      if(same(route,saved)&&same(route,selected()))manual?.remember(route);
+    },
+    wakePayload(event){
+      const route=selected();
+      if(!event?.isTrusted||event.type!=='click'||event.currentTarget!==wakeButton||
+        busy||getting||!route)return {error:'请先选择模型，再点击「开启模型唤醒」。'};
+      manual?.cancel();save(route);
+      return {mode:'model',...route,consent:true};
+    },
+    dispose(){dead=true;window.removeEventListener('purple-dsh-route-changed',chosenInSidebar);cancel();manual?.dispose();section.remove();quick.remove();recordRow.remove()}
+  };
+}
+g.VoxPurpleDshChooser={mount};
+})(globalThis);
+;
+const widgetStyle=".vox-purple {\n  --ink:#2c2440;--muted:#756e89;--accent:#6746b1;--line:#e9e5f1;\n  font:14px/1.5 system-ui,-apple-system,\"PingFang SC\",\"Microsoft YaHei\",sans-serif;\n  color:var(--ink);text-align:left;letter-spacing:normal;color-scheme:light;\n}\n.vox-purple * {box-sizing:border-box}\n.vox-purple [hidden],.vox-purple[data-open=no] .vp-panel,.vox-purple[data-open=yes] .vp-announced {display:none!important}\n.vox-purple button,.vox-purple input {\n  margin:0;padding:0;border:0;font:inherit;color:inherit;letter-spacing:normal;\n  background:transparent;appearance:none;text-align:inherit;line-height:inherit;\n}\n.vox-purple button {cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:background .16s,color .16s}\n.vox-purple button:hover:enabled {background:#f2effa;color:#54329c}\n.vox-purple button:disabled {cursor:default;opacity:.48}\n.vox-purple :is(button,input):focus-visible {outline:3px solid #9b84d4;outline-offset:1px}\n.vox-purple svg {display:block;flex:none}\n.vox-purple :is(.vp-launch,.vp-panel),.vox-purple>.vp-bubble {position:fixed;z-index:2147482999}\n.vox-purple button.vp-launch,.vox-purple button.vp-launch:hover:enabled {\n  left:var(--vp-bx,calc(100vw - 130px));top:var(--vp-by,calc(100dvh - 208px));\n  width:112px;height:112px;background:none;cursor:grab;touch-action:none;user-select:none;\n  -webkit-tap-highlight-color:transparent;border-radius:48%;isolation:isolate;\n}\n.vox-purple .vp-avatar {position:absolute;inset:0;pointer-events:none;transform-origin:50% 100%;\n  filter:drop-shadow(0 2px 1px #ffffffde) drop-shadow(0 5px 7px #29113b24);\n  transition:filter .13s ease-out}\n.vox-purple .vp-avatar>img {width:100%;height:100%;object-fit:contain}\n.vox-purple .vp-avatar img {user-select:none;-webkit-user-drag:none}\n.vox-purple .vp-launch:hover .vp-avatar {\n  filter:drop-shadow(0 2px 1px #fff) drop-shadow(0 5px 8px #58367844) brightness(1.035);\n}\n.vox-purple .vp-launch[data-press] .vp-avatar {animation-play-state:paused!important}\n.vox-purple button.vp-launch[data-press=down],.vox-purple button.vp-launch[data-press=down]:hover:enabled {cursor:grabbing}\n.vox-purple .vp-launch b {\n  position:absolute;top:4px;right:6px;min-width:24px;height:24px;display:grid;place-items:center;\n  border-radius:20px;background:#7950cd;color:#fff;border:2px solid white;\n  padding:0 5px;font-size:12px;box-shadow:0 3px 8px #42257836;\n}\n.vox-purple[data-side=left] .vp-launch b {right:auto;left:6px}\n.vox-purple .vp-panel {\n  left:var(--vp-px,12px);top:var(--vp-pt,auto);bottom:var(--vp-pb,150px);\n  width:min(354px,calc(100vw - 24px));max-height:var(--vp-ph,calc(100dvh - 162px));overflow:auto;\n  overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#d8cfe6 transparent;\n  background:#fff;border:1px solid #e2dced;border-radius:23px;\n  box-shadow:0 16px 50px -12px #38245340,0 3px 8px #42257409;\n}\n.vox-purple header {position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:9px;padding:13px 15px 12px 17px;background:linear-gradient(113deg,#ede6fe,#f9f7fe 84%);color:#382657}\n.vox-purple header strong {font-size:17px;letter-spacing:.04em}\n.vox-purple .vp-mark {width:33px;height:33px;object-fit:contain;flex:none;user-select:none}\n@media(max-width:350px) {\n  .vox-purple header {gap:5px;padding-inline:10px}\n  .vox-purple .vp-mode {font-size:0}\n}\n.vox-purple .vp-mode {flex:1;font-size:12px;color:#7a6895}\n.vox-purple .vp-live .vp-heard {font-size:12px;color:#605477;overflow-wrap:anywhere}\n.vox-purple .vp-live .vp-line {overflow-wrap:anywhere}\n.vox-purple .vp-record-brief {margin:8px 0;padding:6px 8px;border-radius:8px;background:#f8f6fb;font-size:12px}\n.vox-purple .vp-record-head {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;color:#514365}\n.vox-purple .vp-record-brief button {color:#5e3ca5;text-decoration:underline;text-underline-offset:3px;padding:2px 4px}\n.vox-purple .vp-record-brief small {display:block;margin-top:3px;color:#5f526f;line-height:1.35}\n.vox-purple .vp-live-lamp {pointer-events:none;position:absolute;bottom:-3px;left:50%;transform:translateX(-50%);white-space:nowrap;\n  background:#502e83;color:white;border:2px solid white;border-radius:20px;font-size:10px;font-weight:650;padding:2px 7px;}\n.vox-purple .vp-voice-config {margin-top:6px;color:#554768;font-size:12px;}\n.vox-purple .vp-voice-config summary {cursor:pointer;width:max-content;margin:4px 0;}\n.vox-purple .vp-voice-config label {display:block;}\n.vox-purple .vp-voice-config input[type=password]{display:block;width:100%;margin:3px 0;padding:5px 8px;border:1px solid var(--line);border-radius:6px;}\n.vox-purple .vp-voice-config input[type=checkbox]{appearance:auto;vertical-align:middle;margin-right:3px;accent-color:#6746b1;}\n.vox-purple .vp-keep {margin-top:4px;}\n.vox-purple .vp-voice-config small {display:block;color:var(--muted);line-height:1.4;}\n.vox-purple header button,.vox-purple .vp-add {width:30px;height:30px;color:#6a5989;border-radius:10px}\n.vox-purple header button:hover:enabled {background:#fff}\n.vox-purple .vp-workspace {padding:10px 16px 11px;background:linear-gradient(180deg,#faf8ff,#fff)}\n.vox-purple .vp-current,.vox-purple .vp-summary,.vox-purple .vp-title,.vox-purple .vp-badge,.vox-purple h2,.vox-purple [data-vox=context] span {display:flex;align-items:center;gap:7px}\n.vox-purple [data-vox=switch] {flex:1;min-width:0;gap:10px;padding:5px 7px 5px 0;border-radius:10px}\n.vox-purple [data-vox=switch] i {color:var(--accent);background:#ede8fc;border-radius:12px;padding:9px}\n.vox-purple [data-vox=switch] span {flex:1;min-width:0}\n.vox-purple [data-vox=switch] small,.vox-purple [data-vox=switch] strong,.vox-purple .vp-request span:first-child,.vox-purple [data-vox=session-list] span,.vox-purple [data-vox=visit] span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n.vox-purple [data-vox=switch] small {color:var(--muted);font-size:11px}\n.vox-purple [data-vox=switch] strong {font-size:15px}\n.vox-purple .vp-add {border:1px solid var(--line);background:white}\n.vox-purple [data-vox=context] {width:100%;justify-content:space-between;font-size:12px;color:#675a7d;gap:9px;padding:7px 3px;border-radius:9px;margin-top:5px}\n.vox-purple [data-vox=context] svg {width:15px;height:15px}\n.vox-purple .vp-track {height:6px;flex:1;border-radius:8px;background:#eeeaf5;overflow:hidden}\n.vox-purple .vp-track b {display:block;height:100%;background:linear-gradient(90deg,#ae94ef,#8058d1);border-radius:8px;transition:width .24s}\n.vox-purple .vp-track b[data-level=mid]{background:#b67422}\n.vox-purple .vp-track b[data-level=high]{background:#bd495e}\n.vox-purple [aria-expanded=true]>svg:last-child {transform:rotate(180deg)}\n.vox-purple .vp-chooser,.vox-purple .vp-details {padding:10px;margin:6px 0 0;border-radius:14px;background:#f7f5fc;font-size:13px}\n.vox-purple input[type=search] {background:white;border:1px solid #e1dbef;border-radius:9px;width:100%;padding:7px 9px}\n.vox-purple [data-vox=session-list] {max-height:145px;overflow:auto;margin-top:6px}\n.vox-purple [data-vox=session-list] button {width:100%;padding:8px;border-radius:8px;justify-content:space-between}\n.vox-purple [data-vox=session-list] small {color:var(--muted);flex:none}\n.vox-purple [data-vox=session-list] [aria-current=true] {background:#ebe4fa;color:#6441b1}\n.vox-purple .vp-details p {overflow-wrap:anywhere;margin:0 0 8px;font-size:12px;line-height:1.6}\n.vox-purple [data-vox=parts] {display:flex;gap:10px}\n.vox-purple [data-vox=parts] span {display:grid;flex:1;font-size:11px;color:var(--muted);padding-bottom:9px}\n.vox-purple [data-vox=parts] strong {font-size:14px;color:var(--ink);font-variant-numeric:tabular-nums}\n.vox-purple .vp-details button {padding:5px 10px;font-size:12px;color:var(--accent);border-radius:8px;border:1px solid #dfd4f4;background:white}\n.vox-purple [data-vox=confirm]>div {display:flex;justify-content:flex-end;gap:8px}\n.vox-purple [data-vox=reason],.vox-purple [data-vox=notice]{margin:0 0 0 6px;font-size:11px;color:var(--muted)}\n.vox-purple [data-vox=notice]{margin:8px 0 2px}\n.vox-purple .vp-inbox,.vox-purple .vp-inner {border-top:1px solid var(--line);padding:13px 18px}\n.vox-purple .vp-summary,.vox-purple .vp-title {justify-content:space-between}\n.vox-purple .vp-summary strong,.vox-purple h2 {font:650 14px/1.5 system-ui;margin:0}\n.vox-purple .vp-summary small,.vox-purple .vp-title svg {color:var(--accent)}\n.vox-purple [data-vox=empty] {margin:6px 0 1px;font-size:13px;color:var(--muted)}\n.vox-purple [data-vox=items] {max-height:126px;overflow:auto}\n.vox-purple .vp-request {width:100%;padding:9px;margin-top:6px;text-align:left;justify-content:space-between;background:#f7f4fc;border-radius:10px;font-size:13px}\n.vox-purple .vp-request span+span {color:#725098;flex:none;font-size:12px}\n.vox-purple .vp-badge {font-size:11px;color:var(--muted)}\n.vox-purple .vp-badge i {width:6px;height:6px;background:#a69ab9;border-radius:50%}\n.vox-purple[data-phase=speaking] .vp-badge i {background:#4f9b80}\n.vox-purple .vp-line {font-size:13px;color:#5f546f;line-height:1.6;margin:7px 0 11px;overflow-wrap:anywhere}\n.vox-purple .vp-actions {display:flex;gap:8px}\n.vox-purple .vp-actions button {flex:1;background:#f0ecf8;border-radius:12px;color:#604790;font-size:13px;font-weight:600;padding:9px}\n.vox-purple .vp-actions button:not([data-vox=end]),.vox-purple [data-vox=perform] {color:white;background:#7051b8}\n.vox-purple .vp-actions button:not([data-vox=end]):hover,.vox-purple [data-vox=perform]:hover {background:#5938a3;color:white}\n.vox-purple .vp-note {margin:7px 0 0;color:#847891;font-size:11px;text-align:center}\n.vox-purple .vp-bubble {\n  display:flex;align-items:center;position:relative;gap:4px;\n  background:#f3effd;border-radius:14px;padding:5px 8px;margin-top:6px;\n  --vp-action:#6942ba;\n}\n.vox-purple .vp-bubble[data-kind=complete] {--vp-action:#237c65}\n.vox-purple .vp-bubble [data-vox=visit] {\n  flex:1;min-width:0;border-radius:12px;flex-direction:column;align-items:flex-start;gap:1px;\n  padding:4px 7px;font-size:13px;\n}\n.vox-purple [data-vox=visit] span {max-width:100%;color:#645878}\n.vox-purple [data-vox=visit] strong {font-size:14px;color:var(--vp-action);font-weight:650}\n.vox-purple [data-vox=visit] strong::after {content:'›';margin-left:6px;font:600 17px/1 system-ui}\n.vox-purple [data-vox=dismiss] {color:#76668d;width:27px;height:27px;border-radius:50%;font:18px/1 system-ui}\n.vox-purple [data-vox=dismiss]:hover:enabled,.vox-purple .vp-inbox [data-vox=visit]:hover:enabled {background:#fff}\n.vox-purple>.vp-bubble {\n  position:fixed;left:var(--vp-bl);top:var(--vp-bt);bottom:var(--vp-bb);\n  width:min(222px,calc(100vw - 24px));padding:6px 9px;margin:0;min-height:78px;\n  border-radius:42px;background:white;border:1px solid #e5ddf2;\n  box-shadow:0 6px 23px #3822571c,0 1px 3px #3822570d;\n  transform-origin:var(--vp-tail) 100%;\n}\n.vox-purple>.vp-bubble [data-vox=visit] {padding:6px 0 6px 18px;align-items:center;border-radius:32px}\n.vox-purple>.vp-bubble [data-vox=visit] strong {font-size:16px;line-height:1.5}\n.vox-purple>.vp-bubble [data-vox=dismiss]:hover:enabled {background:#f2effa}\n.vox-purple>.vp-bubble::before,.vox-purple>.vp-bubble::after {\n  content:'';pointer-events:none;position:absolute;border-radius:50%;background:#fff;\n  border:1px solid #e5ddf2;box-shadow:0 3px 7px #39245414;\n}\n.vox-purple>.vp-bubble::before {width:13px;height:13px;left:calc(var(--vp-tail) - 31px);bottom:-13px}\n.vox-purple>.vp-bubble::after {width:7px;height:7px;left:calc(var(--vp-tail) - 14px);bottom:-22px}\n.vox-purple[data-side=left]>.vp-bubble::before {left:calc(var(--vp-tail) + 16px)}\n.vox-purple[data-side=left]>.vp-bubble::after {left:calc(var(--vp-tail) + 5px)}\n.vox-purple[data-edge=below]>.vp-bubble {transform-origin:var(--vp-tail) 0}\n.vox-purple[data-edge=below]>.vp-bubble::before {bottom:auto;top:-13px}\n.vox-purple[data-edge=below]>.vp-bubble::after {bottom:auto;top:-22px}\n@media(max-width:620px) {\n  .vox-purple button.vp-launch,.vox-purple button.vp-launch:hover:enabled {width:88px;height:88px}\n  .vox-purple .vp-launch b {top:0;right:0}\n  .vox-purple[data-side=left] .vp-launch b {left:0}\n  .vox-purple .vp-workspace {padding:8px 13px}\n  .vox-purple .vp-inbox,.vox-purple .vp-inner {padding:11px 14px}\n}\n@media(prefers-reduced-motion:no-preference) {\n  .vox-purple>.vp-bubble {animation:vp-appear .28s cubic-bezier(.15,.86,.38,1.36) both}\n  .vox-purple .vp-launch .vp-avatar {animation:vp-breathe 4.8s ease-in-out infinite}\n  .vox-purple[data-open=no][data-alert]:not([data-alert=\"\"]) .vp-avatar {animation:vp-nudge .55s ease-out,vp-breathe 4.8s .55s ease-in-out infinite}\n  .vox-purple[data-dragging=true] .vp-avatar {animation-play-state:paused!important}\n}\n@media(prefers-reduced-motion:reduce) {\n  .vox-purple * {transition:none!important}\n  .vox-purple .vp-launch[data-press=down] .vp-avatar {filter:brightness(.92) drop-shadow(0 1px 4px #7455af42)}\n}\n@keyframes vp-appear {from{opacity:.35;transform:scale(.84)}to{opacity:1;transform:scale(1)}}\n@keyframes vp-breathe {0%,100%{translate:0 0}50%{translate:0 -3px}}\n@keyframes vp-nudge {0%,100%{translate:0 0}40%{translate:0 -7px}75%{translate:0 1px}}\n/* One local layer, no backdrop; only visible own surfaces take pointer input. */\n.vox-purple.vp-dock-safe {position:fixed;inset:0;z-index:2147482999;isolation:isolate;pointer-events:none}\n.vox-purple.vp-dock-safe > .vp-launch,\n.vox-purple.vp-dock-safe[data-open=yes] > .vp-panel,\n.vox-purple.vp-dock-safe > .vp-bubble:not([hidden]) {pointer-events:auto;-webkit-app-region:no-drag;app-region:no-drag}\n.vox-purple.vp-dock-safe > .vp-launch {z-index:2}\n.vox-purple.vp-dock-safe > .vp-panel {z-index:3;width:var(--vp-pw,354px);overflow-y:auto;overscroll-behavior:contain}\n.vox-purple.vp-dock-safe > .vp-bubble {z-index:3;width:var(--vp-bw,222px);min-height:min(78px,var(--vp-bh,78px));max-height:var(--vp-bh,none)}\n.vox-purple.vp-dock-safe[data-narrow=yes] > .vp-panel header {gap:5px;padding-inline:9px}\n.vox-purple.vp-dock-safe[data-tight=yes] > .vp-panel header .vp-mark {display:none}\n.vox-purple.vp-dock-safe[data-tight=yes] > .vp-panel header .vp-mode {min-width:0;font-size:0}\n.vox-purple.vp-dock-safe[data-tight=yes] > .vp-panel header button {width:25px;flex:none}\n.vox-purple.vp-dock-safe > .vp-panel .vp-actions {flex-wrap:wrap}\n\n.vox-purple .vp-dsh-source {margin:8px 0;border-top:1px solid var(--line);padding-top:8px;color:var(--ink)}\n.vox-purple .vp-dsh-source select {box-sizing:border-box;display:block;width:100%;margin:4px 0 7px;padding:4px 6px;color:var(--ink);font:inherit;border:1px solid var(--line);border-radius:6px;background:white}\n.vox-purple .vp-dsh-source p {margin:4px 0 7px}\n.vox-purple .vp-dsh-source button {border:1px solid var(--line);padding:4px 7px;border-radius:7px;margin:4px 0}\n.vox-purple .vp-dsh-source label {color:var(--ink)}\n.vox-purple.vp-dock-safe > .vp-wake-kill {position:fixed;z-index:4;left:calc(var(--vp-bx,0px) + 4px);top:calc(var(--vp-by,0px) + 5px);width:43px;height:23px;border-radius:11px;background:#542e85;color:white;border:1px solid #fff9;font-size:11px;font-weight:650;pointer-events:auto;-webkit-app-region:no-drag;app-region:no-drag}\n.vox-purple.vp-dock-safe > .vp-wake-kill:hover:enabled {background:#713ca5;color:white}\n.vox-purple .vp-live [data-live=wake] {white-space:nowrap}\n.vox-purple .vp-dsh-reuse {padding:6px 8px;border-radius:9px;background:#f5f0fa}\n.vox-purple .vp-dsh-reuse button {max-width:100%;height:auto;text-align:left;overflow-wrap:anywhere}\n.vox-purple .vp-dsh-choice {font-weight:600;overflow-wrap:anywhere}\n.vox-purple .vp-live[data-flavor=test] [data-live=start] {flex:0 1 auto;padding:5px 10px;font-size:12px}\n\n.vox-purple .vp-model-wake-quick {margin:9px 0 8px;padding:9px;border:1px solid var(--line);border-radius:10px;background:#faf7ff}\n.vox-purple .vp-model-wake-quick .vp-dsh-choice {margin:0 0 6px}\n.vox-purple .vp-model-wake-quick .vp-wake-primary {padding:6px 10px;border-radius:8px;background:#6b4cb8;color:#fff;text-align:left}\n.vox-purple .vp-model-wake-quick .vp-wake-primary:hover:enabled {color:#fff;background:#50338e}\n.vox-purple .vp-model-wake-quick small {display:block;color:var(--muted);line-height:1.4;margin:5px 0}\n.vox-purple .vp-model-wake-quick .vp-dsh-reuse button {padding:3px 5px;margin:2px 4px 0 0;border:1px solid var(--line);border-radius:6px}\n.vox-purple .vp-model-wake-quick .vp-dsh-reuse p {margin:4px 0 0;line-height:1.4}\n\n.vox-purple .vp-manual-consent {position:relative;scroll-margin-block:4.2em 1.5em;margin:9px 0;padding:9px 10px;border:1px solid #9479cc;border-radius:11px;background:#f9f5ff;box-shadow:0 4px 16px #3e2a6326;color:var(--ink)}\n.vox-purple .vp-manual-consent strong {font-weight:700}\n.vox-purple .vp-manual-consent p {margin:4px 0;font-size:.94em;overflow-wrap:anywhere}\n.vox-purple .vp-manual-opt {display:flex;gap:6px;align-items:center;margin:7px 0}\n.vox-purple .vp-manual-opt input[type=checkbox] {appearance:auto;accent-color:#6b4cb8;width:15px;height:15px}\n.vox-purple .vp-manual-actions {display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}\n.vox-purple .vp-manual-actions button,.vox-purple .vp-manual-revoke button {padding:4px 7px;border:1px solid var(--line);border-radius:7px}\n.vox-purple .vp-manual-actions [data-vp-manual=continue] {background:#6147a5;color:white}\n.vox-purple .vp-manual-actions [data-vp-manual=continue]:hover:enabled {color:white;background:#50338e}\n.vox-purple .vp-manual-revoke small:not(:empty) {display:block;margin-top:6px}\n\n.vox-purple .vp-voice-memory {display:flex;align-items:center;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;margin:0 0 8px;padding:5px 8px;border-radius:9px;background:#f8f6fb;font-size:12px}\n.vox-purple .vp-voice-memory[data-enabled=true] {background:#f1ebff;color:#563593}\n.vox-purple .vp-voice-memory label {display:flex;align-items:center;gap:6px;min-height:24px;cursor:pointer;font-weight:600}\n.vox-purple .vp-voice-memory input[type=checkbox] {appearance:auto;accent-color:#6746b1;width:15px;height:15px}\n.vox-purple .vp-voice-memory span {font-size:11px;color:#675b79}\n.vox-purple .vp-voice-memory small {flex:1 0 100%;font-size:12px;line-height:1.5}\n.vox-purple .vp-live [data-live=main] {max-height:6.4em;overflow:auto;line-height:1.6;overscroll-behavior:contain}\n.vox-purple .vp-live [data-live=notice] {margin:0 0 8px;padding:5px 8px;text-align:left;border-radius:7px;background:#fff4dc;color:#774208;font-size:12px}\n\n/* One caption and the call controls stay in view while the mic is on. */\n.vox-purple.vp-voice-home:not(.vp-show-sessions) .vp-workspace,\n.vox-purple.vp-voice-home:not(.vp-show-sessions) .vp-inbox:not(:has(.vp-bubble:not([hidden]))),\n.vox-purple.vp-voice-active :is(.vp-workspace,.vp-inbox,.vp-voice-config,.vp-model-wake-quick,.vp-voice-memory),\n.vox-purple.vp-voice-active .vp-live > .vp-note:not([role=alert]),\n.vox-purple.vp-voice-active header button:not([data-vox=close]) {display:none!important}\n.vox-purple.vp-voice-active .vp-live {padding:14px 18px 17px}\n.vox-purple.vp-voice-active .vp-live [data-live=main] {font-size:15px;color:#39295b;min-height:1.65em;margin:12px 0 16px;line-height:1.65}\n.vox-purple.vp-voice-active .vp-live .vp-badge {padding:3px 10px;background:#f4effb;color:#624796;border-radius:15px}\n.vox-purple.vp-voice-active .vp-actions [data-live=interrupt] {color:#583a98;background:#f3effa}\n.vox-purple.vp-voice-active .vp-actions [data-live=interrupt]:hover {color:#432480;background:#e8dff8}\n.vox-purple.vp-voice-home [data-vox=sessions-toggle][aria-expanded=true] {background:white;color:#563b9a}\n.vox-purple.vp-voice-home header {gap:6px}\n.vox-purple.vp-voice-home .vp-mode {white-space:nowrap;min-width:0;overflow:hidden}\n.vox-purple.vp-voice-home[data-narrow=yes] .vp-mode {font-size:0}\n.vox-purple.vp-voice-home:not(.vp-show-sessions) .vp-inbox .vp-summary {display:none}\n\n.vox-purple {--vp-from-y:0px;--vp-origin-y:50%;--vp-reminder-y:0px;}\n.vox-purple[data-panel-edge=above] {--vp-from-y:7px;--vp-origin-y:100%}\n.vox-purple[data-panel-edge=below] {--vp-from-y:-7px;--vp-origin-y:0%}\n.vox-purple[data-edge=above] {--vp-reminder-y:6px}\n.vox-purple[data-edge=below] {--vp-reminder-y:-6px}\n.vox-purple[data-edge=side]>.vp-bubble::before,\n.vox-purple[data-edge=side]>.vp-bubble::after {display:none}\n.vox-purple[data-open=yes]>.vp-panel {transform-origin:var(--vp-grip,50%) var(--vp-origin-y)}\n@media (prefers-reduced-motion:no-preference){\n  .vox-purple[data-open=yes]>.vp-panel {animation:vp-pop-from-anchor .20s cubic-bezier(.24,.80,.34,1.04) both}\n  .vox-purple>.vp-bubble:not([hidden]) {animation:vp-bubble-from-anchor .20s cubic-bezier(.24,.80,.34,1.04) both}\n}\n@keyframes vp-pop-from-anchor {\n  from{opacity:0;transform:translateY(var(--vp-from-y)) scale(.97)}\n  to{opacity:1;transform:none}\n}\n@keyframes vp-bubble-from-anchor {\n  from{opacity:.3;transform:translateY(var(--vp-reminder-y)) scale(.92)}\n  to{opacity:1;transform:none}\n}\n\n.vox-purple .vp72-voice-failed{padding:6px 8px;margin:3px 0 5px;border:.5px solid var(--line);border-radius:8px;color:var(--ink);text-align:left;}\n.vox-purple .vp72-voice-failed p{margin:3px 0;overflow-wrap:anywhere;user-select:text;}\n.vox-purple .vp72-voice-failed p[data-vp72-voice-text]{max-height:8em;overflow:auto;}\n.vox-purple .vp72-voice-failed button{border:1px solid var(--line);padding:3px 6px;border-radius:6px;}\n.vox-purple .vp72-voice-failed small{display:block;color:var(--muted);}\n";
+const dailyPortraitOptions={"allowLive2D":false,"portraitSrc":__XIAOZI_PORTRAIT__,"kittenSrc":__XIAOZI_MARK__};
+// Render through DSH's plugin slot. All actual messages stay in the native session view.
+// Native DSH global sidebar entry. Never start a session, pin a session, or run a prompt.
+const purpleWorkbenchId='voxdesk-workbench';
+// Shared with the local ASR route. Never reinterpret model output, session
+// titles or Markdown as commands. Navigation needs a whole, explicit request.
+function parsePurplePendingCommand(text){
+  if(typeof text!=='string')return null;
+  const clean=text.normalize('NFKC').replace(/[\s\p{Cf}]/gu,'').replace(/^小[紫子籽资][,、。!！:]*(?=小[紫子籽资])/u,'')
+    .replace(/^(?:小[紫子籽资]){1,2}[,、。!！:]*/u,'').replace(/[,。!?、.]+$/u,'');
+  const cmd=clean.replace(/^(?:麻烦你?|请你?|你?(?:能不能|可不可以|能|可以))?(?:帮我|给我|替我|我想要?|我要)?[,、:]*/u,'')
+    .replace(/(?:一下子?|好吗|好么|可以吗|吧|呀|啊|呢|嘛|吗)$/u,'');
+  if(!cmd)return null;
+  if(/^继续(?:读|念|播报|报|说)?(?:待办|代办|待处理|剩下的|剩余的)?$/u.test(cmd))
+    return {kind:'resume',explicit:/待办|代办|待处理|剩下的|剩余的/u.test(cmd)};
+  const denied={kind:'blocked'};
+  if(/^(?:请|帮我|替我|把|将|给|去|自动|直接|全部|一键|确认){0,3}(?:批准|授权|审批|同意|拒绝|通过|放行|执行|删除|清空|勾选|关闭|修改|提交|完成)(?:它|这个|那个|这条|那条|所有|全部|第|待办|代办|待处理|会话|申请|请求|操作|任务|$)/u.test(cmd)
+      ||/(?:帮我|替我|代我|自动|直接|全部|一键|点击|点一下|点下|按下|按一下)(?:点一下|点下|点击|去|按下|按一下|选择|选|点|按|把它|都|先|全部|自动|直接|一键){0,3}(?:批准|授权|审批|同意|拒绝|放行|批了|批掉|批一下)/u.test(clean))return denied;
+  // Catch both word orders, including common ASR phrasing. A compound
+  // request must not trigger even the otherwise safe navigation portion.
+  if(/第[零〇一二三四五六七八九十百两\d]+(?:条|件|项|个|号)/u.test(cmd)
+    && /(?:批|通过|授[权權]|同意|拒绝|执行|删除|提交|处理掉|完成|确认|放行|选[择中]|点[击掉]|替我|勾选|修改|关掉|关闭|解决|驳回|批准|回复|发送)/u.test(cmd))return denied;
+  const open=cmd.match(/^(?:打开|进入|前往|跳到|跳转到|切到|切换到|转到|带我去|带我到|回到|回去看)(.+)$/u)
+    ||cmd.match(/^把(第[零〇一二三四五六七八九十百两\d]+(?:条|件|项|个|号)(?:待办|代办|待处理|会话)?)(?:给我|帮我)?打开$/u);
+  if(open){
+    const target=open[1].replace(/^(?:我的)?(?:待办|代办|待处理)(?:清单|列表)?(?:里面|中的|里的|中|里|的)?/u,'');
+    if(/^(?:它|这条|那条|这个|那个|唯一的|等我处理的|等我的|原)?(?:会话|待办|代办|待处理)?$/u.test(target)&&target)
+      return {kind:'open'};
+    const match=target.match(/^第([零〇一二三四五六七八九十百两\d]+)(?:条|件|项|个|号)?(?:待办|代办|待处理|会话|任务|对话)?(?:的?原会话)?$/u);
+    if(match){
+      const num=match[1].replace(/两/gu,'二');
+      const digit=n=>'零一二三四五六七八九'.indexOf(n||'零');
+      const cn=num.match(/^(?:([一二三四五六七八九])百(?=$|零[一二三四五六七八九]$|[一二三四五六七八九]十)零?)?(?:([一二三四五六七八九]?)十)?([一二三四五六七八九]?)$/u);
+      const ordinal=/^\d{1,6}$/u.test(num)?Number(num):cn?
+        digit(cn[1])*100+(cn[2]===''?1:digit(cn[2]))*10+digit(cn[3]):0;
+      return {kind:'open',ordinal};
+    }
+    if(/^第|^(?:刚才|刚刚|上一|下一)|(?:然后|并且|批准|授权|同意|拒绝|执行|删除|清空|勾选|提交|放行|审批)/u.test(target))return denied;
+    const named=target.match(/^(?:会话|对话)?[「“"『《](.+)[」”"』》](?:的?会话)?$/u);
+    const title=named?.[1]??target.replace(/^(?:会话|对话|标题为)[:：]?|(?:的?会话|的?对话)$/gu,'');
+    if(title&&title.length<=120&&!/[,;。!?、]/u.test(title))return {kind:'open',title};
+    if(target)return denied;
+  }
+  // Unsupported or mixed work requests stay local; no implicit second action.
+  const query=cmd.replace(/[,:、]/gu,'');
+  const about=/(?:待办|代办|待处理|待确认|待审核|待审批|待授权|待回复|待回答|待判断|待选择)/u.test(query);
+  const waiting=/(?:有啥|有什么|有几[件个项]|哪些|多少|几件|列出|列一下|查查|看看).{0,12}(?:未|没|没有|还没|还要|需要|该我|要|等我|得)(?:我来?|人)?(?:处理|审核|审批|确认|授权|判断|回复|选择|做完|解决)|(?:任务|事情|工作|事项|几件事|几项).{0,8}(?:需要|还要|要|该)(?:我来?|人)?处理|(?:会话|对话|事情|任务|哪些|什么|有啥|谁|哪个|几条|几件|多少).{0,18}(?:等我|等着我|需要我|要我|轮到我)|(?:需要我|要我|等我|等着我).{0,12}(?:会话|对话|处理|授权|判断|确认|回复|介入|出手)/u.test(query);
+  if((about||waiting)&&query.length<=64
+    && !/(?:不要|别|不用|不能|取消|批准|执行|删除|修改|清空|提交|同意|拒绝|放行|代替|做主|标记|然后|并|发给|发送|上传|转发|密码|密钥|模板|怎么写|是什么|解释|第|[;。!?])/u.test(query)
+    && /^(?:现在|目前|今天|还|正|当前|我|DSH|所有|全部|有|能|请|帮我|给我|都|看|查|列|显示|说|告诉我|念|读|播报|报|打开|一共|剩下|剩余|需要|哪|什么|多少|几|谁|啥|会话|对话|等我|等着我|要我|轮到我|待|代办)/iu.test(query))
+    return purplePendingListOutsideOwner(text)?{kind:'blocked',reason:'scope'}:{kind:'list'};
+  if(/(?:第[零〇一二三四五六七八九十百两\d]+(?:条|件|项|个|号)?|刚才那条|刚刚那条|这一条|那一条)/u.test(query)
+    && /(?:打开|进入|跳到|跳转|切到|切换|带我|原对话|详情|状态|情况|处理|操作)/u.test(query))return denied;
+  if(about||waiting||/(?:会话|帮我批|替我批|待核实|等待授权|等你判断|需要你手动处理|第[零〇一二三四五六七八九十百两\d]+(?:条|件|项|个)(?:的?原会话)?(?:帮我|授权|批准|通过|同意|执行|$))/u.test(query))return denied;
+  return null;
+}
+const purplePendingLabels=Object.freeze({approval:'等待授权',choice:'等你判断',manual:'需要你手动处理'});
+function purplePendingTitle(title){
+  return String(title).replace(/[\s\p{Cc}\p{Cf}]+/gu,' ').trim().slice(0,120)||'未命名会话';
+}
+function purplePendingLine(row,i){
+  return '第'+(i+1)+'条，'+purplePendingTitle(row.title)+'，'+purplePendingLabels[row.kind]+(row.uncertain?'，待核实':'');
+}
+function createPurplePendingCommands(channel){
+  // An ordinal always refers to the last list the user was shown, never to
+  // today's mutable array index. Keep only identities across commands.
+  let pinned=null;
+  const pin=rows=>{pinned=rows.map(({key,sessionId,since})=>({key,sessionId,since}))};
+  const reset=()=>{pinned=null};
+  const result=(kind,headline,rows=[])=>({kind,headline,rows,text:[headline,...rows.map(purplePendingLine)].join('\n')});
+  const error=message=>result('error',message);
+  const unavailable=()=>error('暂时无法核实待处理或当前无权访问。请稍后再查。');
+  function execute(text,authorized=true){
+    const command=parsePurplePendingCommand(text);
+    if(!command||command.kind==='resume'&&!command.explicit&&!pinned){reset();return null}
+    if(authorized!==true){reset();return unavailable()}
+    if(command.kind==='blocked')return result('blocked',command.reason==='scope'?
+      '我只能查你有权访问的个人待办，不能查全组或他人的待办。':
+      '我只能在本机查待办、打开原会话。请回原会话自行授权或处理。');
+    try{
+      const {phase,pending:rows}=channel.readPending();
+      const ready=phase==='ready'||phase==='partial';
+      if(command.kind==='list'||command.kind==='resume'){
+        if(!ready||!rows.length&&phase!=='ready'){
+          reset();
+          return rows.length?result('error','暂时无法核实，以下为上次的待处理。请稍后再查。',rows):unavailable();
+        }
+        pin(rows);
+        const hint=phase==='partial'?'部分会话待核实。':'';
+        return result('list',rows.length?'有 '+rows.length+' 个会话等你处理，按首次发现时间排列。'+hint:'没有会话等你处理。',rows);
+      }
+      if(!ready)return unavailable();
+      let row;
+      if(command.ordinal!==undefined){
+        if(!pinned)return error('请先输入「查待办」，再按清单序号打开。');
+        if(!pinned.length)return error('上次清单没有待处理。可以重新查待办。');
+        row=pinned[command.ordinal-1];
+        if(!row)return error('上次清单没有这个序号。请输入 1 至 '+pinned.length+'，例如「打开第一条」。');
+      }else{
+        const norm=s=>s.normalize('NFKC').toLowerCase().replace(/[\s\p{Cf}]/gu,'');
+        const title=command.title&&norm(command.title);
+        const found=title?rows.filter(item=>norm(item.title).includes(title)):rows;
+        if(!found.length)return phase!=='ready'?unavailable():error(rows.length?
+          '没有匹配的待处理会话。请查待办后按序号打开。':'没有会话等你处理。');
+        if(found.length!==1)return error('有多个匹配的会话。请先查待办，再说要打开第几条。');
+        row=found[0];
+        if(!title&&pinned&&(pinned.length!==1||pinned[0].key!==row.key))
+          return error('清单已变化或指代不明。请重新查待办，再按序号打开。');
+      }
+      if(!channel.openVerified(row))return error('这条待办可能已处理、已不可见或暂时无法打开。请重新查待办。');
+      return {...result('open','已打开原会话，请在那里处理。'),openedKey:row.key};
+    }catch{return unavailable()}
+  }
+  return Object.assign(execute,{pin,reset});
+}
+function parsePurpleSpokenAction(text,active){
+  const parsed=parsePurplePendingCommand(text);
+  if(parsed)return parsed.kind==='resume'&&!parsed.explicit&&!active?null:parsed;
+  if(!active)return null;
+  const value=text.normalize('NFKC').replace(/[\s\p{P}\p{Cf}]/gu,'');
+  if(/^(?:小[紫子]){0,2}(?:先)?(?:暂停|暂停播报|停|停下|停一停|停一下|等一下|别读了|先别说了)$/u.test(value))return {kind:'pause'};
+  if(/^(?:第?[零〇一二三四五六七八九十百两\d]+(?:条|件|项|个|号)?|这条|那条|下一条|上一条|刚才那条|打开|同意|拒绝|确认|批准|通过|授权|全部通过|都同意)(?:吧|呢|吗|呀|啊)?$/u.test(value))return {kind:'blocked'};
+  return null;
+}
+// One private cursor per desktop renderer. It is never published on window,
+// persisted, shared with chat or sent to a provider. A portal closing stops the
+// microphone as before. For two minutes only read/skipped keys may be resumed
+// after a fresh, user-authorized mic start. Never carry old ordinal bindings.
+function createPurpleSpokenQueue(channel){
+  const resolve=createPurplePendingCommands(channel);
+  const labels=new Map([['approval','等你授权'],['choice','等你选择'],['manual','需要你手动处理']]);
+  const done=new Set(),stamp=r=>JSON.stringify([r.key,r.since]);
+  let plan=[],inFlight=null,expires=0,expiryTimer;
+  const line=(text,more=false)=>({text,more});
+  function release(){
+    plan=[];inFlight=null;resolve.reset();
+  }
+  function reset(){
+    clearTimeout(expiryTimer);expires=0;done.clear();release();
+  }
+  function touch(){
+    clearTimeout(expiryTimer);
+    expires=Date.now()+120000;
+    expiryTimer=setTimeout(reset,120000);
+    expiryTimer.unref?.();
+  }
+  function canResume(){
+    if(expires&&expires<=Date.now())reset();
+    return !!expires;
+  }
+  function read(){
+    const s=channel?.readPending?.();
+    if(!['ready','partial'].includes(s?.phase)||!Array.isArray(s.pending)||
+      (s.phase==='partial'&&!s.pending.length))throw Error('unavailable');
+    const keys=new Set(),sessions=new Set();
+    let time=-Infinity;
+    for(const row of s.pending){
+      if(!row||typeof row.key!=='string'||!row.key||typeof row.sessionId!=='string'||!row.sessionId||
+        typeof row.title!=='string'||!row.title.trim()||!labels.has(row.kind)||typeof row.uncertain!=='boolean'||
+        !Number.isFinite(row.since)||row.since<time||keys.has(row.key)||sessions.has(row.sessionId))
+        throw Error('invalid pending state');
+      keys.add(row.key);sessions.add(row.sessionId);time=row.since;
+    }
+    return s.pending;
+  }
+  function fail(){
+    release();
+    return line('暂时无法核实待办，请稍后再问。');
+  }
+  function titleOf(row){
+    // Titles are opaque, untrusted labels, never a source of actions.
+    const clean=Array.from(row.title.normalize('NFKC')
+      .replace(/(?:https?:\/\/|www\.)\S+/giu,'')
+      .replace(/[^\p{L}\p{N} ·_-]/gu,' ').replace(/\s+/gu,' ').trim()).slice(0,48).join('');
+    return clean&&!/^(?:小[紫子]|打开|进入|批准|同意|授权|执行|继续)/u.test(clean)?clean:'未命名会话';
+  }
+  function item(rows,intro=''){
+    const current=new Map(rows.map(row=>[stamp(row),row]));
+    const index=plan.findIndex(key=>!done.has(key)&&current.has(key));
+    if(index<0)return line('剩下的待办已经处理完了。');
+    const row=current.get(plan[index]);
+    const more=plan.some((key,i)=>i>index&&!done.has(key)&&current.has(key));
+    inFlight=stamp(row);
+    const state=row.uncertain?'状态待核实':labels.get(row.kind);
+    return line(intro+'第'+(index+1)+'条，「'+titleOf(row)+'」，'+state+'。',more);
+  }
+  function begin(text){
+    const action=parsePurpleSpokenAction(text,canResume());
+    inFlight=null;
+    if(!action)return fail();
+    try{
+      if(action.kind==='pause'){touch();return line('好，先停在这里。')}
+      if(action.kind==='blocked')return line(action.reason==='scope'?
+        '我只能查你有权访问的个人待办，不能查全组或他人的待办。':
+        '请说清要打开哪一条。授权和处理请回原会话操作。');
+      const rows=read();
+      if(action.kind==='open'){
+        const result=resolve(text,true);
+        if(result?.kind==='open'&&result.openedKey&&rows.some(row=>row.key===result.openedKey)){
+          done.add(stamp(rows.find(row=>row.key===result.openedKey)));touch();
+          return line('已打开原会话，播报暂停。');
+        }
+        return line(result?.text?.replace(/例如「[^」]+」。/gu,'')||'没有唯一匹配的待办，请重新查待办。');
+      }
+      const resuming=action.kind==='resume';
+      if(!resuming)reset();
+      else if(!canResume())return line('暂时没有可以继续的播报，请先查待办。');
+      const remaining=rows.filter(r=>!done.has(stamp(r)));
+      plan=remaining.map(stamp);resolve.pin(remaining);touch();
+      if(!plan.length)return line(resuming?'没有未读的待办了。':'没有会话等你处理。');
+      return item(remaining,(resuming?'剩余':'共')+plan.length+'条待办，'+(resuming?'重新编号。':''));
+    }catch{return fail()}
+  }
+  function played(){
+    if(inFlight){done.add(inFlight);inFlight=null;touch()}
+  }
+  function next(){
+    if(inFlight||!plan.length||!canResume())return fail();
+    try{return item(read())}catch{return fail()}
+  }
+  function stillVisible(){
+    try{return !inFlight||read().some(r=>stamp(r)===inFlight)}catch{return false}
+  }
+  return {begin,next,played,canResume,stillVisible,release,reset};
+}
+// Consume only the already-authorized native projections. No event-journal
+// reads, remote requests, workspace scans, messages or model calls.
+function createPurpleWorkEvidence({now=()=>Date.now(),zone:configuredZone}={}){
+  const cap=384,ttl=7*86400000;
+  const iso=stamp=>Number.isSafeInteger(stamp)&&stamp>0;
+  const token=x=>typeof x==='string'&&x.length>0&&x.length<=384&&!/[\u0000-\u001f\u007f]/u.test(x);
+  const phases=new Set(['active','paused','blocked','complete']);
+  const needsLabel={approval:'等待授权',choice:'等你判断',manual:'需要你手动处理'};
+  const cleanLabel=x=>typeof x==='string'?x.replace(/[\p{Cc}\p{Cf}]+/gu,' ').trim().slice(0,120):'';
+
+  let start=now(),clockZone='',formatter,seenLocal=false,revision=0,builtRevision=-1;
+  let phase='loading',rows=[],snapshotValue=null,signature=null;
+  const seen=new Map(),high=new Map(),done=new Map(),waits=new Map();
+  function zone(){
+    try{return configuredZone??Intl.DateTimeFormat().resolvedOptions().timeZone??'UTC'}catch{return 'UTC'}
+  }
+  function date(stamp,z){
+    if(!formatter||z!==clockZone){
+      clockZone=z;
+      try{formatter=new Intl.DateTimeFormat('en-CA',{timeZone:z,year:'numeric',month:'2-digit',day:'2-digit'})}
+      catch{clockZone='UTC';formatter=new Intl.DateTimeFormat('en-CA',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'})}
+    }
+    const parts=formatter.formatToParts(stamp);
+    return ['year','month','day'].map(k=>parts.find(p=>p.type===k)?.value).join('-');
+  }
+  function evict(map){
+    if(map.size<=cap)return false;
+    let removed=false;
+    for(const id of map.keys()){
+      if(map.size<=cap)break;
+      map.delete(id);removed=true;
+    }
+    return removed;
+  }
+  function accept(input){
+    const age=now(),source=input?.rows;
+    if(!Array.isArray(source))return;
+    phase=input.phase;revision++;
+    const trustworthy=phase==='ready'||phase==='partial';
+
+    if(trustworthy&&!seenLocal){seenLocal=true;}
+    const fresh=new Set(source.map(r=>r.id)),revoked=input.revoked??new Set();
+    for(const id of seen.keys())if(!trustworthy||!fresh.has(id)||revoked.has(id))seen.delete(id);
+    for(const id of high.keys())if(revoked.has(id)||trustworthy&&!fresh.has(id))high.delete(id);
+    for(const [id,value] of done){
+      if(revoked.has(id)||trustworthy&&!fresh.has(id)||value.at<age-ttl){
+        done.delete(id);
+      }
+    }
+    for(const id of waits.keys())if(revoked.has(id)||trustworthy&&!fresh.has(id)){
+      waits.delete(id);
+    }
+    // If the current catalogue is in outage, retain only the already visible
+    // rows passed by the bridge. Do not bridge a gap into a completion event.
+    if(!trustworthy){
+      rows=rows.filter(row=>fresh.has(row.sessionId)&&!revoked.has(row.sessionId))
+        .map(row=>({...row,uncertain:true}));
+
+      return;
+    }
+    const next=[];
+    for(const src of source){
+      if(!token(src.id)||revoked.has(src.id))continue;
+      let cur=src.goal,staleGoal=false;
+      const before=seen.get(src.id);
+      if(cur&&token(cur.id)&&phases.has(cur.phase)&&Number.isSafeInteger(cur.revision)&&cur.revision>=1){
+        const prior=high.get(src.id)??new Map(),known=prior.get(cur.id);
+        const mutation=iso(cur.updatedAt)&&cur.updatedAt<=age;
+        const stale=known&&(cur.revision<known.revision||cur.revision===known.revision&&
+          (cur.phase!==known.phase||cur.updatedAt!==known.updatedAt))||
+          before&&before.id!==cur.id&&iso(before.updatedAt)&&mutation&&cur.updatedAt<before.updatedAt;
+        if(stale){
+          cur=before??null;staleGoal=true;
+        }else{
+          // updatedAt is the latest mutation, not a generic timestamp for
+          // a finished task. An immediate, uninterrupted revision transition
+          // identifies exactly which goal mutation marked it complete.
+          if(cur.phase==='complete'&&before?.id===cur.id&&before.phase!=='complete'&&
+            known?.revision===before.revision&&known.phase===before.phase&&
+            cur.revision===before.revision+1&&mutation&&iso(before.updatedAt)&&cur.updatedAt>=before.updatedAt){
+            const old=done.get(src.id);
+            if(!old||old.at<cur.updatedAt){
+              done.delete(src.id);done.set(src.id,{goal:cur.id,at:cur.updatedAt});
+            }
+          }
+          if(!known||cur.revision>known.revision){
+            prior.delete(cur.id);prior.set(cur.id,cur);
+            while(prior.size>12)prior.delete(prior.keys().next().value);
+            high.set(src.id,prior);
+          }
+          seen.set(src.id,cur);
+        }
+      }else{
+        // A cold/absent projection is not a watchable revision interval.
+        seen.delete(src.id);
+        if(!cur||!token(cur.id)||!phases.has(cur.phase))cur=null;
+      }
+      const pending=Array.isArray(src.pending)?src.pending.filter(row=>needsLabel[row.kind]):[];
+      let memo=waits.get(src.id);
+      if(!memo)memo=new Map();
+      let nextMemo=new Map();
+      const since=[];
+      for(const wait of pending){
+        const proof=token(wait.proof)?wait.proof:null;
+        const initial=iso(wait.since)&&wait.since<=age?wait.since:age;
+        const prior=proof?memo.get(proof):null;
+        const first=prior&&prior<=age&&prior>=age-ttl?Math.min(prior,initial):initial;
+        if(proof&&nextMemo.size<12)nextMemo.set(proof,first);
+        since.push(first);
+      }
+      // A kind-only temporary state failure must not discard the durable
+      // waiting clock for an exact question or goal.
+      if(src.uncertain)for(const [proof,t] of memo)
+        if(nextMemo.size<12&&!nextMemo.has(proof)&&t>=age-ttl)nextMemo.set(proof,t);
+      if(nextMemo.size!==memo.size||[...nextMemo].some(([proof,t])=>memo.get(proof)!==t)){
+        ;
+        if(nextMemo.size){waits.delete(src.id);waits.set(src.id,nextMemo)}
+        else waits.delete(src.id);
+      }
+      const evidence=done.get(src.id),waiting=!!pending.length;
+      const state=waiting?'waiting':src.running===true?'running':cur?.phase==='complete'?'completed':'unknown';
+      const uncertain=waiting&&pending.some(r=>r.uncertain===true)||src.uncertain===true||staleGoal;
+      const labels=[...new Set(pending.map(r=>needsLabel[r.kind]))];
+      const title=cleanLabel(src.title)||'未命名会话';
+      const isCurrent=!!evidence&&cur?.id===evidence.goal&&cur.phase==='complete';
+      const latest=isCurrent?'DSH 目标已明确完成':cur?.phase==='complete'?'DSH 目标显示已完成，完成日期未核实':
+        cur?.phase==='paused'?(evidence?'上一目标已明确完成，当前目标已暂停':'DSH 目标已暂停，暂无可核实结果'):
+        evidence?'上一目标已明确完成，当前结果未核实':'暂无可核实结果';
+      const latestAt=cur?.phase==='complete'&&!isCurrent?null:evidence?.at??null;
+      const row={sessionId:src.id,key:'work:'+src.id,title,state,latest,latestAt,
+        needs:labels.length?labels.join('、'):null,waitSince:since.length?Math.min(...since):null,uncertain};
+      next.push(row);
+    }
+    rows=next;
+    evict(done);
+    evict(waits);
+
+  }
+  function build(base,visible,scopePhase,z,day,age){
+    const sessions=(visible?base.filter(r=>visible.has(r.sessionId)):base).map(row=>
+      Object.freeze({...row,legacy:row.state==='waiting'&&row.waitSince!==null&&date(row.waitSince,z)<day}));
+    const completed=[],running=[],waiting=[];
+    for(const row of sessions){
+      const historic=done.get(row.sessionId);
+      if(historic&&historic.at<=age&&date(historic.at,z)===day){
+        completed.push(Object.freeze({...row,key:'work-done:'+row.sessionId+':'+historic.goal+':'+historic.at,
+          state:'completed',latest:'DSH 目标已明确完成',latestAt:historic.at,needs:null,waitSince:null,legacy:false}));
+      }
+      if(row.state==='running')running.push(row);
+      if(row.state==='waiting')waiting.push(row);
+    }
+    completed.sort((a,b)=>b.latestAt-a.latestAt);
+    waiting.sort((a,b)=>(a.waitSince??Infinity)-(b.waitSince??Infinity));
+    return Object.freeze({phase:scopePhase,day,zone:z,startedAt:start,scope:'personal-visible',
+      sessions:Object.freeze(sessions),report:Object.freeze({
+        completed:Object.freeze(completed),running:Object.freeze(running),waiting:Object.freeze(waiting)
+      })});
+  }
+  function snapshot(visible,forceEmpty=false){
+    const age=now(),z=zone(),day=date(age,z);
+    if(visible||forceEmpty)return build(forceEmpty?[]:rows,visible,forceEmpty?'loading':phase,z,day,age);
+    if(snapshotValue&&builtRevision===revision&&snapshotValue.day===day&&snapshotValue.zone===z)return snapshotValue;
+    const next=build(rows,null,phase,z,day,age);
+    const nextSig=JSON.stringify(next);
+    if(!snapshotValue||signature!==nextSig){snapshotValue=next;signature=nextSig}
+    builtRevision=revision;
+    return snapshotValue;
+  }
+  function stop(){
+    rows=[];seen.clear();high.clear();phase='loading';revision++;
+    done.clear();waits.clear();
+  }
+  function revoke(id){
+    seen.delete(id);high.delete(id);done.delete(id);waits.delete(id);
+    rows=rows.filter(row=>row.sessionId!==id);revision++;
+
+  }
+  return {accept,snapshot,stop,revoke};
+}
+// Optional manual-chat voice summary. No dynamic titles, labels, IDs or
+// transcript content ever reach audio. Recheck the projection before each
+// frame boundary so catalogue or authorization changes stop an old readout.
+function summarizePurpleSpokenWork(channel,text){
+  const give=(text,stamp=null)=>({text,more:false,stamp});
+  const unavailable=()=>give('暂时无法核实工作情况，请到小紫工作台查看。');
+  try{
+    const command=parsePurpleWorkCommand(text);
+    if(!command)return unavailable();
+    if(!['report','overview','progress'].includes(command.kind))
+      return give('我只能在本机查看日报和会话进度。');
+    const visible=channel.readWork();
+    if(!['ready','partial'].includes(visible?.phase)||!Array.isArray(visible.sessions))return unavailable();
+    const reply=createPurpleWorkCommands({readWork:()=>visible})(text);
+    if(!reply)return unavailable();
+    if(reply.kind==='choose')
+      return give('有多个匹配的会话。请在工作台确认，或说出完整标题。');
+    if(reply.kind==='error'||reply.kind==='blocked')return unavailable();
+    const groups=command.kind==='report'?
+      [visible.report?.completed,visible.report?.running,visible.report?.waiting]:
+      [reply.rows];
+    const counts=new Map([['completed',0],['running',0],['waiting',0],['unknown',0]]);
+    const stamps=[];
+    for(const group of groups){
+      if(!Array.isArray(group))return unavailable();
+      const seen=new Set();
+      for(const row of group){
+        if(typeof row?.sessionId!=='string'||!row.sessionId||typeof row.key!=='string'||!row.key||
+          typeof row?.uncertain!=='boolean'||!counts.has(row?.state)||seen.has(row.sessionId))return unavailable();
+        seen.add(row.sessionId);
+        // Only same-session/same-evidence rows from the current scoped view.
+        if(!visible.sessions.some(r=>r.sessionId===row.sessionId))return unavailable();
+        const state=row.uncertain?'unknown':row.state;
+        counts.set(state,counts.get(state)+1);
+        stamps.push(JSON.stringify([row.sessionId,row.key,state]));
+      }
+    }
+    const stamp=JSON.stringify([visible.phase,visible.day,stamps.sort()]);
+    if(command.kind==='progress'){
+      if(reply.kind!=='progress'||reply.rows.length!==1)return unavailable();
+      if(counts.get('unknown'))return give('这个会话的状态待核实。请到小紫工作台查看。',stamp);
+      if(counts.get('completed'))return give('这个会话的目标显示已完成。可在工作台查看。',stamp);
+      if(counts.get('running'))return give('这个会话还在进行中。更多信息在工作台。',stamp);
+      if(counts.get('waiting'))return give('这个会话在等你处理。请到原会话查看。',stamp);
+      return unavailable();
+    }
+    if(!['report','overview'].includes(reply.kind))return unavailable();
+    const suffix=visible.phase==='partial'||counts.get('unknown')?'。部分状态尚待核实。':'。';
+    const prefix=command.kind==='report'?'根据小紫今天观察到的工作':'根据当前可以核实的状态';
+    if(command.kind==='overview'&&command.filter==='running')
+      return give(prefix+'，有'+counts.get('running')+'个会话还在进行中'+suffix,stamp);
+    return give(prefix+'，已完成'+counts.get('completed')+'项，进行中'+counts.get('running')+'项，待你处理'+counts.get('waiting')+'项'+suffix,stamp);
+  }catch{return unavailable()}
+}
+function createPurpleWorkbenchChannel(){
+  const empty=Object.freeze({phase:'loading',pending:Object.freeze([])});
+  const watchers=new Set(),workWatchers=new Set(),work=createPurpleWorkEvidence();
+  let value=empty,navigate=null,check=null,lastWork=work.snapshot(),dayTimer=0;
+  function refreshWorkDay(){
+    const next=work.snapshot();
+    if(next===lastWork)return;
+    lastWork=next;
+    for(const change of workWatchers)change();
+  }
+  function waitForWorkDay(){
+    clearTimeout(dayTimer);dayTimer=0;
+    refreshWorkDay();
+    if(!workWatchers.size)return;
+    const t=new Date(),next=new Date(t.getFullYear(),t.getMonth(),t.getDate()+1);
+    // View rollover only. This never raises a reminder, opens a session or
+    // runs a collection job. Keep one timer only while the view subscribes.
+    dayTimer=setTimeout(waitForWorkDay,Math.max(25,next.getTime()-t.getTime()+25));
+  }
+  function publishWork(next){work.accept(next);refreshWorkDay()}
+  function publish(next){
+    const pending=next.pending;
+    if(next.phase===value.phase&&value.pending.length===pending.length&&value.pending.every((old,i)=>{
+      const row=pending[i];return old.key===row.key&&old.title===row.title
+        &&old.since===row.since&&old.uncertain===row.uncertain;
+    }))return;
+    value=Object.freeze({phase:next.phase,pending:Object.freeze([...pending])});
+    for(const change of watchers)change();
+  }
+  return {
+    publish,getSnapshot:()=>value,subscribe(fn){watchers.add(fn);return()=>watchers.delete(fn)},
+    bind(fn,access){
+      navigate=fn;check=access;
+      if(!fn){
+        publish(empty);work.stop();refreshWorkDay();
+      }
+    },
+    publishWork,getWorkSnapshot:()=>work.snapshot(),
+    revoke(id){work.revoke(id);publish({phase:value.phase,pending:value.pending.filter(row=>row.sessionId!==id)});refreshWorkDay()},
+    subscribeWork(fn){
+      workWatchers.add(fn);
+      if(workWatchers.size===1){
+        window.addEventListener('focus',waitForWorkDay);
+        document.addEventListener('visibilitychange',waitForWorkDay);
+        waitForWorkDay();
+      }
+      return()=>{
+        workWatchers.delete(fn);
+        if(!workWatchers.size){
+          clearTimeout(dayTimer);dayTimer=0;
+          window.removeEventListener('focus',waitForWorkDay);
+          document.removeEventListener('visibilitychange',waitForWorkDay);
+        }
+      };
+    },
+    readWork(){
+      const visible=check?.();
+      return visible&&navigate?work.snapshot(visible):work.snapshot(undefined,true);
+    },
+    openWorkVerified(row){
+      if(!row)return false;
+      const view=this.readWork();
+      if(!['ready','partial'].includes(view.phase))return false;
+      const allowed=[...view.sessions,...view.report.completed].some(current=>
+        current.sessionId===row.sessionId&&current.key===row.key);
+      return allowed&&navigate?.(row.sessionId)===true;
+    },
+    readPending(){
+      // Access and catalogue changes may arrive in the same tick as Enter.
+      // Only consume the existing authorized feed; do not fetch new details.
+      const visible=check?.();
+      if(!visible||!navigate)return empty;
+      const pending=value.pending.filter(row=>visible.has(row.sessionId));
+      return pending.length===value.pending.length?value:{phase:'partial',pending};
+    },
+    openVerified(row){
+      const now=this.readPending();
+      if(!['ready','partial'].includes(now.phase)||!row)return false;
+      const found=now.pending.filter(x=>x.sessionId===row.sessionId&&x.key===row.key&&x.since===row.since);
+      return found.length===1&&navigate?.(row.sessionId)===true;
+    },
+    visit(id,event){
+      return event?.isTrusted===true&&value.pending.some(row=>row.sessionId===id)&&navigate?.(id)===true;
+    }
+  };
+}
+// Pure local classifier; the signed host uses the same rules before model or
+// journal access. Return null only when no work intent is recognized.

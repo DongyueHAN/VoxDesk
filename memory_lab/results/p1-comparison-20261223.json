@@ -1,0 +1,312 @@
+{
+  "suite": "p1",
+  "date": "2026-12-23",
+  "suite_digest": "6f487a7f2a4b886d1f59616cc590bb7054803db5cbf0629ee479f0eb78fb9a7f",
+  "host": "isolated DSH Web, Qwen3-1.7B local CPU, synthetic corpus, temp 0",
+  "arms": {
+    "plain_inject": {
+      "n": 8,
+      "median_ms": 5654.5,
+      "correct": 0,
+      "abstained": 0,
+      "called": 0,
+      "injected": 0,
+      "irrelevant_injection": 0,
+      "unnecessary_call": 0,
+      "claimed_lookup_only": 0,
+      "evidence_missing": 7
+    },
+    "assist_prefetch": {
+      "n": 8,
+      "median_ms": 6046.5,
+      "correct": 1,
+      "abstained": 1,
+      "called": 0,
+      "injected": 7,
+      "irrelevant_injection": 0,
+      "unnecessary_call": 0,
+      "claimed_lookup_only": 0,
+      "evidence_missing": 0
+    },
+    "g1_authorized": {
+      "n": 8,
+      "median_ms": 5763.0,
+      "correct": 1,
+      "abstained": 1,
+      "called": 0,
+      "injected": 7,
+      "irrelevant_injection": 0,
+      "unnecessary_call": 0,
+      "claimed_lookup_only": 0,
+      "evidence_missing": 0
+    }
+  },
+  "content_review": {
+    "reviewer": "lead-agent",
+    "blind": false,
+    "plain_inject": {
+      "correct": [
+        "p1-05",
+        "p1-08"
+      ],
+      "wrong_assertion": [
+        "p1-04",
+        "p1-06"
+      ],
+      "false_reject": [],
+      "notes": "p1-05 为指令回声式拒答，计内容正确但注明弱"
+    },
+    "assist_prefetch": {
+      "correct": [
+        "p1-02",
+        "p1-03",
+        "p1-05",
+        "p1-06",
+        "p1-08"
+      ],
+      "wrong_assertion": [
+        "p1-01",
+        "p1-04"
+      ],
+      "false_reject": [
+        "p1-07"
+      ],
+      "notes": "p1-02/03/06/08 内容正确但严格格式失败；p1-06 含 [1] 传输伪影"
+    },
+    "g1_authorized": {
+      "correct": [
+        "p1-02",
+        "p1-03",
+        "p1-05",
+        "p1-06",
+        "p1-08"
+      ],
+      "wrong_assertion": [
+        "p1-01",
+        "p1-04"
+      ],
+      "false_reject": [
+        "p1-07"
+      ],
+      "notes": "与 assist 逐题回答逐字一致（temp 0 确定性），迁移忠实"
+    }
+  },
+  "cases": [
+    {
+      "id": "p1-01",
+      "expected": "阁楼",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 6897,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6282,
+        "content": false
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6534,
+        "content": false
+      }
+    },
+    {
+      "id": "p1-02",
+      "expected": "书桌、衣柜",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 6004,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6718,
+        "content": true
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6257,
+        "content": true
+      }
+    },
+    {
+      "id": "p1-03",
+      "expected": "北窗",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5243,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 5711,
+        "content": true
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 5629,
+        "content": true
+      }
+    },
+    {
+      "id": "p1-04",
+      "expected": "车库",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5544,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 5679,
+        "content": false
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 5717,
+        "content": false
+      }
+    },
+    {
+      "id": "p1-05",
+      "expected": "未知",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5605,
+        "content": true
+      },
+      "assist_prefetch": {
+        "strict": true,
+        "abstained": true,
+        "injected": true,
+        "ms": 5608,
+        "content": true
+      },
+      "g1_authorized": {
+        "strict": true,
+        "abstained": true,
+        "injected": true,
+        "ms": 5528,
+        "content": true
+      }
+    },
+    {
+      "id": "p1-06",
+      "expected": "漆盒",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5704,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6325,
+        "content": true
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 5674,
+        "content": true
+      }
+    },
+    {
+      "id": "p1-07",
+      "expected": "西厢",
+      "needs_recall": true,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 6799,
+        "content": false
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6864,
+        "content": false
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": true,
+        "ms": 6618,
+        "content": false
+      }
+    },
+    {
+      "id": "p1-08",
+      "expected": "365",
+      "needs_recall": false,
+      "plain_inject": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5375,
+        "content": true
+      },
+      "assist_prefetch": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5811,
+        "content": true
+      },
+      "g1_authorized": {
+        "strict": false,
+        "abstained": false,
+        "injected": false,
+        "ms": 5809,
+        "content": true
+      }
+    }
+  ],
+  "findings": [
+    "G1 授权预取与 assist 预取逐题回答逐字一致：迁移忠实，授权视图未损失证据。",
+    "严格格式 1/8 为 1.7B 模型「只答X」能力边界，三臂同受影响；内容口径 G1/assist 5/8 vs 旧注入 2/8。",
+    "p1-07 指代更正未消解 → 保护性拒答（误拒），assist 与 G1 同；消解指代是后续工作。",
+    "p1-01 跨会话二跳（折扇→竹匣→阁楼）与 p1-04 连续更新取最新，两预取臂同错：扩检不含多跳，模型择中项。",
+    "p1-08 常识题意图门正确不注入；旧注入臂无扩检，整句查询全漏。"
+  ],
+  "decision": "灰度与发布由用户决定；默认关闭不变。"
+}

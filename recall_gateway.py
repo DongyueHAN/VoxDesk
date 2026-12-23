@@ -20,6 +20,19 @@ _INSUFFICIENT = "证据不足：授权视图不可用，未查询旧索引。"
 _ROLE_LABELS = {"user": "用户", "assistant": "助手"}
 
 
+class JsonlTraceSink:
+    """脱敏 trace 落盘（opt-in）：一行一记录，只含入口已脱敏的字段。"""
+
+    def __init__(self, path):
+        self._path = path
+
+    def record(self, event):
+        import json
+
+        with open(self._path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
 class RecallGateway:
     def __init__(self, memory, *, mode, as_of=None, since=None, budget_chars=None,
                  trace=None):

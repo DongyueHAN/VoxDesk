@@ -17,7 +17,7 @@ from g1 import Host, Memory
 from llm import ChatReply
 from promote import PromotionStore
 from recall import INJECT_CHARS, RECALL_CONTENT_CHARS, RecallToolExecutor, recall_mode
-from recall_gateway import RecallGateway
+from recall_gateway import JsonlTraceSink, RecallGateway
 from skills import SkillStore, SkillsToolExecutor
 from voice_app import VoiceApp
 
@@ -69,9 +69,11 @@ def turn(request, exchange):
     if os.environ.get("VOXDESK_RECALL_GATEWAY") == "g1":
         # opt-in 隔离接线：与 seed.py 的 G1_HOST 逐字一致；默认不绑定，旧路径不变。
         memory = Memory(events, Host("isolated-user", "dsh-lab", "companion"))
+        trace_path = os.environ.get("VOXDESK_RECALL_TRACE")
         gateway = RecallGateway(
             memory, mode=mode,
-            budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS)
+            budget_chars=INJECT_CHARS if mode == "inject" else RECALL_CONTENT_CHARS,
+            trace=JsonlTraceSink(trace_path) if trace_path else None)
     if mode == "tool":
         tools = RecallToolExecutor(tools, events, gateway=gateway)
     skills = SkillStore()

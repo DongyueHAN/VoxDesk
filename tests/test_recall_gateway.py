@@ -383,3 +383,21 @@ def test_inject_delivery_keeps_marker_and_empty_inserts_nothing():
         assert empty == ""
         tool = RecallGateway(db, mode="tool", budget_chars=800)
         assert "没有找到相关记录" in tool.deliver(tool.query("毫无关联的词", request_id="r3"))
+
+
+def test_jsonl_trace_sink_appends_masked_records(tmp_path):
+    from recall_gateway import JsonlTraceSink
+
+    path = tmp_path / "recall-trace.jsonl"
+    with EventStore(":memory:") as store:
+        db = Memory(store, Host("u", "work", "a"))
+        db.record_fact("profile", "我", "姓名", "甲", request_id="1")
+        gateway = RecallGateway(db, mode="tool", trace=JsonlTraceSink(path))
+        result = gateway.query("姓名", request_id="req-9")
+        gateway.deliver(result)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    records = [json.loads(line) for line in lines]
+    assert [rec["stage"] for rec in records] == ["query", "delivery"]
+    assert {rec["request_id"] for rec in records} == {"req-9"}
+    assert "甲" not in path.read_text(encoding="utf-8")

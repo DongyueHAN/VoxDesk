@@ -60,7 +60,7 @@ if(flags.has('--g1')){
   const g1Bridge=path.join(app,'dsh_bridge.py')
   const g1Src=fs.readFileSync(g1Bridge,'utf8')
   if(!g1Src.includes('os.environ["VOXDESK_DSH_TEST"] = "1"'))throw Error('bridge test-env guard changed')
-  fs.writeFileSync(g1Bridge,g1Src.replace('os.environ["VOXDESK_DSH_TEST"] = "1"','os.environ["VOXDESK_DSH_TEST"] = "1"\n    os.environ["VOXDESK_RECALL_GATEWAY"] = "g1"'))
+  fs.writeFileSync(g1Bridge,g1Src.replace('os.environ["VOXDESK_DSH_TEST"] = "1"','os.environ["VOXDESK_DSH_TEST"] = "1"\n    os.environ["VOXDESK_RECALL_GATEWAY"] = "g1"\n    os.environ["VOXDESK_RECALL_TRACE"] = '+JSON.stringify(path.join(home,'recall-trace.jsonl'))))
 }
 fs.cpSync(path.join(arch,'plugin'),plugin,{recursive:true,filter:p=>path.basename(p)!=='node_modules'})
 fs.symlinkSync(path.join(arch,'plugin/node_modules'),path.join(plugin,'node_modules'),'junction')
@@ -135,12 +135,14 @@ function boot(){
        if(seed.status!==0)throw Error('seed '+seed.stderr.toString().slice(-170))
        const trace=path.join(home,'trace.jsonl')
        fs.writeFileSync(trace,'')
+       const recallTrace=path.join(home,'recall-trace.jsonl')
+       if(flags.has('--g1'))fs.writeFileSync(recallTrace,'')
        const start=Date.now()
        const response=await p.request.post(endpoint.replace('/providers','/chat'),{headers:{'x-purple-intent':'voxdesk-chat'},data:{consent:'voxdesk-v1',provider:'offline',model:q.id,text:q.question},timeout:100000})
        const result=await response.json()
        if(!response.ok())throw Error('chat '+result.code)
        const frames=fs.readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse)
-       const row={id:q.id,mode,hint:flags.has('--hint'),assisted:flags.has('--assist'),g1:flags.has('--g1'),ms:Date.now()-start,frames,...result}
+       const row={id:q.id,mode,hint:flags.has('--hint'),assisted:flags.has('--assist'),g1:flags.has('--g1'),ms:Date.now()-start,frames,recallTrace:flags.has('--g1')?fs.readFileSync(recallTrace,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse):[],...result}
        fs.appendFileSync(path.join(home,'results.jsonl'),JSON.stringify(row)+'\n')
        console.log(q.id,result.toolRounds,row.ms)
      }

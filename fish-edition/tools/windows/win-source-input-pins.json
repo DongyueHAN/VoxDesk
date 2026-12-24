@@ -1,0 +1,71 @@
+{
+  "notes": "Additional exact vendor pins discovered after the source-only audit. DSH verification is separate; never auto-install. SHA-256 is required except the published DSH SHA-512. KWS archive digest unverified; validate named members before use. Runtime assets are not repository payloads.",
+  "silero": {
+    "ref": "63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01",
+    "url": "https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx",
+    "bytes": 2204103,
+    "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+    "license": "MIT",
+    "slot": "voice/silero_vad.onnx"
+  },
+  "kws": {
+    "vendorRevision": "f360c3af05b218887669bf03d69d63042a1cd4e6",
+    "canonicalArchive": "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2",
+    "archiveSha256": null,
+    "files": [
+      {
+        "original": "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+        "bytes": 4807159,
+        "sha256": "017af32f2c0138f931d05fbc009ee864295e910aff304f77d2f563815fc834fb",
+        "slot": "voice/kws-wenetspeech/encoder.int8.onnx",
+        "url": "https://modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/resolve/f360c3af05b218887669bf03d69d63042a1cd4e6/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+      },
+      {
+        "original": "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+        "bytes": 181025,
+        "sha256": "fe53b8d6a07bc5373d1770649025a5a985c8fb3dab70323386a1b73aacba0546",
+        "slot": "voice/kws-wenetspeech/decoder.int8.onnx",
+        "url": "https://modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/resolve/f360c3af05b218887669bf03d69d63042a1cd4e6/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+      },
+      {
+        "original": "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+        "bytes": 65208,
+        "sha256": "431de10b554f134ef8af320feea2db337e641290449a3d3f6cb6e5f5fd2c9c3d",
+        "slot": "voice/kws-wenetspeech/joiner.int8.onnx",
+        "url": "https://modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/resolve/f360c3af05b218887669bf03d69d63042a1cd4e6/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+      },
+      {
+        "original": "tokens.txt",
+        "bytes": 1627,
+        "sha256": "72316508d9119696145abc6f1f8cdc46287535c34e5ce7e595f845cb1499cf2e",
+        "slot": "voice/kws-wenetspeech/tokens.txt",
+        "url": "https://modelscope.cn/models/pkufool/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/resolve/f360c3af05b218887669bf03d69d63042a1cd4e6/tokens.txt"
+      }
+    ]
+  },
+  "cmudict": {
+    "ref": "74790861f652b15e4ac49015a90074ad62a27690",
+    "files": [
+      {
+        "localName": "cmu-cmudict.dict",
+        "url": "https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/cmudict.dict",
+        "sha256": "81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22"
+      },
+      {
+        "localName": "cmu-LICENSE",
+        "url": "https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/LICENSE",
+        "sha256": "bd4ce8e44170a5f9f481310ca85c51de3c4f851a65e679b40e603b143bd3542a"
+      }
+    ]
+  },
+  "host": {
+    "version": "0.3.0-rc.4",
+    "platform": "win-x64",
+    "url": "https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.3.0-rc.4-win-x64.exe",
+    "publisherFeed": "https://download.deepseek.com/dsh-desk/feeds/win-x64/stable.yml",
+    "bytes": 312770288,
+    "sha512": "bf5ef14186bcc44253f8c718ec3e0f266acc3bf473f91da1e38ee002d1026353953bc016875d2dcc5a8429cf48e375e18bbb94e6bf4c5e96b3c8664402196cd8",
+    "requireAuthenticode": true,
+    "independentInstallerDownload": false
+  }
+}

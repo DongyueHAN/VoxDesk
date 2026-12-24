@@ -1,0 +1,10 @@
+whale/
+runtime/
+profile/
+*.png
+*.webp
+*.ico
+*.log
+*.state
+prefs.json
+client.js

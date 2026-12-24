@@ -1,0 +1,1011 @@
+(function(){"use strict";;
+/*PURPLE_WIRE_CONTRACT*/
+/* Geometry-only overlay coexistence. Never change another widget or suppress its events. */
+(function(g){
+'use strict';
+const margin=10,gap=10,avoid=8;
+const panelHeight=365,panelRoom=154,bubbleHeight=92,bubbleRoom=82;
+// The original top dock left only ~64px above the pet on Electron. Reserve
+// room when there is no user-selected position; dragging never snaps on open.
+function defaultTop(t,b,height){
+  return Math.min(b-height,t+gap+Math.min(185,Math.max(100,(b-t)*.39)));
+}
+const bounded=(v,a,b)=>Math.max(a,Math.min(Math.max(a,b),v));
+const size=r=>({w:r.r-r.l,h:r.b-r.t});
+const intersects=(a,b)=>a.l<b.r&&a.r>b.l&&a.t<b.b&&a.b>b.t;
+const inset=(r,n)=>({l:r.l-n,t:r.t-n,r:r.r+n,b:r.b+n});
+const contains=(a,b)=>a.l<=b.l&&a.t<=b.t&&a.r>=b.r&&a.b>=b.b;
+function free(bounds,obstacles){
+  let regions=[bounds];
+  for(const o of obstacles){
+    const next=regions.flatMap(a=>!intersects(a,o)?[a]:[
+      {...a,r:Math.min(a.r,o.l)}, {...a,l:Math.max(a.l,o.r)},
+      {...a,b:Math.min(a.b,o.t)}, {...a,t:Math.max(a.t,o.b)}
+    ]).filter(a=>a.r>a.l&&a.b>a.t);
+    regions=next.filter((a,i)=>!next.some((b,j)=>i!==j&&contains(b,a)&&(!contains(a,b)||j<i)));
+  }
+  return regions;
+}
+function launchPosition(bounds,obstacles,intent,w,h){
+  let winner,score=Infinity;
+  for(const box of free(bounds,obstacles)){
+    const s=size(box);
+    if(s.w<w||s.h<h)continue;
+    const x=bounded(intent.x,box.l,box.r-w),y=bounded(intent.y,box.t,box.b-h);
+    const metric=(x-intent.x)**2+(y-intent.y)**2;
+    if(metric<score){winner={x,y};score=metric}
+  }
+  return winner||{x:bounded(intent.x,bounds.l,bounds.r-w),y:bounded(intent.y,bounds.t,bounds.b-h)};
+}
+function place(bounds,obstacles,anchor,wantedW,wantedH,minH){
+  const areas=free(bounds,[inset(anchor,gap),...obstacles]);
+  const cx=(anchor.l+anchor.r)/2, cy=(anchor.t+anchor.b)/2;
+  const desiredWidth=Math.max(1,Math.min(wantedW,bounds.r-bounds.l));
+  const desiredHeight=Math.min(wantedH,bounds.b-bounds.t);
+  let best;
+  for(const area of areas){
+    const width=Math.min(desiredWidth,area.r-area.l);
+    const rightSide=cx>(bounds.l+bounds.r)/2;
+    const centerX=rightSide?anchor.r-width:anchor.l;
+    const x=bounded(centerX,area.l,area.r-width);
+    const above=area.b<=anchor.t,below=area.t>=anchor.b;
+    const edge=above?'above':below?'below':'side';
+    let y,far,distY;
+    if(above){
+      far=Math.min(area.b,anchor.t-gap);
+      y=area.t;distY=anchor.t-gap-far;
+    }else if(below){
+      y=Math.max(area.t,anchor.b+gap);
+      far=area.b;distY=y-anchor.b-gap;
+    }else{
+      const visible=Math.min(wantedH,area.b-area.t);
+      y=bounded(anchor.t,area.t,area.b-visible);
+      far=area.b;distY=Math.max(y-cy,cy-(y+visible),0);
+    }
+    const height=far-y;
+    if(height<=0)continue;
+    const distX=Math.max(x-cx,cx-(x+width),0);
+    const usable=width>=Math.min(234,desiredWidth)&&height>=Math.min(minH,desiredHeight);
+    // Prefer the upward edge even if the lower half has more space. Do not
+    // sacrifice click targets (or jump far away) just to claim upward placement.
+    const preferred=above&&usable&&distX<=48&&distY<=30;
+    const score=(preferred?3000:0)+(usable?1000:0)+width/desiredWidth*210+
+      Math.min(1,height/desiredHeight)*180-(distX+distY)*.47+(above||below?24:0)+(above?2:0);
+    if(!best||score>best.score)best={x,y,far,width,height,edge,score};
+  }
+  if(best)return best;
+  // In a viewport completely filled by obstacles, do not make a modal or
+  // install window capture handlers. Keep the small accessible local surface.
+  const width=desiredWidth,y=bounds.t;
+  return {x:bounded(cx-width/2,bounds.l,bounds.r-width),y,far:bounds.b,width,height:bounds.b-y,edge:'side'};
+}
+function mount({shell,launch,dockTop,getPosition}){
+  shell.classList.add('vp-dock-safe');
+  const doc=shell.ownerDocument,win=doc.defaultView||g;
+  const mayHaveOverlay=win.location?.protocol==='dsh-app:';
+  const controls=win.navigator?.windowControlsOverlay,visual=win.visualViewport;
+  let nodes=[],observer,resizeObserver,discovery,frame=0,trackingUntil=0,dead=false,position;
+  let lastStyle='';
+  function viewport(){
+    const html=doc.documentElement;
+    const fullW=html.clientWidth||win.innerWidth,fullH=html.clientHeight||win.innerHeight;
+    const offsetX=visual?.offsetLeft||0,offsetY=visual?.offsetTop||0;
+    const visibleW=visual?.width||fullW,visibleH=visual?.height||fullH;
+    let title=mayHaveOverlay?44:0;
+    if(controls?.visible)try{
+      const r=controls.getTitlebarAreaRect();
+      if(r.height>0)title=Math.max(title,r.y+r.height+2);
+    }catch{}
+    const r=Math.min(fullW,offsetX+visibleW)-margin,b=Math.min(fullH,offsetY+visibleH)-margin;
+    return {l:offsetX+margin,t:Math.min(Math.max(offsetY,title)+margin,b-1),r,b,fullH};
+  }
+  function whaleRects(){
+    return nodes.flatMap(element=>{
+      if(!element.isConnected)return [];
+      const box=element.getBoundingClientRect();
+      if(!(box.width>0&&box.height>0)||win.getComputedStyle(element).visibility==='hidden')return [];
+      return [inset({l:box.left,t:box.top,r:box.right,b:box.bottom},avoid)];
+    });
+  }
+  function update(){
+    if(dead)return;
+    const bounds=viewport(),box=launch.getBoundingClientRect();
+    if(!box.width||!box.height||bounds.r<=bounds.l||bounds.b<=bounds.t)return;
+    const avoidWhale=whaleRects();
+    const offset=dockTop?defaultTop(bounds.t,bounds.b,box.height):bounds.b-box.height-(bounds.r-bounds.l<620?8:88);
+    const intent=getPosition()??{x:bounds.r-box.width-8,y:offset};
+    position=launchPosition(bounds,avoidWhale,intent,box.width,box.height);
+    const anchor={l:position.x,t:position.y,r:position.x+box.width,b:position.y+box.height};
+    const panel=place(bounds,avoidWhale,anchor,354,panelHeight,panelRoom);
+    const bubble=place(bounds,avoidWhale,anchor,222,bubbleHeight,bubbleRoom);
+    const panelUp=panel.edge==='above',bubbleUp=bubble.edge==='above';
+    const rightSide=(anchor.l+anchor.r)>bounds.l+bounds.r;
+    const grip=bounded((rightSide?anchor.r-12:anchor.l+12)-panel.x,12,panel.width-12);
+    const v={
+      bx:position.x,by:position.y,px:panel.x,pw:panel.width,ph:panel.height,
+      pt:panelUp?null:panel.y,pb:panelUp?bounds.fullH-panel.far:null,grip,
+      bl:bubble.x,bw:bubble.width,bh:bubble.height,bt:bubbleUp?null:bubble.y,
+      bb:bubbleUp?bounds.fullH-bubble.far:null,
+      tail:bounded((anchor.l+anchor.r)/2-bubble.x,24,bubble.width-24),
+    };
+    const style=Object.entries(v).map(([k,n])=>'--vp-'+k+':'+(n===null?'auto':(Math.round(n*100)/100)+'px')).join(';');
+    if(style!==lastStyle){lastStyle=style;shell.style.cssText=style}
+    shell.dataset.side=rightSide?'right':'left';
+    shell.dataset.panelEdge=panel.edge;
+    shell.dataset.edge=bubble.edge;
+    shell.dataset.narrow=panel.width<306?'yes':'no';
+    shell.dataset.tight=panel.width<234?'yes':'no';
+  }
+  function queue(track=false){
+    if(dead)return;
+    if(track)trackingUntil=win.performance.now()+380;
+    if(frame)return;
+    frame=win.requestAnimationFrame(now=>{
+      frame=0;update();
+      if(now<trackingUntil)queue();
+    });
+  }
+  const motion=()=>queue(true),changed=()=>queue();
+  const attributeChanges=()=>queue(true);
+  function findWhale(){
+    if(dead)return;
+    const found=[...doc.querySelectorAll('.dshwv-root .dshwv-img')].slice(0,4);
+    if(found.length===nodes.length&&found.every((item,i)=>item===nodes[i]))return;
+    for(const n of nodes)n.closest('.dshwv-root')?.removeEventListener('transitionrun',motion);
+    nodes=found;
+    observer?.disconnect();resizeObserver?.disconnect();
+    resizeObserver?.observe(launch);
+    for(const item of nodes){
+      const root=item.closest('.dshwv-root');
+      for(const target of [root,item])if(target)observer?.observe(target,{attributes:true,attributeFilter:['style','class','hidden'],childList:target===root,subtree:target===root});
+      resizeObserver?.observe(item);
+      root?.addEventListener('transitionrun',motion);
+    }
+    queue();
+  }
+  if(win.MutationObserver){
+    observer=new win.MutationObserver(records=>{
+      if(records.some(r=>r.type==='childList'))findWhale();
+      attributeChanges();
+    });
+    discovery=new win.MutationObserver(findWhale);
+    if(doc.body)discovery.observe(doc.body,{childList:true});
+  }
+  if(win.ResizeObserver)resizeObserver=new win.ResizeObserver(changed);
+  resizeObserver?.observe(launch);
+  visual?.addEventListener('resize',changed);
+  visual?.addEventListener('scroll',changed);
+  controls?.addEventListener('geometrychange',changed);
+  findWhale();
+  return {update,position:()=>position,dispose(){
+    dead=true;if(frame)win.cancelAnimationFrame(frame);
+    observer?.disconnect();resizeObserver?.disconnect();discovery?.disconnect();
+    for(const n of nodes)n.closest('.dshwv-root')?.removeEventListener('transitionrun',motion);
+    visual?.removeEventListener('resize',changed);visual?.removeEventListener('scroll',changed);
+    controls?.removeEventListener('geometrychange',changed);
+  }};
+}
+g.VoxPurpleDock={mount,free,launchPosition,place};
+})(globalThis);
+;
+/* VoxDesk 476a468 purple chibi. No generated redraw and no Cubism Core bundled. */
+(function () {
+  'use strict';
+  const source = document.currentScript?.src;
+  const base = new URL('.', source || document.baseURI);
+  const asset = (f) => new URL(f, base).href;
+  const phases = new Set(['idle', 'connecting', 'listening', 'thinking', 'speaking', 'interrupted', 'ended', 'error']);
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  let vendorReady;
+
+  function script(url) {
+    return new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = url;
+      el.onload = () => resolve();
+      el.onerror = () => { el.remove(); reject(new Error('渲染依赖不可用')); };
+      document.head.append(el);
+    });
+  }
+
+  async function vendors() {
+    if (!vendorReady) vendorReady = (async () => {
+      if (!window.Live2DCubismCore) {
+        const core = asset('avatar/vendor/live2dcubismcore.min.js');
+        const info = await fetch(asset('health'), {cache:'no-store'});
+        if (!info.ok || !(await info.json()).live2dCore) return null;
+        await script(core);
+      }
+      if (!window.Live2DCubismCore) return null;
+      if (window.PIXI && !String(window.PIXI.VERSION).startsWith('7.')) return null;
+      if (!window.PIXI) await script(asset('avatar/vendor/pixi.min.js'));
+      if (!window.PIXI?.live2d?.Live2DModel) {
+        await script(asset('avatar/vendor/pixi-live2d-display-cubism4.min.js'));
+      }
+      return window.PIXI?.live2d?.Live2DModel ? window.PIXI : null;
+    })().catch(() => null);
+    return vendorReady;
+  }
+
+  function mount(container, { portraitSrc = asset('avatar.png'), allowLive2D = true } = {}) {
+    if (!container || container.nodeType !== 1) throw new TypeError('Avatar mount needs a container');
+    const layer = document.createElement('div');
+    layer.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden';
+    layer.setAttribute('aria-hidden', 'true');
+    const portrait = document.createElement('img');
+    portrait.alt = '';
+    portrait.draggable = false;
+    portrait.src = portraitSrc;
+    portrait.style.cssText = 'display:block;width:100%;height:100%;object-fit:contain;object-position:center bottom;transform-origin:50% 70%;';
+    if (!reducedMotion?.matches) portrait.style.transition = 'transform 240ms cubic-bezier(.2,.75,.25,1)';
+    layer.append(portrait);
+    container.append(layer);
+    container.dataset.renderer = 'portrait';
+    let phase = 'idle', targetMouth = 0, mouth = 0, disposed = false;
+    let model, pixi, observer, modelRequested = false;
+    let aimX = 0, aimY = 0, aimZ = 0, gaze = 0;
+    const moods = {
+      idle: 'none',
+      connecting: 'translateY(-1px)',
+      listening: 'translateY(0) rotate(-1deg)',
+      thinking: 'translateY(-1.5px) rotate(2deg)',
+      speaking: 'translateY(-.5px)',
+      interrupted: 'none',
+      ended: 'none',
+      error: 'none',
+    };
+
+    function setState(next) {
+      phase = phases.has(next) ? next : 'idle';
+      container.dataset.avatarPhase = phase;
+      if (phase !== 'speaking') { targetMouth = 0; mouth = 0; }
+      if (!reducedMotion?.matches) portrait.style.transform = moods[phase];
+    }
+    function setMouth(level) {
+      targetMouth = phase === 'speaking' && Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
+      if (!targetMouth) mouth = 0;
+    }
+    function animate() {
+      const core = model?.internalModel?.coreModel;
+      if (!core) return;
+      const t = performance.now() / 1000;
+      const anim = !reducedMotion?.matches;
+      const think = phase === 'thinking', listening = phase === 'listening';
+      const interrupted = phase === 'interrupted';
+      const ease = interrupted ? .32 : .13;
+      aimX += ((anim && !interrupted ? Math.sin(t * .6) * 2.8 : 0) - aimX) * ease;
+      aimY += ((anim && !interrupted ? (think ? 3.5 : Math.sin(t * .9) * 1.4) : 0) - aimY) * ease;
+      aimZ += ((anim && !interrupted ? (think ? 2.2 : listening ? -1.7 : 0) : 0) - aimZ) * ease;
+      gaze += ((anim && think ? .19 : 0) - gaze) * ease;
+      mouth += (targetMouth - mouth) * .55;
+      core.setParameterValueById('ParamAngleX', aimX);
+      core.setParameterValueById('ParamAngleY', aimY);
+      core.setParameterValueById('ParamAngleZ', aimZ);
+      core.setParameterValueById('ParamEyeBallY', gaze);
+      core.setParameterValueById('ParamEyeBallX', gaze * -.7);
+      core.setParameterValueById('ParamMouthOpenY', mouth * .72);
+    }
+    function visibility() {
+      if (!pixi || !model || disposed) return;
+      const w = layer.clientWidth, h = layer.clientHeight;
+      if (w < 2 || h < 2 || document.hidden) { pixi.stop(); return; }
+      if (pixi.screen.width !== w || pixi.screen.height !== h) pixi.renderer.resize(w, h);
+      const ow = model.internalModel.width, oh = model.internalModel.height;
+      const fit = Math.min(w / ow, h / oh) * .98;
+      model.scale.set(fit);
+      model.x = w / 2; model.y = h - oh * fit / 2;
+      pixi.start();
+    }
+    function teardown() {
+      const instance = pixi;
+      if (instance) {
+        instance.stop();
+        if (model?.parent === instance.stage) instance.stage.removeChild(model);
+        instance.destroy(true);
+      }
+      if (model && !model.destroyed) {
+        model.internalModel?.off('beforeModelUpdate', animate);
+        model.destroy({ children: true, texture: true, baseTexture: true });
+      }
+      pixi = null; model = null;
+    }
+
+    async function startRig() {
+      if (!allowLive2D || modelRequested || disposed || !layer.clientWidth || !layer.clientHeight) return;
+      modelRequested = true;
+      try {
+        const pixiAPI = await vendors();
+        if (disposed || !pixiAPI) return;
+        const live = pixiAPI.live2d.Live2DModel;
+        if (typeof live.registerTicker === 'function') live.registerTicker(pixiAPI.Ticker);
+        const instance = await live.from(asset('avatar/vox-chibi-live2d/vox_chibi.model3.json'), {
+          autoHitTest: false, autoFocus: false, autoInteract: false, autoUpdate: false,
+        });
+        if (disposed) { instance.destroy({ children: true, texture: true, baseTexture: true }); return; }
+        model = instance;
+        pixi = new pixiAPI.Application({
+          width: Math.max(2, layer.clientWidth), height: Math.max(2, layer.clientHeight),
+          backgroundAlpha: 0, antialias: true, autoStart: false,
+          resolution: Math.min(2, window.devicePixelRatio || 1), autoDensity: true,
+        });
+        pixi.view.style.cssText = 'position:absolute;left:0;top:0;display:block';
+        model.internalModel.on('beforeModelUpdate', animate);
+        model.anchor.set(.5);
+        model.autoBlink = true;
+        pixi.stage.addChild(model);
+        pixi.ticker.add(() => model?.update(pixi.ticker.deltaMS));
+        layer.append(pixi.view);
+        visibility();
+        portrait.style.visibility = 'hidden';
+        container.dataset.renderer = 'live2d';
+      } catch (_) {
+        teardown();
+        portrait.style.visibility = '';
+        if (!disposed) container.dataset.renderer = 'portrait';
+      }
+    }
+    function resize() { void startRig(); visibility(); }
+    if (typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(resize);
+      observer.observe(layer);
+    }
+    document.addEventListener('visibilitychange', visibility);
+    setState('idle');
+    resize();
+
+    return {
+      setState, setMouth,
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        observer?.disconnect();
+        document.removeEventListener('visibilitychange', visibility);
+        teardown();
+        layer.remove();
+        delete container.dataset.renderer;
+        delete container.dataset.avatarPhase;
+      },
+    };
+  }
+
+  window.VoxPurpleAvatar = Object.freeze({ mount });
+})();
+;
+/* Shared by Cordis widget, local preview & regression tests. One active (session, turn, socket identity). */
+(function(g){'use strict';
+function createGate({reset=()=>{},paint=()=>{},audio=()=>{},uuid=()=>crypto.randomUUID()}={}){
+ let sid='',turn=0,carrier=null,phase='idle',caption='',active=false,interrupted=false;
+ const snapshot=()=>({sid,turn,phase,caption,active,interrupted});
+ function update(p,c){phase=p;caption=c;paint(snapshot())}
+ function valid(k,m){return active&&k===carrier&&m?.sid===sid&&m.turn===turn}
+ function open(k){if(active)end();carrier=k;sid=uuid();turn=1;active=true;interrupted=false;reset();update('connecting','正在建立演示通话…');return {t:'start',sid,turn}}
+ function barge(){if(!active||interrupted)return null;turn++;interrupted=true;reset();update('interrupted','已打断，上一句已停止。');return {t:'barge',sid,turn}}
+ function again(){if(!active||!interrupted)return null;turn++;interrupted=false;reset();update('thinking','正在准备新的固定回复…');return {t:'again',sid,turn}}
+ function end(p='ended',msg='已挂断，可以重新拨打。'){const cmd=active?{t:'end',sid,turn:turn+1}:null;active=false;carrier=null;sid='';turn=0;interrupted=false;reset();update(p,msg);return cmd}
+ function accept(k,m){if(!valid(k,m))return false;if(m.t==='error'){end('error',String(m.text||'演示不可用'));return true}
+ if(interrupted){if(m.t==='phase'&&m.phase==='interrupted')return true;return false}
+ if(m.t==='caption'&&typeof m.text==='string'){update(phase,m.text.slice(0,300));return true}
+ if(m.t==='phase'&&['thinking','speaking','listening'].includes(m.phase)){update(m.phase,caption);return true}
+ if(m.t==='pcm'&&m.rate===16000&&typeof m.b64==='string'&&m.b64.length<=4500){audio(m);return true}return false}
+ return {open,barge,again,end,accept,valid,snapshot};
+}
+g.VoxPurpleState={createGate}
+})(globalThis)
+;
+// All session labels use textContent. No prompts, message history or credentials enter this view.
+(function (g) {
+  'use strict';
+  const fmt = n => Math.round(n).toLocaleString('zh-CN');
+  const icons = {
+    arrow:'<path d="m6 9 6 6 6-6"/>',
+    plus:'<path d="M12 5v14M5 12h14"/>',
+    chat:'<path d="M20 14a4 4 0 0 1-4 4H9l-5 3v-7a8 8 0 0 1 0-4V9a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4z"/><path d="M8 10h8M8 13h5"/>',
+    layers:'<path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>',
+    speaker:'<path d="M11 4 5 9H2v6h3l6 5zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>',
+    silent:'<path d="M11 4 5 9H2v6h3l6 5zM16 9l6 6m0-6-6 6"/>',
+    bell:'<path d="M5 11a7 7 0 1 1 14 0c0 3 2 4 2 6H3c0-2 2-3 2-6M10 20a2.5 2.5 0 0 0 4 0"/>',
+    muted:'<path d="m3 3 18 18M6 6a7 7 0 0 0-1 5c0 3-2 4-2 6h14M9 4a7 7 0 0 1 10 7l1 3M10 20a2.5 2.5 0 0 0 4 0"/>',
+    mini:'<path d="M5 12h14"/>',
+    audio:'<path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/>',
+    shirt:'<path d="M8 3 2 6l2 5 2-1v11h12V10l2 1 2-5-6-3a4 4 0 0 1-8 0Z"/>'
+  };
+  function icon(key) {
+    return '<svg width="18" height="18" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'+icons[key]+'</svg>';
+  }
+  function mount(shell, dock) {
+    const area=shell.querySelector('.vp-workspace');
+    const q=key=>shell.querySelector('[data-vox="'+key+'"]');
+    area.innerHTML=`
+      <div class="vp-current"><button type="button" data-vox="switch" aria-expanded="false">
+        <i>${icon('chat')}</i><span><small data-vox="current-label">当前会话</small><strong data-vox="session-name">未连接</strong></span>${icon('arrow')}
+      </button><button class="vp-add" type="button" data-vox="new" title="新建会话" aria-label="新建会话">${icon('plus')}</button></div>
+      <div class="vp-chooser" hidden>
+        <input data-vox="search" type="search" aria-label="搜索会话" placeholder="搜索会话名称" autocomplete="off">
+        <div data-vox="session-list"></div>
+      </div>
+      <button type="button" data-vox="context" aria-expanded="false">
+        <span>${icon('layers')}上下文</span><span class="vp-track"><b data-vox="bar"></b></span>
+        <span data-vox="usage">暂无用量</span>${icon('arrow')}
+      </button>
+      <div class="vp-details" hidden>
+        <p data-vox="figures"></p>
+        <div data-vox="parts"></div>
+        <button type="button" data-vox="compact">压缩上下文</button>
+        <span data-vox="reason"></span>
+        <div data-vox="confirm" hidden>
+          <p data-vox="warning"></p>
+          <div><button type="button" data-vox="cancel">取消</button><button type="button" data-vox="perform">确认压缩</button></div>
+        </div>
+      </div>
+      <p data-vox="notice" role="status" hidden></p>`;
+    const chooser=area.querySelector('.vp-chooser'), details=area.querySelector('.vp-details');
+    const confirm=q('confirm'),note=q('notice'),search=q('search');
+    const listBox=q('session-list'), buttons=new Map(), noMatches=document.createTextNode('未找到会话');
+    const bar=q('bar'), parts=q('parts'), compact=q('compact'), picker=q('switch');
+    let source, current, data, reviewId, busy, readings, generation=0;
+    function text(node,value){if(node.textContent!==value)node.textContent=value}
+    function notice(message) {
+      text(note,message);
+      if(note.hidden!==!message)note.hidden=!message;
+    }
+    function cancel() {
+      if(!reviewId)return;
+      reviewId=null;confirm.hidden=true;compact.hidden=false;
+      text(q('warning'),'');
+    }
+    function screen(what) {
+      chooser.hidden=what!=='sessions'; details.hidden=what!=='context';
+      q('switch').setAttribute('aria-expanded',String(!chooser.hidden));
+      q('context').setAttribute('aria-expanded',String(!details.hidden));
+      cancel();notice('');
+      if(!chooser.hidden){search.value='';list();search.focus({preventScroll:true})}
+      dock();
+    }
+    function makeButton(id) {
+      const button=document.createElement('button'),title=document.createElement('span'),state=document.createElement('small');
+      button.type='button';
+      button.append(title,state);
+      // Keep only the key in the handler. Never navigate using an old snapshot.
+      button.onclick=()=>{
+        if(chooser.hidden||button.parentNode!==listBox||buttons.get(id)?.button!==button)return;
+        try {
+          if(id===current?.id||source?.navigate(id)){screen();picker.focus({preventScroll:true});return}
+        } catch {}
+        notice('会话不可用，请重新选择。');
+      };
+      const entry={button,title,state};
+      buttons.set(id,entry);
+      return entry;
+    }
+    function list() {
+      const filter=search.value.trim().toLocaleLowerCase();
+      const visible=new Set(), ordered=[];
+      for(const s of data?.sessions||[]) {
+        if(filter&&!s.title.toLocaleLowerCase().includes(filter))continue;
+        visible.add(s.id);
+        const entry=buttons.get(s.id)||makeButton(s.id);
+        const active=s.id===current?.id;
+        if(entry.active!==active){
+          entry.active=active;
+          entry.button.setAttribute('aria-current',String(active));
+        }
+        if(entry.title.title!==s.title)entry.title.title=entry.title.textContent=s.title;
+        text(entry.state,s.pending?.length ? s.pending.length+' 待处理' : active?'当前':s.running?'运行中':'');
+        ordered.push(entry.button);
+      }
+      // Reconcile in place. A rename or status update never replaces a button.
+      const focused=document.activeElement;
+      const hadFocus=focused?.parentNode===listBox;
+      const scroll=listBox.scrollTop;
+      for(const [id,entry] of buttons)if(!visible.has(id)){
+        entry.button.remove();
+        buttons.delete(id);
+      }
+      if(!ordered.length){
+        if(!noMatches.parentNode)listBox.append(noMatches);
+      }else{
+        if(noMatches.parentNode)noMatches.remove();
+        let cursor=listBox.firstChild;
+        for(const button of ordered){
+          if(button===cursor)cursor=cursor.nextSibling;
+          else if(button.parentNode===listBox&&listBox.moveBefore)listBox.moveBefore(button,cursor);
+          else listBox.insertBefore(button,cursor);
+        }
+      }
+      if(hadFocus&&document.activeElement!==focused){
+        (focused.parentNode===listBox?focused:search).focus({preventScroll:true});
+      }
+      if(listBox.scrollTop!==scroll)listBox.scrollTop=scroll;
+    }
+    function meter(c) {
+      const split=Array.isArray(c.parts)&&c.parts.length===3?c.parts:null;
+      const values=[c.used,c.limit,split?.[0],split?.[1],split?.[2]];
+      if(readings&&values.every((v,i)=>Object.is(v,readings[i])))return;
+      readings=values;
+      const measured=Number.isFinite(c.used)&&c.used>=0&&Number.isFinite(c.limit)&&c.limit>0;
+      const percent=measured ? Math.min(100,Math.round(100*c.used/c.limit)) : 0;
+      const level=percent>=90?'high':percent>=70?'mid':'normal';
+      text(q('usage'),measured?percent+'%':'暂无用量');
+      if(bar.style.width!==percent+'%')bar.style.width=percent+'%';
+      if(bar.dataset.level!==level)bar.dataset.level=level;
+      text(q('figures'),measured?'约 '+fmt(c.used)+' / '+fmt(c.limit)+' tokens'+(source?.simulated?' · 模拟数据':''):
+        '当前会话还没有可用的上下文统计。');
+      if(split&&(measured||split.some(n=>n>0))) {
+        if(!parts.firstChild)for(const label of ['系统提示','工具','对话']){
+          const cell=document.createElement('span'), value=document.createElement('strong');
+          cell.append(label,value);parts.append(cell);
+        }
+        split.forEach((n,i)=>text(parts.children[i].lastChild,fmt(n)));
+      }else if(parts.firstChild)parts.replaceChildren();
+    }
+    function update(snapshot) {
+      // The host reuses the immutable catalogue for meter-only updates. The
+      // simulator can produce new or mutable rows with identical visible data.
+      const changed=!snapshot||source?.simulated||snapshot.sessions!==data?.sessions||snapshot.activeId!==data?.activeId;
+      data=snapshot;
+      if(changed){
+        const next=snapshot?.sessions?.find(s=>s.id===snapshot.activeId);
+        if(next?.id!==current?.id){cancel();notice('');generation++;busy=false}
+        current=next;
+        text(q('current-label'),'当前会话'+(next?.pending?.length?' · 待处理':next?.running?' · 运行中':''));
+        const name=q('session-name');
+        text(name,next?.title || (source?'选择会话':'未连接 DSH'));
+        if(name.title!==(next?.title||''))name.title=next?.title||'';
+        if(picker.disabled!==!snapshot?.sessions?.length)picker.disabled=!snapshot?.sessions?.length;
+        if(!chooser.hidden||buttons.size)list();
+      }
+      const row=current, c=row&&snapshot?.context||{};
+      meter(c);
+      const reason=!row?'请先选择会话':busy||c.busy?'正在压缩…':row.blank?'会话暂时为空':
+        row.pending?.length?'请先处理当前会话的待办':row.running?'会话结束运行后可压缩':
+        !c.canCompact || !source?.compact?'当前会话无法压缩':'';
+      text(q('reason'),reason);
+      if(compact.disabled!==!!reason)compact.disabled=!!reason;
+      if(reason)cancel();
+    }
+    search.oninput=list;
+    search.onkeydown=e=>{
+      if(e.isComposing)return;
+      if(e.key==='Enter'||e.key==='ArrowDown'){
+        e.preventDefault();e.stopPropagation();
+        const first=q('session-list').querySelector('button');
+        if(e.key==='Enter')first?.click();else first?.focus();
+      }
+    };
+    q('switch').onclick=()=>screen(chooser.hidden?'sessions':null);
+    q('context').onclick=()=>screen(details.hidden?'context':null);
+    q('new').onclick=()=>{screen();try{if(source?.newSession())return}catch{}notice('新建失败，请从 DSH 侧栏新建。')};
+    q('compact').onclick=()=>{
+      if(!current||busy||q('compact').disabled)return;
+      notice('');reviewId=current.id;confirm.hidden=false;q('compact').hidden=true;
+      q('warning').textContent=source.simulated?'模拟压缩「'+current.title+'」的早期对话，只改变演示用量。':
+        'DSH 将为「'+current.title+'」生成早期对话摘要。历史内容可能发给当前配置的模型并消耗额度。';
+      q('cancel').focus({preventScroll:true});
+    };
+    q('cancel').onclick=()=>{cancel();q('compact').focus()};
+    q('perform').onclick=async e=>{
+      if(!e.isTrusted||!reviewId||reviewId!==current?.id||busy)return;
+      const id=reviewId,version=generation;
+      cancel();busy=true;update(data);
+      let result;
+      try{result=await source.compact(id,e)}catch{result='failed'}
+      if(version!==generation)return;
+      busy=false;update(data);
+      notice(({done:source.simulated?'模拟压缩完成':'已压缩当前会话',empty:'暂时没有可压缩的历史。',unavailable:'会话状态已变化，请重新确认。',unsupported:'当前 DSH 未提供原生压缩命令。'})[result]||'压缩未完成，请查看原会话。');
+    };
+    area.addEventListener('keydown',e=>{
+      if(e.key!=='Escape'||(chooser.hidden&&details.hidden))return;
+      e.stopPropagation();
+      if(!confirm.hidden){cancel();q('compact').focus()}
+      else {const back=chooser.hidden?'context':'switch';screen();q(back).focus()}
+    });
+    return {
+      update, reset(){screen()},
+      connect(next){
+        generation++;source=next;readings=null;busy=false;
+        q('new').disabled=!next?.newSession;
+        search.value='';screen();update(null);
+      },
+      dispose(){generation++;source=null;data=null;current=null;buttons.clear()}
+    };
+  }
+  g.VoxPurpleWorkspace={mount,icon};
+})(globalThis);
+;
+// A full, permission-filtered snapshot owns the inbox. Closing a bubble only advances the queue.
+(function (g) {
+  'use strict';
+  const kinds = new Set(['approval', 'choice', 'manual']);
+  const valid = x => typeof x === 'string' && x.length > 0 && x.length <= 1024;
+  function createInbox(paint,{now=Date.now,mergeMs=8000}={}) {
+    let pending=[], latest=new Map(), visible=new Map(), alerts=[], bundle, previousSessions, previousPhase, baseline=false;
+    const notified=new Map(), completions=new Map();
+    let phase='loading';
+    function entries(group) {
+      if(group.completion){
+        const {completion}=group;
+        return completions.get(completion.sessionId)===completion.key&&visible.has(completion.sessionId)
+          ? [{...completion,title:visible.get(completion.sessionId)}]:[];
+      }
+      const seen=new Set(), items=[];
+      for(const key of group.keys){
+        const item=latest.get(key);
+        if(!item||seen.has(item.sessionId))continue;
+        seen.add(item.sessionId);items.push(item);
+      }
+      return items;
+    }
+    function display(sound=false){
+      alerts=alerts.filter(group=>entries(group).length);
+      const items=alerts.length?entries(alerts[0]):[];
+      paint({phase,pending,bubble:items.length?{...items[0],merged:items.length,rolledUp:alerts[0]===bundle&&bundle.rolledUp}:null,sound});
+    }
+    function accept(snapshot) {
+      if(!Array.isArray(snapshot?.sessions))return;
+      const nextPhase=snapshot.phase??'ready';
+      if(snapshot.sessions===previousSessions&&nextPhase===previousPhase)return;
+      previousSessions=Object.isFrozen(snapshot.sessions)?snapshot.sessions:undefined;
+      previousPhase=phase=nextPhase;
+      const nextVisible=new Map(), next=new Map(), arrival=[];
+      const trustworthy=phase==='ready'||phase==='partial';
+      const timestamp=now(),announce=trustworthy&&(baseline||snapshot.phase===undefined);
+      function enqueue(item){
+        const seen=notified.has(item.key);
+        notified.set(item.key,item.sessionId);
+        if(!seen&&announce&&!item.uncertain)arrival.push(item);
+      }
+      for(const session of snapshot.sessions){
+        if(!valid(session?.id)||nextVisible.has(session.id))continue;
+        const id=session.id,title=String(session.title||'未命名会话').slice(0,120);
+        nextVisible.set(id,title);
+        for(const req of session.pending||[]){
+          if(!valid(req?.id)||!kinds.has(req.kind))continue;
+          const key=JSON.stringify([id,req.kind,req.id]);
+          const since=Number.isFinite(req.since)?req.since:latest.get(key)?.since??timestamp;
+          const previous=next.get(key);
+          const item={key,sessionId:id,title,kind:req.kind,since,uncertain:!trustworthy||req.uncertain===true};
+          if(!previous||previous.uncertain&&!item.uncertain)next.set(key,item);
+          if(!item.uncertain)enqueue(item);
+        }
+        if(!trustworthy)continue;
+        // Only an explicit observed goal completion may alert; never generic turn/idle state.
+        if(valid(session.completionId)){
+          const key=JSON.stringify([id,'complete',session.completionId]);
+          if(visible.has(id)&&completions.get(id)!==key)enqueue({key,sessionId:id,title,kind:'complete'});
+          else notified.set(key,id);
+          completions.set(id,key);
+        }else completions.delete(id);
+      }
+      if(trustworthy){
+        baseline=true;
+        for(const id of completions.keys())if(!nextVisible.has(id))completions.delete(id);
+        for(const [key,id] of notified)if(!nextVisible.has(id))notified.delete(key);
+      }
+      if(notified.size>2048){
+        for(const [key,id] of notified){
+          if(notified.size<=1536)break;
+          if(!next.has(key)&&completions.get(id)!==key)notified.delete(key);
+        }
+      }
+      visible=nextVisible;latest=next;
+      const bySession=new Map();
+      for(const item of next.values()){
+        const row=bySession.get(item.sessionId);
+        if(!row){bySession.set(item.sessionId,item);continue}
+        const representative=(row.uncertain&&!item.uncertain)||
+          (row.uncertain===item.uncertain&&item.since<row.since)?item:row;
+        bySession.set(item.sessionId,{...representative,since:Math.min(row.since,item.since)});
+      }
+      pending=Object.freeze([...bySession.values()].sort((a,b)=>a.since-b.since).map(Object.freeze));
+      let sound=false;
+      for(const item of arrival){
+        if(item.kind==='complete'){alerts.push({completion:item});continue}
+        if(!bundle||timestamp-bundle.created>mergeMs||timestamp<bundle.created){
+          bundle={keys:new Set(),created:timestamp,rolledUp:false};
+          alerts.push(bundle);sound=true;
+        }else if(!alerts.includes(bundle)){alerts.push(bundle);bundle.rolledUp=true}
+        bundle.keys.add(item.key);
+      }
+      display(sound);
+    }
+    function dismiss(key,all=false){
+      for(const group of alerts){
+        if(group.completion?.key===key)group.completion=null,group.keys=new Set();
+        if(!group.keys?.has(key))continue;
+        if(all)group.keys.clear();else group.keys.delete(key);
+      }
+      display();
+    }
+    return {accept,dismiss};
+  }
+  g.VoxPurpleReminders = {createInbox};
+})(globalThis);
+;
+(function(g) {
+  'use strict';
+  const labels = {approval:'等待授权',choice:'请你选择',manual:'需要手动处理',complete:'任务已完成'};
+  function mount(shell,dock,collapse,workspace,onPending) {
+    const panel = shell.querySelector('.vp-panel');
+    const launch = shell.querySelector('.vp-launch');
+    const box = document.createElement('section');
+    box.className = 'vp-inbox';
+    box.setAttribute('aria-label','会话提醒');
+    box.innerHTML = '<div class="vp-summary"><strong data-vox="total">待处理</strong><small data-vox="queue"></small></div><div data-vox="items"></div><p data-vox="empty">正在连接会话…</p>';
+    panel.querySelector('.vp-workspace').after(box);
+    const badge = document.createElement('b');
+    badge.dataset.vox = 'count';
+    badge.hidden = true;
+    launch.appendChild(badge);
+    const bubble = document.createElement('div');
+    bubble.className = 'vp-bubble';
+    bubble.hidden = true;
+    bubble.setAttribute('role','status');
+    bubble.innerHTML = '<button type="button" data-vox="visit"><span></span><strong></strong></button><button type="button" data-vox="dismiss" aria-label="关闭这条提醒">×</button>';
+    shell.appendChild(bubble);
+    const q = key => shell.querySelector('[data-vox="'+key+'"]');
+    const sound = q('sound'), total=q('total'), items=q('items'), empty=q('empty');
+    const visit = q('visit');
+    let source, stop, inbox, current, audio, timer, soundEnabled = true, previous = '';
+    const {icon}=g.VoxPurpleWorkspace;
+    let unlocked = false, idleTimer;
+    try{soundEnabled=localStorage.getItem('voxPurple.chime')!=='off'}catch{}
+    const pressSound=q('press-sound');
+    let pressEnabled=soundEnabled, releaseTime=0;
+    const clips=new Map(), voices=new Set();
+    try{
+      const value=localStorage.getItem('voxPurple.pressSound');
+      if(value!==null)pressEnabled=value==='on';
+    }catch{}
+    function renderPressSound(){
+      pressSound.innerHTML=icon(pressEnabled?'speaker':'silent');
+      pressSound.title=pressEnabled?'关闭按压音效':'开启按压音效';
+      pressSound.setAttribute('aria-label',pressSound.title);
+      pressSound.setAttribute('aria-pressed',String(pressEnabled));
+    }
+    renderPressSound();
+    function stopPops(){
+      for(const voice of voices){voice.stop();voice.disconnect()}
+      voices.clear();releaseTime=0;
+    }
+    pressSound.onclick=()=>{
+      pressEnabled=!pressEnabled;
+      if(!pressEnabled)stopPops();
+      try{localStorage.setItem('voxPurple.pressSound',pressEnabled?'on':'off')}catch{}
+      renderPressSound();
+    };
+    // Two short, local pitch glides. Cache PCM in the existing notification context.
+    function pop(released){
+      if(clips.has(released))return clips.get(released);
+      const hz=audio.sampleRate, duration=released ? .105 : .072;
+      const clip=audio.createBuffer(1,Math.ceil(hz*duration),hz);
+      const data=clip.getChannelData(0);
+      let phase=0;
+      for(let i=0;i<data.length;i++){
+        const t=i/hz, k=t/duration;
+        const f=released?680-345*Math.exp(-t*50):235+275*Math.exp(-t*65);
+        phase+=2*Math.PI*f/hz;
+        data[i]=.042*Math.min(1,t/.004)*(1-k)**2*(Math.sin(phase)+.1*Math.sin(2*phase));
+      }
+      clips.set(released,clip);
+      return clip;
+    }
+    function pressTone(released){
+      if(!pressEnabled)return;
+      try{
+        audio ||= new (g.AudioContext || g.webkitAudioContext)();
+        if(audio.state==='suspended')audio.resume().catch(()=>{});
+        suspendLater();
+        const now=audio.currentTime;
+        if(!released){
+          // A fresh squeeze supersedes an outstanding release on rapid repeated taps.
+          for(const old of voices)if(old.startsAt>now)old.stop();
+          releaseTime=now+.056;
+        }
+        const voice=audio.createBufferSource();
+        voice.buffer=pop(released);
+        voice.connect(audio.destination);
+        voice.onended=()=>{voices.delete(voice);voice.disconnect()};
+        voice.startsAt=released?Math.max(now,releaseTime):now;
+        voices.add(voice);voice.start(voice.startsAt);
+      }catch{}
+    }
+    function soundState(){
+      sound.innerHTML=icon(soundEnabled?'bell':'muted');
+      sound.title=soundEnabled?'关闭提示音':'开启提示音';
+      sound.setAttribute('aria-label',sound.title);
+      sound.setAttribute('aria-pressed',String(soundEnabled));
+    }
+    soundState();
+    function suspendLater(){
+      clearTimeout(idleTimer);
+      idleTimer=setTimeout(()=>{if(audio?.state==='running')audio.suspend().catch(()=>{})},800);
+    }
+    function unlock() {
+      if (unlocked || !soundEnabled) return;
+      try {
+        audio ||= new (g.AudioContext || g.webkitAudioContext)();
+        if (audio.state !== 'running') audio.resume().catch(()=>{});
+        unlocked = true;suspendLater();
+      } catch {}
+    }
+    const foreground=()=>document.visibilityState==='visible'&&document.hasFocus();
+    function ping() {
+      if(!soundEnabled||!foreground())return;
+      try {
+        if (!audio && navigator.userActivation?.hasBeenActive) unlock();
+        if (!audio || audio.state==='closed') return;
+        if(audio.state!=='running'){
+          const opened=audio;
+          opened.resume().then(()=>{if(audio===opened&&opened.state==='running'&&foreground())ping()}).catch(()=>{});
+          return;
+        }
+        suspendLater();
+        const osc=audio.createOscillator(), gain=audio.createGain(), t=audio.currentTime;
+        osc.type='sine'; osc.frequency.value=784;
+        gain.gain.setValueAtTime(0,t);
+        gain.gain.linearRampToValueAtTime(.043,t+.014);
+        gain.gain.exponentialRampToValueAtTime(.0001,t+.30);
+        osc.connect(gain); gain.connect(audio.destination);
+        osc.onended=()=>{osc.disconnect();gain.disconnect()};
+        osc.start(t); osc.stop(t+.32);
+      } catch {}
+    }
+    function toggleSound() {
+      soundEnabled = !soundEnabled;
+      if (soundEnabled) unlock();
+      if (!soundEnabled&&!pressEnabled)audio?.suspend().catch(()=>{});
+      try{localStorage.setItem('voxPurple.chime',soundEnabled?'on':'off')}catch{}
+      soundState();
+    }
+    // Unlock once on the first gesture in the host, without requesting microphone access.
+    document.addEventListener('pointerdown',unlock,true);
+    document.addEventListener('keydown',unlock,true);
+    sound.onclick=toggleSound;
+
+    function go(item) {
+      try {
+        if (source?.navigate(item.sessionId)) {
+          inbox.dismiss(item.key);
+          if (innerWidth <= 820) collapse();
+          return;
+        }
+      } catch {}
+      empty.textContent='暂时无法打开会话，请从侧栏查看。';
+      empty.hidden=false;
+    }
+    function paint({pending, bubble:item, sound:chime, phase='loading'}) {
+      onPending?.({pending,phase});
+      const sig=JSON.stringify([pending,item,!!source,phase]);
+      if (sig === previous) return;
+      previous=sig;
+      if (chime) ping();
+      badge.textContent = pending.length > 99 ? '99+' : String(pending.length);
+      badge.hidden = !pending.length;
+      launch.setAttribute('aria-label','大肥鱼，'+pending.length+' 条待处理，点击展开或收起');
+      total.textContent = item?.kind==='complete' ? '会话动态' : '待处理';
+      q('queue').textContent = pending.length ? pending.length+(item?.kind==='complete'?' 条待处理':' 条') : '';
+      shell.dataset.alert=item?.kind||'';
+      launch.title='点击展开或收起，拖动移动 · '+pending.length+' 条待处理';
+      empty.hidden = !!pending.length || !!item;
+      empty.textContent = !source?'尚未连接 DSH 会话':(phase==='unverified'||phase==='partial')?'暂时无法核实会话状态':
+        phase==='ready'?'没有会话等你处理':'正在连接会话…';
+      items.replaceChildren();
+      for (const entry of pending) {
+        const row=document.createElement('button');
+        row.type='button'; row.className='vp-request';
+        if (entry.key===item?.key) row.classList.add('vp-announced');
+        row.dataset.kind=entry.kind;
+        const title=document.createElement('span');
+        title.textContent=entry.title;
+        const action=document.createElement('span');
+        action.textContent=labels[entry.kind]+(entry.uncertain?' · 待核实':'')+' ›';
+        row.append(title,action);
+        row.onclick=e=>{if(e.isTrusted)go(entry)};
+        items.append(row);
+      }
+      if (current?.key !== item?.key) {
+        clearTimeout(timer);
+        if (item?.kind==='complete') timer=setTimeout(()=>inbox.dismiss(item.key),7000);
+      }
+      current=item;
+      bubble.hidden=!item;
+      if (item) {
+        bubble.dataset.kind=item.kind;
+        visit.firstChild.textContent=item.title;
+        const count=item.merged>1?' · 另 '+(item.merged-1)+' 条':item.rolledUp?' · 已合并':'';
+        const spokenCount=item.merged>1?'，还有 '+(item.merged-1)+' 个会话':item.rolledUp?'，已合并':'';
+        const uncertainty=item.uncertain?' · 待核实':'';
+        visit.lastChild.textContent=({approval:'等你授权',choice:'请你选一下',manual:'需要手动处理',complete:'任务已完成'})[item.kind]+uncertainty+count;
+        visit.title='打开「'+item.title+'」';
+        visit.setAttribute('aria-label',item.title+'，'+labels[item.kind]+uncertainty+spokenCount+'，打开原会话');
+        visit.onclick=e=>{if(e.isTrusted)go(item)};
+        q('dismiss').onclick=e=>{if(e.isTrusted)inbox.dismiss(item.key,true)};
+      } else {
+        visit.firstChild.textContent=visit.lastChild.textContent='';
+        visit.onclick=q('dismiss').onclick=null;visit.removeAttribute('aria-label');visit.title='';
+      }
+      dock();
+    }
+    function layout() {
+      const open=shell.dataset.open==='yes';
+      if (open && bubble.parentNode!==box) items.before(bubble);
+      if (!open && bubble.parentNode!==shell) shell.appendChild(bubble);
+
+    }
+    function connect(bridge) {
+      stop?.(); clearTimeout(timer);
+      previous=''; source=bridge;workspace.connect(bridge);
+      inbox = g.VoxPurpleReminders.createInbox(paint);
+      if (!bridge) { paint({pending:[],bubble:null}); return; }
+      try { stop=bridge.subscribe(data=>{workspace.update(data);inbox.accept(data)}); }
+      catch { source=null; paint({pending:[],bubble:null}); }
+    }
+    function dispose() {
+      stop?.(); clearTimeout(timer);
+      document.removeEventListener('pointerdown',unlock,true);
+      document.removeEventListener('keydown',unlock,true);
+      clearTimeout(idleTimer);
+      stopPops();clips.clear();
+      audio?.close().catch(()=>{});
+      box.remove(); badge.remove(); bubble.remove();
+    }
+    return {connect,layout,pressTone,dispose};
+  }
+  g.VoxPurpleInboxUI={mount};
+})(globalThis);
+;
+/* Explicitly enabled, local media only; the host accepts control and local PCM. */
+(function(g){
+'use strict';
+const path='/dsh-purple-live/v1';
+const errors={
+  'dsh-route':'原选的模型路线不可用，不会改用其他模型。',
+  'dsh-route-provider':'原选的服务商已不可用。请检查 DSH 模型设置。',
+  'dsh-route-missing':'服务商不支持原选模型，或模型已不可用。请手动另选。',
+  'dsh-consent':'请先确认本轮转写会发给你选中的 DSH 模型。',
+  'dsh-history-consent':'语音历史的授权范围已改变。请刷新 DSH，再重新确认并开启语音。',
+  'platform':'本版语音支持 Apple Silicon Mac 和 Windows x64，请确认 DSH 架构。',
+  'asr-config':'本机识别环境不完整，请运行随包自检并核对模型文件。',
+  'dsh-model-required':'正式版只使用你选择的 DSH 模型。请主动开启语音或唤醒。',
+  'dsh-wake-route':'原选 DSH 模型设置已改变，模型唤醒已关闭，麦克风已释放。请重新选择并授权，不会改用其它模型。',
+  'wake-boundary':'没等到单独一句话，模型唤醒已关闭。请重新开启；喊完“你好大肥鱼”，稍停一下再问。',
+  'wake-config':'本机唤醒模型不完整，麦克风未开启。',
+  'wake-engine':'本机唤醒服务已停止，麦克风已关闭。',
+  'wake-timeout':'加载本机唤醒模型超时，麦克风已关闭。',
+  'tts-config':'本地合成组件不完整，请检查语音包。文字对话仍可用。',
+  'tts-dictionary':'本地合成缺少有效的英文读音词表，请修复语音包。文字对话仍可用。',
+  'model-config':'请展开模型设置，填入本次使用的 DeepSeek API Key，或从终端配置兼容模型。',
+  'asr-engine':'本机语音识别没有正常启动或已退出。',
+  'too-long':'这段语音超过本机处理上限，没有发送。请分段再说。',
+  'asr-overload':'本机没有跟上这段语音，整段没有发送。请稍后重说。',
+  'segment-failed':'有一段没认清，整段没有发送。请再说一遍。',
+  'sense-expired':'上一段还没转写完，已停止等待，没有发送。',
+  'asr-output-blocked':'语音识别输出积压，麦克风已关闭。请重新开启。',
+  'asr-output-invalid':'语音识别输出格式异常，麦克风已关闭。',
+  'tts-recovering':'正在重启本机播报；不会重新发送上一句话。',
+  'playback-overload':'这一轮播放积压，已经停下。请重新说需要回答的话。',
+  'playback-unconfirmed':'没有收到这一轮的播放确认，回复未保存。可以继续说。',
+  'unverified-boundary':'这段语音没有找到可靠的停顿，转写只留作复核，没有发送。',
+  'sense-review-empty':'两段语音接得太近，未确认的内容没有发送。请重新说需要发送的话。',
+  'tts-engine':'语音合成启动失败。请运行随包自检，检查本机语音环境。',
+  'tts-turn':'这轮语音合成失败，可以接着说。',
+  'tts-timeout':'语音合成超时，已经关闭。请重新开启。',
+  'engine-timeout':'本机模型加载超时，未开启麦克风。',
+  'engine-start':'无法启动本机模型，请检查 Python 路径。',
+  'model-signin':'请先在 DSH 重新登录，再使用原选模型。',
+  'model-auth':'服务商认证失败，请检查 DSH 中的服务商设置。',
+  'model-access':'这个账号无权使用原选服务商或模型。请检查 DSH 设置。',
+  'model-quota':'服务商明确报告额度或余额不足。请检查 DSH 中对应的账号。',
+  'model-rate-limit':'服务商限流了，请稍后再试。不能据此判断额度是否用完。',
+  'model-unavailable':'原选服务商或模型暂不可用，不会改用其他模型。',
+  'model-network':'连接原选模型时发生网络错误。',
+  'model-context':'服务商报告本轮上下文长度超出模型上限。',
+  'model-stream':'模型没有正常完成这次回复。',
+  'model-request':'原选模型未完成本次请求。',
+  'model-timeout':'等原选模型回复超时。',
+  'history':'无法保存文字记录，请检查本机记录目录权限。',
+  'journal':'DSH「大肥鱼语音」记录暂不可用，本次问答可能无法保存或续接。',
+  'session-limit':'本次语音已达到运行上限，麦克风已关闭。',
+  'protocol':'语音连接状态异常，请重新开启。'
+};
+const phases={off:'未开启',starting:'准备语音',warming:'加载本机模型',mic:'等待麦克风',standby:'唤醒待命',rearming:'恢复待命',awoken:'已唤醒',modelWait:'已唤醒，请稍停',cue:'本机回应',modelReady:'已唤醒，可以说话',listening:'在听',capture:'在听你说',thinking:'在想',speaking:'在说话',error:'未连接'};

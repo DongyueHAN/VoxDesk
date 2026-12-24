@@ -1,0 +1,508 @@
+// The private Electron transport carries the desktop owner cookie via its
+// existing main-frame WebSocket broker. Never derive ws://app or guess a port.
+function dailyVoiceSocket(win,location){
+  if(win.top!==win||!win.isSecureContext||location.protocol!=='dsh-app:'||
+    location.host!=='app'||win.__DSH_TRANSPORT__?.ownsHost!==true)return null;
+  let root;
+  try{root=new URL(win.__DSH_TRANSPORT__.streamBaseUrl)}catch{return null}
+  if(!['http:','https:'].includes(root.protocol)||root.hostname!=='127.0.0.1'||
+    !root.port||root.username||root.password||root.pathname!=='/'||root.search||root.hash)return null;
+  root.protocol=root.protocol==='https:'?'wss:':'ws:';
+  return path=>{
+    if(path!=='/dsh-purple-live/v1/call'&&path!=='/dsh-purple-live/v1/fish')throw Error('Unexpected voice route');
+    return new win.WebSocket(new URL(path,root).href);
+  };
+}
+function mountVoxDesktop(bridge,onPending,pendingChannel){
+  const theme=document.createElement('style');
+  theme.textContent=widgetStyle;
+  document.head.appendChild(theme);
+  let instance;
+  try{
+    const openSocket=dailyVoiceSocket(window,location);
+    const liveVoice=openSocket?{localTest:true,dshModels:true,wakeWord:true,modelOnly:true,openSocket,pendingChannel,openJournal:bridge.openJournal,openPetView:bridge.openPetView}:undefined;
+    instance=window.VoxPurpleWidget.mount({container:document.documentElement,avatarOptions:dailyPortraitOptions,bridge,dockTop:true,liveVoice,onPending});
+    if(!liveVoice){
+      // Keep reminders and workspace; do not present fixed playback as voice.
+      const voice=instance.shell.querySelector('.vp-inner');
+      if(voice)voice.hidden=true;
+    }
+    window.__voxPurpleInstance=instance;
+  }catch(error){theme.remove();throw error}
+  return ()=>{
+    instance.dispose();theme.remove();
+    if(window.__voxPurpleInstance===instance)delete window.__voxPurpleInstance;
+  };
+}
+;
+// DSH web client + embedded 0.3 desktop entry. The Host filters list membership per connected peer.
+// Keep Cordis, RPC, prompts and reply callbacks inside this module.
+window.__ModuleLoader__.load({
+  id: 'dsh-purple-companion-p1a',
+  factory: (require) => {
+    const inject = ['sessions', 'uiSession', 'workspaces', 'uiWorkspace', 'remoteAccess', 'remote', 'remote.commands', 'remote.session'];
+
+    const desktop = typeof mountVoxDesktop === 'function' ? mountVoxDesktop : null;
+    if (desktop) inject.push('uiSession.sessionStatus');
+
+    const hasJournal=desktop && typeof registerJournalTab==='function';
+    if(hasJournal)inject.push('slots','layout');
+    function apply(ctx) {
+      const workbench=hasJournal?createPurpleWorkbenchChannel():null;
+      if(hasJournal){
+        registerJournalTab(ctx,require);
+        registerPurpleVoiceSidebar(ctx,require,workbench);
+        registerPurpleWorkbench(ctx,require,workbench);
+      }
+      ctx.effect(() => {
+        const list = ctx.sessions.list;
+        const statuses = ctx.uiSession.sessionStatus;
+        const workspaces = ctx.workspaces.list;
+        const listeners = new Set(), watches = new Map();
+        const previousGoals = new Map();
+        let stopped=false,scheduled=false,scan=false,sequence=0,last=null,inFlight=0;
+        let active = [], nextPoll = 0, pollTimer = null;
+        let compacting = null;
+        let contextSession, contextId, contextUnsubscribers = [];
+        // Pressure and breakdown are excluded from the catalogue summary in DSH.
+        // Follow only the visible main view and release its feeds on every change.
+        function trackContext(id, session) {
+          if (id === contextId && session === contextSession) return;
+          for (const off of contextUnsubscribers) off();
+          contextUnsubscribers = [];
+          contextId = id;
+          contextSession = session;
+          if (!session) return;
+          for (const key of ['contextPressure','contextBreakdown']) {
+            const feed = session.projections?.faceOf(key);
+            if (feed?.subscribe) contextUnsubscribers.push(feed.subscribe(scheduleContext));
+          }
+          for (const key of ['commands/list','commands/execute']) {
+            const access = ctx.remoteAccess.source('session',id,key);
+            contextUnsubscribers.push(access.subscribe(scheduleContext));
+          }
+        }
+        const sessionOf = id => ctx.sessions.binding?.(id)?.session;
+        function canCompact(id) {
+          return !!ctx.remote?.commands && ['commands/list','commands/execute'].every(key =>
+            ctx.remoteAccess.source('session',id,key).getSnapshot() === true);
+        }
+        function available(id) {
+          if (stopped || !id || last?.activeId !== id || !canCompact(id)) return false;
+          const row = snapshot()?.find(s=>s.id===id && s.retainedBy?.mainView>0);
+          const state = statuses.getSnapshot().get(id);
+          return row && !row.blank && sessionOf(id)?.getSnapshot()?.openState==='open' && !(state?.running ?? row.running)
+            && !state?.pendingInteraction && !last.sessions.find(s=>s.id===id)?.pending.length
+            && watches.get(id)?.permission.getSnapshot() === true;
+        }
+        function contextFor(id, session, sessionValues) {
+          const get = key => session?.projections?.faceOf(key)?.getSnapshot() ?? sessionValues?.[key];
+          const pressure = get('contextPressure');
+          const parts = get('contextBreakdown');
+          const used = pressure?.projectedTokens ?? pressure?.pressureTokens;
+          const limit = pressure?.contextWindow;
+          const count = v => Number.isFinite(v) && v >= 0;
+          const result = {};
+          if (count(used) && count(limit) && limit > 0) Object.assign(result,{used,limit});
+          if (parts && [parts.systemTokens,parts.toolsTokens,parts.messageTokens].every(count)) {
+            result.parts = Object.freeze([parts.systemTokens,parts.toolsTokens,parts.messageTokens]);
+          }
+          result.canCompact = !!session && canCompact(id);
+          result.busy = compacting === id;
+          return Object.freeze(result);
+        }
+        function schedule() {
+          scan = true;
+          scheduleContext();
+        }
+        function scheduleContext() {
+          if (scheduled || stopped) return;
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (stopped) return;
+            const full = scan;
+            scan = false;
+            // A simultaneous catalogue, status or session-access change always wins.
+            if (full || !last) refresh();
+            else publish(last.activeId,last.sessions,last.phase);
+          });
+        }
+        function publish(activeId,sessions,phase='ready') {
+          const session = activeId ? sessionOf(activeId) : null;
+          trackContext(activeId,session);
+          const values = activeId && list.getSnapshot().projectionsBySession?.[activeId]?.values;
+          const context = activeId ? contextFor(activeId,session,values) : null;
+          const prev = last?.context;
+          if (last?.phase===phase&&last.activeId === activeId && last.sessions === sessions
+            && prev?.used === context?.used && prev?.limit === context?.limit
+            && prev?.busy === context?.busy && prev?.canCompact === context?.canCompact
+            && prev?.parts?.[0] === context?.parts?.[0] && prev?.parts?.[1] === context?.parts?.[1]
+            && prev?.parts?.[2] === context?.parts?.[2]) return;
+          last = Object.freeze({activeId,sessions,context,phase});
+          for (const listener of listeners) listener(last);
+        }
+        function snapshot() {
+          const catalog = list.getSnapshot(), workspace = workspaces.getSnapshot();
+          if(catalog.phase!=='ready'||!Array.isArray(workspace?.archivedSessionIds)
+            ||['pending','error','failed'].includes(workspace.phase)||['loading','error','failed'].includes(workspace.state))return null;
+          const archived = new Set(workspace.archivedSessionIds);
+          return catalog.ids.flatMap(id => {
+            const row = catalog.byId[id];
+            if (!row || archived.has(id) || (row.origin==='subagent'||row.origin==='side')
+              || (row.blank && !row.retainedBy?.mainView)) return [];
+            return [row];
+          });
+        }
+        function forget(id) {
+          const watch = watches.get(id);
+          watch.off();
+          cancel(watch);
+          watches.delete(id);
+          previousGoals.delete(id);
+        }
+        // Known foreground keys supersede passive kind-only observations. When
+        // a card hides, only a successful state result can settle the old item:
+        // DSH can have pendingInput even while it reports running=false.
+        function requests(watch,known,domains) {
+          const pending=[],seen=new Set(),first=new Map(),timestamp=Date.now();
+          for(const {kind,id:key,domain} of known){
+            const name=kind+':'+key;
+            if(seen.has(name))continue;
+            seen.add(name);
+            const old=watch.first.get(kind),identity=watch.timing.get(name);
+            if(!first.has(kind)&&old&&!old.key&&!watch.aliases.has(name))watch.aliases.set(name,old.id);
+            const entry={id:watch.aliases.get(name)??key,key,domain,since:identity??(old&&!old.key?old.since:timestamp)};
+            watch.timing.set(name,entry.since);
+            if(!first.has(kind))first.set(kind,entry);
+            pending.push({kind,id:entry.id,since:entry.since,uncertain:false});
+          }
+          if(watch.fallback){
+            for(const kind of watch.fallback){
+              if(first.has(kind))continue;
+              const old=watch.first.get(kind);
+              const entry=old&&!(old.domain&&domains.has(old.domain))?old:{id:'passive:'+(++sequence),since:timestamp};
+              first.set(kind,entry);
+              pending.push({kind,id:entry.id,since:entry.since,uncertain:!!watch.uncertain});
+            }
+            // A successful generic state check cannot resolve a goal/question
+            // whose authoritative projection is itself missing.
+            for(const [kind,entry] of watch.first){
+              if(first.has(kind)||!entry.domain||domains.has(entry.domain))continue;
+              first.set(kind,entry);
+              pending.push({kind,id:entry.id,since:entry.since,uncertain:true});
+            }
+          }else{
+            for(const [kind,entry] of watch.first){
+              if(first.has(kind)||(entry.domain&&domains.has(entry.domain)))continue;
+              first.set(kind,entry);
+              pending.push({kind,id:entry.id,since:entry.since,uncertain:true});
+            }
+          }
+          watch.first=first;
+          for(const map of [watch.aliases,watch.timing]){
+            if(map.size>128)for(const name of map.keys()){
+              if(map.size<=96)break;
+              if(!seen.has(name))map.delete(name);
+            }
+          }
+          return pending;
+        }
+        function sameRow(prev,row) {
+          return prev?.id === row.id && prev.title === row.title && prev.running === row.running
+            && prev.blank === row.blank && prev.completionId === row.completionId
+            && prev.pending.length === row.pending.length && row.pending.every((p,i) =>
+              p.kind===prev.pending[i].kind&&p.id===prev.pending[i].id
+              &&p.since===prev.pending[i].since&&p.uncertain===prev.pending[i].uncertain);
+        }
+        function refresh() {
+          const rows=snapshot();
+          if(!rows){
+            if(pollTimer!==null){clearInterval(pollTimer);pollTimer=null}
+            active=[];
+            for(const watch of watches.values()){
+              cancel(watch);
+              if(watch.first.size||watch.fallback?.length)watch.uncertain=true;
+            }
+            const current=list.getSnapshot();
+            const archived=new Set(workspaces.getSnapshot()?.archivedSessionIds??[]);
+            const retained=(last?.sessions??[]).filter(row=>!archived.has(row.id)&&
+              (current.phase!=='ready'||(current.byId[row.id]&&
+                !['subagent','side'].includes(current.byId[row.id].origin)))&&
+              watches.get(row.id)?.permission.getSnapshot()===true);
+            const phase=last&&last.phase!=='loading'?'unverified':'loading';
+            const removed=new Set();
+            for(const [id,watch] of watches)if(archived.has(id)||watch.permission.getSnapshot()===false||
+              current.phase==='ready'&&!current.byId[id])removed.add(id);
+            workbench?.publishWork({phase,rows:retained,revoked:removed});
+            if(last?.phase===phase&&retained.length===(last?.sessions?.length??-1))return;
+            publish(null,Object.freeze(retained),phase);
+            return;
+          }
+          const ids = new Set(rows.map(row => row.id));
+          for (const id of watches.keys()) if (!ids.has(id)) forget(id);
+          const sessions=[],workRows=[],revoked=new Set(),status=statuses.getSnapshot();
+          const catalog = list.getSnapshot();
+          let activeId=null,needsCheck=false;
+          active=[];
+          for (const row of rows) {
+            const id = row.id;
+            let watch = watches.get(id);
+            if (!watch) {
+              const permission = ctx.remoteAccess.source('session', id, 'session/state');
+              watch={permission,off:permission.subscribe(()=>{
+                if(permission.getSnapshot()!==true)workbench?.revoke(id);
+                schedule();
+              }),first:new Map(),aliases:new Map(),timing:new Map()};
+              watches.set(id, watch);
+            }
+            if (watch.permission.getSnapshot() !== true) {
+              revoked.add(id);
+              cancel(watch);
+              watch.fallback = undefined;
+              watch.first.clear();
+              watch.aliases.clear();
+              watch.timing.clear();
+              previousGoals.delete(id);
+              continue;
+            }
+            if (row.retainedBy?.mainView > 0) activeId = id;
+            const info = status.get(id);
+            const card = info?.pendingInteraction;
+            const running = !!(info?.running ?? row.running);
+            let known=[];const domains=new Set(),resolved=new Set();
+            const values = catalog.projectionsBySession?.[id]?.values ?? {};
+            const goal = values.goal?.goal;
+            if (goal?.id && goal.phase) {
+              const prev = previousGoals.get(id);
+              // A newly loaded projection is history, not a fresh completion.
+              const completed = goal.phase === 'complete' && prev?.id === goal.id
+                && (prev.completed || prev.phase !== 'complete');
+              previousGoals.set(id, {id:goal.id, phase:goal.phase, completed});
+              domains.add('goal');
+              if(goal.phase==='blocked'){
+                const token=prev?.id===goal.id&&prev?.phase==='blocked'?prev.blockedToken:(goal.revision??(++sequence));
+                previousGoals.get(id).blockedToken=token;
+                known.push({kind:'manual',id:'goal:'+goal.id+':'+token,domain:'goal'});
+              }
+            }else if(values.goal===null){domains.add('goal');previousGoals.delete(id)}
+
+            const hasCard=!!(card&&card.sessionId===id&&card.key&&card.review===undefined&&card.answerable!==false);
+            if(hasCard){
+              const kind = card.kind === 'approval' ? 'approval'
+                : ['question','plan-review'].includes(card.kind) ? 'choice' : 'manual';
+              known.push({kind,id:card.key});
+              // An authoritative card supersedes earlier passive results.
+              watch.fallback=undefined;
+              watch.uncertain=false;
+              cancel(watch);
+            }
+            // A timed question may stay answerable after its foreground card closes.
+            // Read only call IDs and settlement markers, not question or response text.
+            const questions=values.userQuestions?.active;
+            const questionKey=callId=>'question:'+id+':'+callId;
+            for(const entry of values.userQuestions?.settled??[]){
+              if(entry?.callId)resolved.add(questionKey(entry.callId));
+            }
+            if(Array.isArray(questions)||values.userQuestions===null)domains.add('question');
+            if(questions?.length){
+              const answered = new Set();
+              for (const queue of ['next-step','next-turn']) {
+                for (const message of values.inbox?.[queue] || []) {
+                  if (message?.source?.kind === 'user-question-reply') answered.add(message.source.callId);
+                }
+              }
+              for (const question of questions) {
+                if(!question.callId)continue;
+                const key=questionKey(question.callId);
+                if(question.state==='continued'&&answered.has(question.callId)){resolved.add(key);continue}
+                if(!resolved.has(key)){
+                  const cardEntry=known.find(entry=>entry.id===key);
+                  if(cardEntry)cardEntry.domain='question';
+                  else known.push({kind:'choice',id:key,domain:'question'});
+                }
+              }
+            }
+            if(resolved.size)known=known.filter(entry=>!resolved.has(entry.id));
+            const verifiablyGone=(entry)=>resolved.has(entry.key)||
+              (entry.domain&&domains.has(entry.domain)&&!known.some(item=>item.id===entry.key));
+            for(const [kind,prior] of watch.first)if(verifiablyGone(prior)){
+              watch.first.delete(kind);
+              // The old kind-only result might have referred to the newly settled
+              // item, so do not let it recreate a false passive card.
+              watch.fallback=undefined;
+              cancel(watch);
+            }
+            const pending=requests(watch,known,domains);
+            if(!hasCard&&(running||[...watch.first.values()].some(entry=>!entry.domain))){
+              active.push(id);
+            }else if(!hasCard){
+              watch.fallback=undefined;
+              watch.uncertain=false;
+              cancel(watch);
+            }
+            needsCheck ||= !!watch.uncertain;
+            const completed = previousGoals.get(id);
+            const item = {id,title:row.displayTitle || row.title || '新会话',pending,running,
+              blank:!!row.blank,completionId:completed?.completed ? completed.id : null};
+            if(!item.blank&&workbench){
+              // Persist a wait clock only for a durable native question/goal
+              // identity, never for an ephemeral renderer approval number.
+              const proofs=new Map(known.filter(k=>k.domain==='question'||k.domain==='goal')
+                .map(k=>[k.kind+'\u0000'+(watch.aliases.get(k.kind+':'+k.id)??k.id),k.id]));
+              const workPending=pending.map(r=>({...r,proof:proofs.get(r.kind+'\u0000'+r.id)}));
+              workRows.push({id,title:item.title,running,pending:workPending,uncertain:!!watch.uncertain,
+                goal:goal?{id:goal.id,phase:goal.phase,revision:goal.revision,updatedAt:values.goal?.updatedAt}:null});
+            }
+            const prev = last?.sessions[sessions.length];
+            if (sameRow(prev,item)) sessions.push(prev);
+            else {
+              for (const request of pending) Object.freeze(request);
+              Object.freeze(pending);
+              sessions.push(Object.freeze(item));
+            }
+          }
+          if (active.length && typeof ctx.remote?.session?.state === 'function') {
+            if (pollTimer === null) pollTimer = setInterval(poll,2400);
+          } else if (pollTimer !== null) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          const unchanged = sessions.length === last?.sessions.length && sessions.every((row,i)=>last.sessions[i] === row);
+          const phase=needsCheck?'partial':'ready';
+          workbench?.publishWork({phase,rows:workRows,revoked});
+          publish(activeId,unchanged?last.sessions:Object.freeze(sessions),phase);
+        }
+        function cancel(watch) {
+          const request = watch.request;
+          if (!request) return;
+          watch.request=null;
+          inFlight=Math.max(0,inFlight-1);
+          clearTimeout(request.timer);
+          request.controller.abort();
+        }
+        // A peer may ignore abort. Release the slot on timeout before aborting,
+        // and accept only the exact in-flight request that still owns this watch.
+        function probe(id,watch) {
+          const request=watch.request={controller:new AbortController()};
+          inFlight++;
+          function finish(kinds) {
+            if (watch.request !== request) return;
+            if(!kinds)cancel(watch);
+            else{
+              clearTimeout(request.timer);watch.request=null;inFlight=Math.max(0,inFlight-1);
+            }
+            if(stopped||watches.get(id)!==watch||watch.permission.getSnapshot()!==true)return;
+            const previous=watch.fallback,wasUncertain=watch.uncertain;
+            watch.uncertain=!kinds;
+            if(kinds)watch.fallback=kinds;
+            if(wasUncertain!==watch.uncertain||
+              (kinds&&(!previous||previous.length!==kinds.length||previous.some((kind,i)=>kind!==kinds[i]))))schedule();
+          }
+          request.timer = setTimeout(() => finish(),5000);
+          Promise.resolve().then(() => {
+            if (watch.request !== request || watch.permission.getSnapshot() !== true) return;
+            return ctx.remote.session.state({sessionId:id},request.controller.signal);
+          }).then(result => {
+            if (watch.request !== request) return;
+            const inputs = result?.ok && result.value?.pendingInput;
+            if(!Array.isArray(inputs)||inputs.some(kind=>!['approval','question','other'].includes(kind)))return finish();
+            const kinds = [];
+            if (inputs.includes('approval')) kinds.push('approval');
+            if (inputs.includes('question')) kinds.push('choice');
+            if (inputs.includes('other')) kinds.push('manual');
+            finish(kinds);
+          }).catch(() => finish());
+        }
+        // The state stream does not emit for a pending-input change alone.
+        function poll() {
+          if (stopped) return;
+          for(let i=0;i<active.length&&inFlight<4;i++){
+            const id = active[nextPoll++ % active.length], watch = watches.get(id);
+            if (!watch || watch.request || watch.permission.getSnapshot() !== true) continue;
+            probe(id,watch);
+          }
+        }
+        const bridge = {
+          subscribe(fn) {
+            if (stopped) return () => {};
+            listeners.add(fn);
+            if (last) fn(last);
+            return () => listeners.delete(fn);
+          },
+          newSession() {
+            if (stopped || typeof ctx.uiWorkspace.startSession !== 'function') return false;
+            ctx.uiWorkspace.startSession(undefined,{clearPreviousDraft:false});
+            return true;
+          },
+          async compact(id, event) {
+            // A programmatic call to the shared bridge cannot authorize a model operation.
+            const confirm = window.__voxPurpleInstance?.shell?.querySelector('[data-vox="perform"]');
+            if (!confirm || !(event instanceof window.Event) || !event.isTrusted || event.type !== 'click'
+              || event.currentTarget !== confirm || compacting || !available(id)) return 'unavailable';
+            compacting = id;
+            scheduleContext();
+            try {
+              const commands = await ctx.remote.commands.list(id);
+              if (!commands?.ok || !commands.value.some(c=>c.name==='compact'
+                && c.definitionId==='@deepseek-ai/dsh-command-compact')) return 'unsupported';
+              if (!available(id)) return 'unavailable';
+              const outcome = await ctx.remote.commands.execute(id,'/compact',[]);
+              if (!outcome?.ok || outcome.value?.result?.kind !== 'success') return 'failed';
+              return outcome.value.result.sourceEventSeq == null ? 'empty' : 'done';
+            } catch {return 'failed'}
+            finally {compacting = null; scheduleContext()}
+          },
+          openPetView(name){
+            if(!stopped&&typeof ctx.layout?.selectPanel==='function')
+              ctx.layout.selectPanel(name==='chat'?'purple-voice-journal':purpleWorkbenchId);
+          },
+          openJournal(event) {
+            // Reuse the official global navigation and the same read-only
+            // panel. This doesn't open the mic or send text to a model.
+            if (stopped || !event?.isTrusted || event.currentTarget?.dataset.dshVoice!=='open-journal'
+              || typeof ctx.layout?.selectPanel!=='function') return false;
+            ctx.layout.selectPanel('purple-voice-journal');
+            return true;
+          },
+          navigate(id) {
+            if(stopped||!snapshot()?.some(row=>row.id===id)
+              || watches.get(id)?.permission.getSnapshot() !== true) return false;
+            ctx.uiWorkspace.openSession(id);
+            return true;
+          },
+        };
+        const off = [list.subscribe(schedule), statuses.subscribe(schedule), workspaces.subscribe(schedule)];
+        refresh();
+        window.__voxPurpleBridge = bridge;
+        workbench?.bind(bridge.navigate,()=>{
+          if(stopped)return null;
+          if(scan){scan=false;refresh()}
+          const rows=snapshot();
+          const retained=rows??(last?.phase==='unverified'?last.sessions:[]);
+          return new Set(retained.filter(row=>watches.get(row.id)?.permission.getSnapshot()===true).map(row=>row.id));
+        });
+        const unmount=desktop?.(bridge,workbench?.publish,workbench);
+        if (!desktop) window.__voxPurpleInstance?.connectReminders(bridge);
+        return () => {
+          stopped=true;
+          workbench?.bind(null);
+          unmount?.();
+          if (pollTimer !== null) clearInterval(pollTimer);
+          trackContext(null,null);
+          for (const unsubscribe of off) unsubscribe();
+          for (const id of watches.keys()) forget(id);
+          listeners.clear();
+          if (window.__voxPurpleBridge === bridge) {
+            delete window.__voxPurpleBridge;
+            if (!desktop) window.__voxPurpleInstance?.connectReminders(null);
+          }
+        };
+      }, '大肥鱼 · 会话助手');
+    }
+    return {inject,apply};
+  },
+});
+;
+
+})();

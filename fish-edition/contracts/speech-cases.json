@@ -1,0 +1,52 @@
+[
+  {
+    "id": "ordinary-zh",
+    "caption": "今天下午去散步。",
+    "intent": "prose",
+    "requiredMeaning": [
+      "今天",
+      "散步"
+    ]
+  },
+  {
+    "id": "numeric-product",
+    "caption": "3*4",
+    "intent": "arithmetic",
+    "requiredMeaning": [
+      "三",
+      "乘",
+      "四"
+    ]
+  },
+  {
+    "id": "numeric-range",
+    "caption": "3~5天",
+    "intent": "range",
+    "requiredMeaning": [
+      "三",
+      "到",
+      "五",
+      "天"
+    ]
+  },
+  {
+    "id": "literal-file",
+    "caption": "A+B.txt",
+    "intent": "filename",
+    "requiredMeaning": [
+      "A",
+      "加号",
+      "B",
+      "扩展名"
+    ]
+  },
+  {
+    "id": "negation",
+    "caption": "先别关灯。",
+    "intent": "prose",
+    "requiredMeaning": [
+      "别",
+      "关灯"
+    ]
+  }
+]

@@ -1,0 +1,3 @@
+# Preserve exact bytes of audited renderer source inputs across checkouts.
+*.jsfrag -text
+**/work-intent.mjs -text

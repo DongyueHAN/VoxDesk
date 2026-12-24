@@ -1,0 +1,900 @@
+function watchPurpleMedia({current,stop,track,audio,media,permissions,wake,wall=Date.now,mono=()=>performance.now()}){
+  let released=false,permission,changed,muteTimer,watchdog,lastWall=wall(),lastMono=mono();
+  const fail=message=>{if(!released&&current())stop(message,true)};
+  const ended=()=>fail('麦克风已断开，请重新开启。');
+  const unmute=()=>{clearTimeout(muteTimer);muteTimer=null};
+  const mute=()=>{
+    if(wake)return fail('麦克风已中断，唤醒已关闭。');
+    unmute();muteTimer=setTimeout(()=>{if(track.muted)fail('麦克风持续中断，已关闭本次通话。')},1500);
+  };
+  const device=async()=>{
+    try{
+      const id=track.getSettings().deviceId;
+      if(!id||id==='default'||id==='communications'||!media.enumerateDevices)return;
+      const list=await media.enumerateDevices();
+      const devices=list.filter(x=>x.kind==='audioinput');
+      if(devices.every(x=>x.deviceId)&&!devices.some(x=>x.deviceId===id))ended();
+    }catch{}
+  };
+  const state=()=>{if(audio.state!=='running')fail('系统音频已暂停。麦克风已关闭，请重新开启。')};
+  function fresh(){
+    if(released||!current())return false;
+    const w=wall(),m=mono();
+    if(w-lastWall>8000||m-lastMono>8000){fail('系统暂停或休眠后，麦克风已关闭。请重新开启。');return false;}
+    lastWall=w;lastMono=m;return true;
+  }
+  track.addEventListener('ended',ended);track.addEventListener('mute',mute);track.addEventListener('unmute',unmute);
+  media.addEventListener?.('devicechange',device);audio.addEventListener('statechange',state);
+  watchdog=setInterval(fresh,2000);
+  if(permissions)void permissions.query({name:'microphone'}).then(value=>{
+    if(released||!current())return;
+    permission=value;let granted=value.state==='granted';
+    changed=()=>{
+      if(value.state==='denied'||granted&&value.state!=='granted')fail('麦克风权限已撤销，已停止语音。');
+      if(value.state==='granted')granted=true;
+    };
+    value.addEventListener('change',changed);changed();
+  }).catch(()=>{});
+  const release=()=>{
+    released=true;clearInterval(watchdog);unmute();
+    track.removeEventListener('ended',ended);track.removeEventListener('mute',mute);track.removeEventListener('unmute',unmute);
+    media.removeEventListener?.('devicechange',device);audio.removeEventListener('statechange',state);
+    permission?.removeEventListener('change',changed);
+  };
+  release.fresh=fresh;
+  return release;
+}
+function mount(box,{openSocket,pendingChannel,canSpeakWork,localTest=false,dshModels=false,wakeWord=false,modelOnly=false,noKeyTest=false,openJournal,openPetView,wakeClips=[],onPhase=()=>{},onWake=()=>{},onMouth=()=>{},onLayout=()=>{}}){
+  box.innerHTML=[
+    '<div class="vp-title"><h2>实时语音</h2><span class="vp-badge"><i></i><span data-live="phase">未开启</span></span></div>',
+    '<p class="vp-line" data-live="main" role="status">开启后可以直接说话；大肥鱼回复时，也可以直接开口打断。</p>',
+    '<p class="vp-note" data-live="notice" role="alert" hidden></p>',
+    '<div class="vp-actions"><button type="button" data-live="start">开启语音</button>',
+    '<button type="button" data-live="interrupt" hidden>打断</button>',
+    '<button type="button" data-live="stop" hidden>结束语音</button>',
+    '<button type="button" data-live="wake" hidden aria-describedby="vp-wake-description">启用本地唤醒</button></div>',
+    '<p class="vp-note" data-live="wake-info" id="vp-wake-description" hidden>「你好大肥鱼」· 默认关闭。启用后收起挂件仍在本机检测，不保存音频或文字、不使用 DSH 模型。点「关麦」立即关闭。</p>',
+    '<details class="vp-voice-config" data-live="config"><summary>语音与模型设置</summary>',
+    '<label>本次 DeepSeek API Key <input type="password" autocomplete="new-password" spellcheck="false" maxlength="250" data-live="key"></label>',
+    '<small>密钥只留在本次语音中，不保存。已在终端设置密钥或本机模型，可留空。</small>',
+    '<label class="vp-keep"><input type="checkbox" checked data-live="history"> 在本机保存文字记录</label></details>',
+    '<p class="vp-note">麦克风收音和语音合成都在本机，音频不落盘。说话转写的文字会发给配置的模型；收起即结束，安静 30 秒自动退出。</p>'
+  ].join('');
+  const at=key=>box.querySelector('[data-live="'+key+'"]');
+  const key=at('key'), save=at('history'), main=at('main'), notice=at('notice');
+  if(localTest){
+    box.querySelector('h2').textContent='免 Key 语音测试';
+    at('main').textContent='试着说「讲个小故事」。大肥鱼说话时，可以直接插一句。';
+    at('config').querySelector('summary').textContent='文字记录设置';
+    key.closest('label').hidden=true;at('config').querySelector('small').hidden=true;
+    save.checked=false;
+    box.querySelector('p.vp-note:last-child').textContent='本机规则测试回复 · 非大模型。不用网络或 API Key，音频不落盘。收起即结束。';
+  }
+  const chooser=dshModels?g.VoxPurpleDshChooser?.mount(box,{modelWake:wakeWord?event=>start(event,true,true):null,openJournal}):null;
+  const mode=document.createElement('select'),modeInfo=document.createElement('small');
+  if(chooser){
+    const label=document.createElement('label');
+    label.append('语音交互模式 ',mode);
+    mode.add(new Option('经典模式','classic'));
+    mode.add(new Option('自然全双工（实验性）','natural'));
+    modeInfo.setAttribute('role','status');
+    mode.onchange=()=>{
+      modeInfo.textContent=mode.value==='natural'?'手动开麦时启用。需要本机增强组件，缺少时沿用经典模式。':'';
+    };
+    at('config').append(label,modeInfo);
+  }
+  if(noKeyTest){
+    box.dataset.flavor='test';
+    box.querySelector('h2').textContent='无 Key 测试版 · 非大模型';
+    at('start').textContent='开始本地测试';
+  }
+  let disposed=false,current=null,phase='off',lastCue=-1;
+  const pendingQueue=pendingChannel?createPurpleSpokenQueue(pendingChannel):null;
+  const unwatchPending=pendingChannel?.subscribe(()=>{
+    const run=current;
+    if(!run?.pendingPiece||pendingQueue.stillVisible())return;
+    // Revoke queued audio immediately when a session leaves the visible set.
+    run.fence=run.turn;stopAudio(run);
+    if(!send(run,{t:'interrupt',turn:run.turn}))stop('语音连接已断开。',true);
+  });
+  at('wake').hidden=at('wake-info').hidden=!wakeWord||modelOnly;
+  // Compact display only: the transcript, playback and native journal keep
+  // the original text. Never accumulate earlier turns in the white panel.
+  function preview(value,limit=2){
+    const text=String(value??'').trim();
+    const segments=text.match(/[^。！？!?\n；;]+[。！？!?；;]*|[。！？!?；;]+/gu)??[];
+    const cp=Array.from(segments.slice(0,limit).join('').trim());
+    const short=cp.slice(0,108).join('');
+    return short+(cp.length>108||segments.length>limit?'…':'');
+  }
+  // Renderer-local, opt-in observers. No window broadcast or transcript storage.
+  const observers=new Set();
+  let petSocket,petTimer,petReady=false,petOff,petLast=0,petMode='',petState='',petDefault=false;
+  const petClick=Symbol('local desktop click');
+  function tellPet(data){
+    if(petReady&&petSocket.readyState===1&&petSocket.bufferedAmount<8192)
+      petSocket.send(JSON.stringify({...data,active:!!current,mode:petMode||mode.value}));
+  }
+  function present(s){
+    const now=performance.now();
+    if(s.state==='speaking'&&petState===s.state&&now-petLast<40&&s.level)return;
+    petLast=now;petState=s.state;
+    if(!pairBox.hidden)return tellPet({state:'review',caption:'听到两段话，请在语音面板确认。'});
+    const state=phase==='error'?'error':s.state;
+    tellPet({state,level:s.level,caption:state==='error'?main.textContent:
+      state==='modelWait'?'听到啦，稍等一下…':state==='modelReady'?'我在听，可以说啦。':
+      state==='speaking'?s.caption:state==='thinking'?'让我想一想…':
+      state==='paused'?'嗯，你先说。':state==='listening'?(petMode==='classic'?'经典模式 · 我在听':'我在听，你说。'):''});
+  }
+  function detachPet(){
+    petOff?.();petOff=null;petReady=false;
+    if(current?.pet||current?.wake||document.hidden&&current)stop('桌宠已断开，麦克风已关闭。');
+  }
+  function panel(){
+    if(box.closest('.vox-purple'))g.__voxPurpleInstance?.open();
+    at('config').open=true;
+    tellPet({state:current?snapshot.state:'idle',show:true,caption:current?'已打开语音面板。':'请在语音面板选择模型，确认后再开麦。'});
+  }
+  function connectPet(){
+    if(disposed||!dshModels||!modelOnly)return;
+    let ws;
+    try{ws=petSocket=openSocket('/dsh-purple-live/v1/fish')}catch{return}
+    ws.onclose=()=>{detachPet();if(!disposed)petTimer=setTimeout(connectPet,4000)};
+    ws.onmessage=e=>{
+      if(disposed||ws!==petSocket||!e.isTrusted)return;
+      if(e.data==='connected'){
+        if(!petDefault&&!current){mode.value='natural';mode.onchange();petDefault=true}
+        petReady=true;petOff?.();petOff=box.subscribeVoice(present);return;
+      }
+      if(e.data==='gone')return detachPet();
+      if(!petReady)return;
+      if(e.data==='chat'||e.data==='work'){openPetView?.(e.data);return}
+      if(e.data==='panel')return panel();
+      if(e.data==='stop'||e.data==='toggle'&&current){if(current)stop();return}
+      if(e.data==='toggle')void start(petClick);
+    };
+  }
+  let snapshot=Object.freeze({state:'idle',listening:false,paused:false,level:0,caption:''});
+  box.subscribeVoice=fn=>{
+    if(typeof fn!=='function')throw TypeError('voice listener');
+    fn(snapshot);observers.add(fn);return ()=>observers.delete(fn);
+  };
+  function signalVoice(state,run,changes={}){
+    snapshot=Object.freeze({state,turn:run?.turn||0,listening:!!run?.stream,
+      paused:!!run?.paused,level:0,caption:run?snapshot.caption:'',at:performance.now(),...changes});
+    for(const fn of observers)try{fn(snapshot)}catch{}
+  }
+  function paint(next,line,run=current){
+    phase=next;
+    signalVoice(!run?'idle':run.paused?'paused':next==='capture'?'listening':next,run,
+      {caption:next==='speaking'?line:''});
+    box.closest('.vox-purple')?.classList.toggle('vp-voice-active',!!run);
+    if(run&&dshModels)box.querySelector('h2').textContent='连续语音';
+    if(!run&&dshModels)box.querySelector('h2').textContent='语音对话';
+    at('phase').textContent=phases[next];
+    main.textContent=line;
+    if(petReady&&next==='error')tellPet({state:'error',caption:line});
+    at('start').hidden=!!run;
+    at('stop').hidden=!run||(run.wake&&!['awoken','modelWait','cue','modelReady','listening','capture','thinking','speaking'].includes(next));
+    at('stop').textContent=run?.wake?'结束本轮':'结束语音';
+    at('wake').hidden=!wakeWord||!!run&&!run.wake||modelOnly&&!run?.wake;
+    at('wake').textContent=run?.wake?'关闭唤醒并关麦':'启用本地唤醒';
+    at('interrupt').hidden=!run||!['speaking','thinking'].includes(next);
+    key.disabled=save.disabled=!!run;
+    mode.disabled=!!run;
+    if(!run)mode.onchange?.();
+    if(next==='error'&&!run)chooser?.cancelConfirmation?.();
+    chooser?.setBusy(!!run);
+    onPhase(next,line,!!run);
+    onWake(!!run?.wake,next,!!run?.stream,!!run?.cloudWake,!!run?.memory);
+    onLayout();
+  }
+  function hint(text=''){notice.textContent=text;notice.hidden=!text}
+  const failedSpeechBox=document.createElement('section');
+  failedSpeechBox.className='vp72-voice-failed';failedSpeechBox.hidden=true;
+  failedSpeechBox.setAttribute('aria-label','未完成的语音转写');
+  failedSpeechBox.innerHTML='<p data-vp72-voice-meta></p><p data-vp72-voice-text></p>'+
+    '<button type="button" data-vp72-voice-copy>复制转写</button> '+
+    '<button type="button" data-vp72-voice-clear>清除</button><small data-vp72-voice-out role="status"></small>';
+  notice.after(failedSpeechBox);
+  const senseReview=document.createElement('section');
+  senseReview.className='vp72-voice-failed';senseReview.hidden=true;
+  senseReview.setAttribute('aria-label','未发送的语音转写');
+  const reviewLabel=document.createElement('p');
+  reviewLabel.textContent='这些语音未发送。可复制需要的内容后手动发出。';
+  const reviewRows=document.createElement('div');
+  const clearReview=document.createElement('button');
+  clearReview.type='button';clearReview.textContent='清除这些转写';
+  senseReview.append(reviewLabel,reviewRows,clearReview);
+  failedSpeechBox.after(senseReview);
+  const pairBox=document.createElement('section');
+  pairBox.className='vp72-voice-failed';pairBox.hidden=true;
+  pairBox.setAttribute('aria-label','两段续说待确认');
+  senseReview.after(pairBox);
+  function clearPairBox(){
+    pairBox.hidden=true;pairBox.replaceChildren();delete pairBox.dataset.id;
+  }
+  function showPair(run,m){
+    if(!run.epoch||(run.wake&&!run.cloudWake)||m.turn!==run.turn||typeof m.id!=='string'||
+      !Array.isArray(m.parts)||m.parts.length!==2||
+      !m.parts.every(x=>typeof x==='string'&&x.trim()&&Array.from(x).length<=2000))return;
+    clearPairBox();pairBox.dataset.id=m.id;
+    const caption=document.createElement('p');
+    caption.textContent='听到两段话，还没发送。分开发送时，第一条回答播完再发第二条。';
+    pairBox.append(caption);
+    m.parts.forEach((text,i)=>{
+      const line=document.createElement('p');
+      line.dataset.vp72VoiceText='';
+      line.textContent=(i+1)+' · '+text;pairBox.append(line);
+    });
+    for(const [action,title] of [['merge','合并发送'],['split','分开发送'],['discard','丢弃']]){
+      const btn=document.createElement('button');
+      btn.type='button';btn.textContent=title;
+      btn.onclick=event=>{
+        if(!event.isTrusted||current!==run||m.turn!==run.turn||pairBox.dataset.id!==m.id)return;
+        if(!send(run,{t:'sense-pair-choice',id:m.id,turn:m.turn,action})){
+          stop('语音连接已断开。',true);return;
+        }
+        for(const button of pairBox.querySelectorAll('button'))button.disabled=true;
+      };
+      pairBox.append(btn);
+    }
+    pairBox.hidden=false;onLayout();
+    if(petReady)present(snapshot);
+  }
+  function clearSenseReview(){
+    reviewRows.replaceChildren();senseReview.hidden=true;
+  }
+  clearReview.onclick=event=>{if(event.isTrusted)clearSenseReview()};
+  function showSenseReview(text){
+    if(reviewRows.childElementCount>=2){
+      hint('还有未发送的语音不能保留。请先处理已显示的转写。');
+      return;
+    }
+    const row=document.createElement('div'), line=document.createElement('p');
+    line.textContent=text;
+    const copy=document.createElement('button');
+    copy.type='button';copy.textContent='复制这句';
+    copy.onclick=async event=>{
+      if(!event.isTrusted)return;
+      try{await navigator.clipboard.writeText(text);copy.textContent='已复制，未发送'}
+      catch{copy.textContent='请手动选中文字复制'}
+    };
+    row.append(line,copy);reviewRows.append(row);senseReview.hidden=false;
+  }
+  let failedSpeech=null;
+  const vp72=q=>failedSpeechBox.querySelector('[data-vp72-voice-'+q+']');
+  const recoverableVoice=new Set(['model-signin','model-auth','model-access','model-quota','model-rate-limit',
+    'model-unavailable','model-network','model-context','model-timeout','model-request','model-stream',
+    'dsh-route','dsh-route-provider','dsh-route-missing']);
+  function clearFailedSpeech(){
+    failedSpeech=null;failedSpeechBox.hidden=true;
+    vp72('meta').textContent=vp72('text').textContent=vp72('out').textContent='';
+  }
+  function keepFailedSpeech(run,code){
+    if(!run?.ordinaryUtterance||!run.route||!recoverableVoice.has(code))return;
+    failedSpeech={text:run.ordinaryUtterance,...run.route};
+    vp72('meta').textContent='这轮未保存，可复制转写手动重试：'+run.route.provider+' / '+run.route.model;
+    vp72('text').textContent=failedSpeech.text;vp72('out').textContent='';
+    failedSpeechBox.hidden=false;
+  }
+  vp72('copy').onclick=async event=>{
+    if(!event.isTrusted||!failedSpeech)return;
+    try{
+      await navigator.clipboard.writeText(failedSpeech.text);
+      if(failedSpeech)vp72('out').textContent='已复制。不会自动重发。';
+    }catch{if(failedSpeech)vp72('out').textContent='无法自动复制，可直接选中上面的文字。'}
+  };
+  vp72('clear').onclick=event=>{if(event.isTrusted)clearFailedSpeech()};
+  function stop(message='已结束，麦克风已关闭。',asError=false,recoveryCode=''){
+    const run=current;current=null;pendingQueue?.release();clearSenseReview();clearPairBox();
+    if(run){
+      clearTimeout(run.pending);clearTimeout(run.quiet);
+      stopAudio(run);cancelCue(run,false);
+      run.input?.disconnect();
+      run.capture?.disconnect();
+      run.muted?.disconnect();
+      run.analyser?.disconnect();
+      if(run.input)run.input.port.onmessage=null;
+      run.releaseMediaGuards?.();
+      run.stream?.getTracks().forEach(track=>{track.onended=null;track.onmute=null;track.stop()});
+      if(run.context && run.context.state!=='closed')run.context.close().catch(()=>{});
+      run.output?.close().catch(()=>{});
+      if(run.socket){
+        try{if(run.socket.readyState===1)run.socket.send(JSON.stringify(run.epoch?{t:'stop',epoch:run.epoch}:{t:'stop'}))}catch{}
+        try{run.socket.close()}catch{}
+      }
+    }
+    const recover=!disposed&&!!run&&!run.micRequested&&chooser?.recover(recoveryCode);
+    if(run&&!recover)chooser?.end();
+    if(!disposed)paint(asError?'error':'off',message);
+    if(recover)chooser.showRecovery();
+  }
+  function stopAudio(run){
+    clearTimeout(run.pauseTimer);
+    if(run.paused){
+      run.paused=false;
+      run.output?.resume().catch(()=>{});
+    }
+    if(run.duplexGain){
+      run.duplexGain.disconnect();run.duplexGain=null;
+    }
+    for(const source of run.sources){
+      source.onended=null;
+      try{source.stop();source.disconnect()}catch{}
+    }
+    run.sources.clear();
+    run.nextSentence=null;run.lastSentence=null;
+    run.pendingQuestion=run.pendingStep=run.pendingPiece=run.pendingAck=null;
+    run.pendingMore=false;run.workReplay=null;unwatchWork?.();unwatchWork=null;
+    if(run.animation)cancelAnimationFrame(run.animation);
+    run.animation=0;run.next=0;run.finished=null;
+    onMouth(0);
+  }
+  function send(run,value){
+    if(current!==run||run.socket?.readyState!==1)return false;
+    try{run.socket.send(JSON.stringify(run.epoch?{...value,epoch:run.epoch}:value));return true}catch{return false}
+  }
+  function keepWorkVisible(run,recheck=false){
+    const work=run.workReplay;
+    if(!work)return true;
+    // Never rescan the DSH catalogue per PCM frame. The subscribed, ACL-
+    // filtered work feed fences changes, and the final ACK rechecks explicitly.
+    if(!document.hidden&&canSpeakWork?.()===true&&
+      (!recheck||summarizePurpleSpokenWork(pendingChannel,work.question).stamp===work.stamp))return true;
+    run.fence=run.turn;stopAudio(run);
+    if(!send(run,{t:'interrupt',turn:run.turn}))stop('工作台连接已断开，麦克风已关闭。',true);
+    return false;
+  }
+  let unwatchWork=null;
+  function cancelCue(run,resume=true){
+    const cue=run.cue;
+    if(!cue)return;
+    run.cue=null;
+    clearTimeout(cue.tail);clearTimeout(cue.deadline);clearTimeout(cue.resume);
+    if(cue.node){
+      cue.node.onended=null;
+      try{cue.node.stop()}catch{}
+      try{cue.node.disconnect()}catch{}
+    }
+    if(resume)try{run.input?.port.postMessage({t:'cue-resume',id:cue.id})}catch{}
+  }
+  function cueFinished(run,cue){
+    if(current!==run||run.cue!==cue||!cue.resuming)return;
+    cancelCue(run,false);
+    if(!send(run,{t:'cue-done',id:cue.id}))return stop('唤醒连接已结束，麦克风已关闭。',true);
+    if(run.openWhenCueFinishes){run.openWhenCueFinishes=false;paintWakeOpen(run)}
+  }
+  function restartAfterCue(run,cue){
+    if(current!==run||run.cue!==cue||cue.resuming)return;
+    cue.resuming=true;
+    clearTimeout(cue.deadline);clearTimeout(cue.tail);
+    if(cue.node){
+      cue.node.onended=null;
+      try{cue.node.stop()}catch{}
+      try{cue.node.disconnect()}catch{}
+    }
+    const failClosed=()=>{
+      if(current===run&&run.cue===cue)
+        stop('本机采集未确认恢复，唤醒和麦克风已关闭。请重新启用。',true);
+    };
+    // The reset ACK is the capture barrier. A timer can fire before queued
+    // MessagePort input, so a timeout must not admit pre-cue PCM.
+    if(!run.input)return failClosed();
+    cue.resume=setTimeout(failClosed,75);
+    try{run.input.port.postMessage({t:'cue-resume',id:cue.id})}catch{failClosed()}
+  }
+  function paintWakeOpen(run){
+    paint('modelReady',run.memory?'已唤醒，可以接着聊。':'已唤醒，可以说话。',run);
+  }
+  function playWakeCue(run,id){
+    if(!Number.isSafeInteger(id)||id<=run.cueId||current!==run||run.cue)return;
+    run.cueId=id;
+    const cue=run.cue={id,node:null,resuming:false};
+    paint('cue','我正在用本机声音回应。回应后就可以说话。',run);
+    try{
+      run.input?.port.postMessage({t:'cue-pause',id});
+      const audio=run.context;
+      if(audio.state!=='running'||wakeClips.length!==3)throw Error('cue unavailable');
+      const next=(lastCue+1)%wakeClips.length;
+      const pcm=atob(wakeClips[next]);
+      if(pcm.length<10000||pcm.length>106000||pcm.length%2)throw Error('cue invalid');
+      const buffer=audio.createBuffer(1,pcm.length/2,24000),view=buffer.getChannelData(0);
+      for(let i=0;i<view.length;i++){
+        const v=pcm.charCodeAt(i*2)|(pcm.charCodeAt(i*2+1)<<8);
+        view[i]=(v>=32768?v-65536:v)/32768;
+      }
+      const node=cue.node=audio.createBufferSource();
+      node.buffer=buffer;node.connect(audio.destination);
+      node.onended=()=>{
+        if(current!==run||run.cue!==cue||cue.resuming)return;
+        const tail=90+Math.min(105,Math.max(0,Number(audio.outputLatency)||0)*1000);
+        cue.tail=setTimeout(()=>restartAfterCue(run,cue),tail);
+      };
+      cue.deadline=setTimeout(()=>restartAfterCue(run,cue),Math.min(2500,buffer.duration*1000+310));
+      node.start();
+      lastCue=next;
+    }catch{restartAfterCue(run,cue)}
+  }
+  function waiting(run,line='我在听，直接说就好。'){
+    clearTimeout(run.quiet);
+    if(current!==run)return;
+    paint('listening',line,run);
+    if(run.wake)return;
+    run.quiet=setTimeout(()=>{if(current===run&&phase==='listening')stop('安静 30 秒，麦克风已关闭。')},30000);
+  }
+  function standby(run,rearming=false){
+    if(current!==run)return;
+    clearPairBox();petMode='';
+    pendingQueue?.release();stopAudio(run);cancelCue(run);run.openWhenCueFinishes=false;
+    const line=run.cloudWake?'模型待命 · 麦克风开启。喊「你好大肥鱼」，看到可以说话的提示后再问。待命不发给模型。':'待命中 · 麦克风开启。说「你好大肥鱼」可开始本地对话。';
+    paint(rearming?'rearming':'standby',rearming?'正在回到本机待命，麦克风仍开启。':line,run);
+  }
+  function sleep(run){
+    if(current!==run)return;
+    if(!run.wake||!run.stream)return stop();
+    if(['standby','rearming'].includes(phase))return;
+    run.awaitingStandby=true;
+    standby(run,true);
+    if(!send(run,{t:'sleep'}))stop('唤醒连接已结束，麦克风已关闭。',true);
+  }
+  function mouth(run){
+    if(run.animation||!run.analyser)return;
+    const pcm=new Uint8Array(run.analyser.fftSize);
+    function sample(){
+      run.animation=0;
+      if(current!==run||!run.sources.size){onMouth(0);return}
+      run.analyser.getByteTimeDomainData(pcm);
+      let sq=0;for(const sample of pcm)sq+=((sample-128)/128)**2;
+      const level=run.paused?0:Math.min(1,Math.max(0,(Math.sqrt(sq/pcm.length)-.01)*5));
+      onMouth(level);
+      if(observers.size)signalVoice(run.paused?'paused':'speaking',run,{level});
+      run.animation=requestAnimationFrame(sample);
+    }
+    run.animation=requestAnimationFrame(sample);
+  }
+  function drained(run){
+    if(current!==run||!run.finished||run.sources.size||run.epoch&&run.heardPlayback!==run.playbackId)return;
+    if(run.workReplay&&!keepWorkVisible(run,true))return;
+    run.workReplay=null;unwatchWork?.();unwatchWork=null;
+    const pendingId=run.pendingAck;run.pendingAck=null;
+    if(!send(run,{t:'played',turn:run.turn,...(run.epoch?{playbackId:run.playbackId}:{}),...(pendingId?{pendingId}:{})}))
+      return stop('语音连接已断开。',true);
+    if(pendingId){
+      pendingQueue?.played();run.pendingPiece=null;
+      if(run.pendingMore){
+        run.pendingStep='next';run.pendingMore=false;
+        run.lastSentence=null;run.finished=null;
+        paint('thinking','正在核实下一条待办。',run);return;
+      }
+    }
+    const line=run.lastSentence||run.finished;run.finished=null;
+    waiting(run,line);
+  }
+  // The model can finish several sentences ahead of the speaker. Associate
+  // each new caption with the first PCM block of that sentence.
+  function displaySource(run){
+    const first=run.sources.values().next().value;
+    if(!first?.caption||current!==run)return;
+    main.textContent=run.lastSentence=first.caption;
+    signalVoice(run.paused?'paused':'speaking',run,{caption:first.caption});
+    main.scrollTop=0;
+    first.caption=null;
+  }
+  function play(run,buffer){
+    if(run.workReplay&&!keepWorkVisible(run))return;
+    const header=run.epoch?purpleWire.headerBytes:purpleWire.legacyHeaderBytes;
+    if(run.awaitingStandby||phase==='standby'||!run.capture||buffer.byteLength<header+2||buffer.byteLength>purpleWire.maxPcmBytes+header||buffer.byteLength%2)return;
+    const data=new DataView(buffer);
+    const turn=data.getUint32(0);
+    if(turn!==run.turn||turn<=run.fence||run.epoch&&(!run.playbackId||data.getUint32(4)!==run.playbackId))return;
+    const audio=run.output||run.context;
+    if(run.epoch&&run.playbackBlocked===run.playbackId)return;
+    const lead=(run.epoch?purpleWire.playbackLeadMs:purpleWire.legacyPlaybackLeadMs)/1000;
+    if(run.next+((buffer.byteLength-header)/(purpleWire.rateHz*purpleWire.bytesPerSample))>audio.currentTime+lead){
+      if(!run.epoch)return stop('播放积压，麦克风已关闭。',true);
+      run.playbackBlocked=run.playbackId;stopAudio(run);
+      if(!send(run,{t:'playback-error',turn:run.turn,playbackId:run.playbackId}))
+        stop('语音连接已断开，麦克风已关闭。',true);
+      else waiting(run,errors['playback-overload']);
+      return;
+    }
+    const pcm=audio.createBuffer(1,(buffer.byteLength-header)/2,purpleWire.rateHz),view=pcm.getChannelData(0);
+    for(let i=0;i<view.length;i++)view[i]=data.getInt16(header+i*2,true)/32768;
+    const source=audio.createBufferSource();
+    source.buffer=pcm;
+    if(!run.duplexGain){
+      run.duplexGain=audio.createGain();
+      run.duplexGain.connect(run.analyser||audio.destination);
+    }
+    source.connect(run.duplexGain);
+    source.caption=run.nextSentence;run.nextSentence=null;
+    run.sources.add(source);displaySource(run);
+    const atTime=Math.max(run.next,audio.currentTime+.015);
+    run.next=atTime+pcm.duration;
+    source.onended=()=>{
+      if(run.epoch)run.heardPlayback=data.getUint32(4);
+      run.sources.delete(source);
+      try{source.disconnect()}catch{}
+      displaySource(run);drained(run);
+    };
+    source.start(atTime);
+    if(run.senseTiming&&run.senseScheduled!==turn){
+      for(let i=0;i+240<=view.length;i+=240){
+        let sum=0;for(let j=i;j<i+240;j++)sum+=view[j]*view[j];
+        if(sum/240>=.0001){
+          run.senseScheduled=turn;
+          console.debug('xiaozi-sense-playback',{turn,phase:'first-sonorous-scheduled',uiMs:performance.now()+1000*(atTime-audio.currentTime+i/24000)});
+          break;
+        }
+      }
+    }
+    mouth(run);
+  }
+  async function microphone(run){
+    paint('mic','我准备好了。请允许这次使用麦克风。',run);
+    const audio=run.context;
+    try{
+      await run.resume;
+      if(current!==run)return;
+      await audio.audioWorklet.addModule(new URL(path+'/input.js',document.baseURI).href);
+      if(current!==run)return;
+      const available=navigator.mediaDevices.getSupportedConstraints();
+      if(!available.echoCancellation||!available.noiseSuppression)return stop('此浏览器不提供回声消除和降噪，请换 DSH 桌面或 Edge。',true);
+      const stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{
+        echoCancellation:true,noiseSuppression:true,autoGainControl:false,channelCount:{ideal:1}
+      }});
+      if(current!==run){stream.getTracks().forEach(t=>t.stop());return}
+      run.stream=stream;
+      const track=stream.getAudioTracks()[0];
+      if(!track||track.getSettings().echoCancellation===false||track.getSettings().noiseSuppression===false)
+        return stop('麦克风未启用回声消除/降噪。请检查音频设备后重试。',true);
+      run.releaseMediaGuards=watchPurpleMedia({
+        current:()=>current===run,stop,track,audio,media:navigator.mediaDevices,
+        permissions:navigator.permissions,wake:run.wake,
+      });
+      if(current!==run)return;
+      if(petReady||run.output||box.closest('.vox-purple')?.querySelector('[data-renderer="live2d"]')){
+        const out=run.output||audio;
+        run.analyser=out.createAnalyser();
+        run.analyser.fftSize=256;
+        run.analyser.connect(out.destination);
+      }
+      run.capture=audio.createMediaStreamSource(stream);
+      run.input=new AudioWorkletNode(audio,'vox-purple-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
+      run.muted=audio.createGain();run.muted.gain.value=0;
+      run.capture.connect(run.input).connect(run.muted).connect(audio.destination);
+      run.input.port.onmessage=({data})=>{
+        if(current!==run||run.socket.readyState!==1||!run.releaseMediaGuards?.fresh())return;
+        // Hidden windows suspend requestAnimationFrame. Sample the same analyser
+        // from the existing capture clock without forwarding PCM to the pet.
+        if(document.hidden&&petReady&&run.sources.size&&run.analyser&&!run.paused){
+          const samples=run.petSamples??=new Float32Array(run.analyser.fftSize);
+          run.analyser.getFloatTimeDomainData(samples);
+          let sum=0;for(const x of samples)sum+=x*x;
+          signalVoice('speaking',run,{level:Math.min(1,Math.max(0,(Math.sqrt(sum/samples.length)-.01)*5))});
+        }
+        if(run.cue){
+          if(data?.t==='cue-resumed'&&run.cue.resuming&&data.id===run.cue.id)cueFinished(run,run.cue);
+          return;
+        }
+        if(run.socket.bufferedAmount>65536)return stop('本机识别处理不过来了，已关闭麦克风。',true);
+        if(data instanceof ArrayBuffer&&data.byteLength===1024)try{run.socket.send(data)}catch{stop('语音连接已断开。',true)}
+      };
+      clearTimeout(run.pending);if(run.wake)standby(run);else waiting(run);
+    }catch(error){
+      if(current!==run)return;
+      const line=({NotAllowedError:'你没有允许使用麦克风。可以到系统设置开启后，再点一次。',
+        PermissionDeniedError:'麦克风权限未授予，语音没有开始。',NotFoundError:'没有找到麦克风。',
+        NotReadableError:'麦克风不可用，可能正被其他应用占用。'})[error?.name];
+      stop(line||'本机语音采集未能启动；请用 DSH 主窗口或本机 Edge 打开。',true);
+    }
+  }
+  async function start(event,wake=false,cloudWake=false,manualTicket){
+    const pet=event===petClick&&petReady&&!wake;
+    if(disposed||current||(!pet&&!event.isTrusted)||wake&&!wakeWord||cloudWake&&(!wake||!chooser))return;
+    const allowed=pet?chooser?.companionPayload():null;
+    if(pet&&!allowed){panel();return}
+    petMode='';
+    if(modelOnly&&(!chooser||wake&&!cloudWake)){
+      paint('error','正式版需要先选择 DSH 模型。',null);return;
+    }
+    if(window.top!==window||!g.isSecureContext||!navigator.mediaDevices?.getUserMedia||
+      !(g.AudioContext||g.webkitAudioContext)||!g.AudioWorkletNode){
+      paint('error','请在 DSH 桌面主窗口或本机 Edge 打开，当前环境不能使用麦克风。',null);return
+    }
+    let secret=wake||localTest?'':key.value;key.value='';
+    if(wake&&!cloudWake)chooser?.end();
+    const selection=pet?allowed:cloudWake?chooser?.wakePayload(event):!wake?chooser?.manualPayload(event,manualTicket,
+      (nextEvent,ticket)=>{void start(nextEvent,false,false,ticket)}):null;
+    if(selection?.pending)return;
+    if(selection?.error){
+      paint('error',selection.error,null);return;
+    }
+    if(cloudWake&&(selection?.mode!=='model'||selection.consent!==true)){
+      paint('error','请先选择 DSH 模型并确认授权。',null);return;
+    }
+    if((selection?.memory===true)!==(selection?.journal===true)||
+      selection?.memory===true&&selection.historyScope!=='voice-only-v1'){
+      paint('error','请重新确认连续对话和 DSH 记录。',null);return;
+    }
+    hint();
+    const rememberManual=!wake&&selection?.rememberManual===true?{provider:selection.provider,model:selection.model}:null;
+    const memory=selection?.memory===true;
+    const history=!wake&&!dshModels&&save.checked;
+    const workManual=!pet&&!wake&&selection?.mode==='model'&&canSpeakWork?.()===true;
+    const wire=selection?{...(workManual?{workManual:true}:{}),...(pendingQueue?.canResume()?{pendingResume:true}:{}),mode:selection.mode,provider:selection.provider,model:selection.model,consent:selection.consent,...(memory?{memory:true,journal:true,historyScope:selection.historyScope}:{})}:null;
+    const run=current={wake,cloudWake,memory,rememberManual,workManual,route:selection?.mode==='model'?{provider:selection.provider,model:selection.model}:null,cue:null,cueId:0,context:null,socket:null,turn:0,fence:-1,next:0,sources:new Set(),animation:0,finished:null};
+    run.pet=pet;
+    paint('starting',cloudWake?'正在准备模型唤醒；待命只在本机处理。':wake?'正在准备本机唤醒；不会使用 DSH 模型。':'正在连接本机语音服务…',run);
+    try{
+      run.context=new (g.AudioContext||g.webkitAudioContext)({latencyHint:'interactive'});
+      if((!wake||cloudWake)&&chooser&&mode.value==='natural'){
+        try{
+          run.output=new (g.AudioContext||g.webkitAudioContext)({latencyHint:'interactive'});
+          wire.duplex='natural';
+        }catch{modeInfo.textContent='独立播放不可用，本次使用经典模式。'}
+      }
+      run.resume=Promise.all([run.context.resume(),run.output?.resume()]);
+      run.resume.catch(()=>{});
+      const ws=run.socket=openSocket(path+'/call');
+      ws.binaryType='arraybuffer';
+      run.pending=setTimeout(()=>{if(current===run)stop('等待本机语音服务超时，已取消。',true)},47000);
+      ws.addEventListener('open',()=>{
+        const cue=wake&&wakeClips.length===3?{cue:true}:{};
+        if(current===run)send(run,wake?(cloudWake?{t:'arm',protocol:purpleWire.version,...wire,...cue}:{t:'arm',protocol:purpleWire.version,...cue}):chooser?{t:'start',protocol:purpleWire.version,history,...wire}:{t:'start',protocol:purpleWire.version,key:secret,history});
+        secret='';
+      },{once:true});
+      ws.addEventListener('close',()=>{secret='';if(current===run)stop('本机语音连接已关闭，麦克风已关闭。',true)});
+      ws.addEventListener('error',()=>{secret='';if(current===run)stop('连不上本机语音服务，或已有语音在运行。',true)});
+      ws.addEventListener('message',event=>{
+        if(current!==run)return;
+        try{
+          if(event.data instanceof ArrayBuffer){play(run,event.data);return}
+          if(typeof event.data!=='string'||event.data.length>16384)return;
+          const m=JSON.parse(event.data);
+          if(m.t==='hello'){
+            if(!event.isTrusted||run.epoch||m.protocol!==purpleWire.version||typeof m.epoch!=='string'||!/^[a-f0-9-]{36}$/u.test(m.epoch))return;
+            run.epoch=m.epoch;return;
+          }
+          if(run.epoch&&m.epoch!==run.epoch)return;
+          if(m.t==='duplex-mode'){
+            if(event.isTrusted&&run.epoch){
+              modeInfo.textContent=m.mode==='natural'?'自然全双工已启用。':'增强组件不可用，本次使用经典模式。';
+              petMode=m.mode;
+              if(m.mode==='classic')hint(modeInfo.textContent);
+            }
+            return;
+          }
+          if(m.t==='gain'){
+            const audio=run.output||run.context;
+            if(!run.epoch||m.turn!==run.turn||m.turn<=run.fence||m.playbackId!==run.playbackId)return;
+            if(!run.duplexGain){
+              run.duplexGain=audio.createGain();
+              run.duplexGain.connect(run.analyser||audio.destination);
+            }
+            const param=run.duplexGain.gain;
+            param.cancelScheduledValues(audio.currentTime);
+            param.setTargetAtTime(m.soft?0.23:1,audio.currentTime,0.012);
+            if(m.pause&&run.output){
+              clearTimeout(run.pauseTimer);
+              if(m.soft){
+                signalVoice('ducking',run);
+                run.pauseTimer=setTimeout(()=>{
+                  if(current!==run||m.turn!==run.turn||m.playbackId!==run.playbackId||m.turn<=run.fence)return;
+                  run.paused=true;
+                  audio.suspend().then(()=>{
+                    if(current===run&&run.paused){
+                      signalVoice('paused',run);
+                      if(run.senseTiming)console.debug('xiaozi-paused',run.turn,performance.now());
+                    }
+                  }).catch(()=>{if(current===run)stop('暂停播放失败。',true)});
+                },32);
+              }else if(run.paused){
+                run.paused=false;
+                signalVoice('recovering',run);
+                audio.resume().then(()=>{
+                  if(current===run&&run.turn===m.turn&&!run.paused)signalVoice(phase,run);
+                }).catch(()=>{if(current===run)stop('恢复播放失败。',true)});
+              }
+            }
+            return;
+          }
+          if(m.t==='warming'){paint('warming',run.wake?'加载本机唤醒模型…':'加载本机识别与语音合成…',run);return}
+          if(run.wake&&m.t==='standby-loading'){run.awaitingStandby=true;standby(run,true);return}
+          if(run.wake&&m.t==='standby'&&Number.isSafeInteger(m.turn)){
+            run.turn=m.turn;run.awaitingStandby=false;standby(run);return;
+          }
+          // A journal result may arrive after the user has returned to standby.
+          if(m.t==='notice'){
+            if(m.code==='voice-history-v1-limit'){hint('这段转写超出记录长度，未发送。可复制后分段发送。');return}
+            if(['too-long','asr-overload','segment-failed','sense-expired','sense-review-empty','unverified-boundary'].includes(m.code)){
+              hint(errors[m.code]);return;
+            }
+            if(m.code==='journal')run.journalWarning=true;
+            if(run.journalWarning)hint(errors.journal);
+            else if(Object.hasOwn(errors,m.code))hint(errors[m.code]);
+            return;
+          }
+          if(m.t==='sense-clock'){
+            if(event.isTrusted&&Number.isSafeInteger(m.turn)&&Number.isFinite(m.ms)
+              &&['capture','endpoint','final','first-text','first-sonorous-pcm'].includes(m.phase)){
+              run.senseTiming=true;
+              console.debug('xiaozi-sense-clock',{turn:m.turn,phase:m.phase,ms:m.ms,value:m.value});
+            }
+            return;
+          }
+          if(m.t==='sense-pair'){
+            if(event.isTrusted)showPair(run,m);
+            return;
+          }
+          if(m.t==='sense-pair-end'){
+            if(event.isTrusted&&m.id===pairBox.dataset.id)clearPairBox();
+            return;
+          }
+          if(m.t==='sense-review'){
+            if(event.isTrusted&&m.turn===run.turn&&typeof m.text==='string'&&m.text.trim()&&Array.from(m.text).length<=2000)
+              showSenseReview(m.text);
+            return;
+          }
+          if(m.t==='journal-saved'){window.dispatchEvent(new Event('purple-voice-history-saved'));return}
+          if(run.awaitingStandby&&m.t!=='error')return;
+          if(run.wake&&m.t==='awoken'){
+            if(!!m.model!==run.cloudWake)return stop('唤醒回复模式不匹配，已关麦。',true);
+            if(run.cloudWake)paint('modelWait','已唤醒。请稍停一下，看到可以说话再问。',run);
+            else paint('awoken','听见「你好大肥鱼」了。正在准备本机对话，不会使用 DSH 模型。',run);
+            return;
+          }
+          if(run.wake&&m.t==='wake-cue'){playWakeCue(run,m.id);return}
+          if(run.wake&&m.t==='wake-open'){
+            if(run.cue)run.openWhenCueFinishes=true;else paintWakeOpen(run);
+            return;
+          }
+          if(run.wake&&m.t==='wake-ready'){
+            if(run.cue){run.openWhenCueFinishes=true;return}
+            if(m.hearing)paint('capture','我在听你说。',run);
+            else paint('listening',run.cloudWake?'已唤醒，可以说话。':'我在听，直接说就好。',run);
+            return;
+          }
+          if(m.t==='ready'&&!run.micRequested){
+            if(run.wake&&m.wake!==true)return stop('唤醒服务版本不匹配，麦克风未开启。',true);
+            run.micRequested=true;
+            if(run.rememberManual){chooser?.rememberManual(run.rememberManual);run.rememberManual=null}
+            clearTimeout(run.pending);
+            run.pending=setTimeout(()=>{if(current===run)stop('未在 30 秒内确认麦克风，已取消。')},30000);
+            void microphone(run);return;
+          }
+          if(m.t==='error'){keepFailedSpeech(run,m.code);stop(errors[m.code]||'本机语音出错，麦克风已关闭。',true,m.code);return}
+          if(!Number.isSafeInteger(m.turn)||m.turn<run.turn)return;
+          if(m.t==='capture'&&m.turn>run.turn){
+            if(run.epoch&&(!Number.isSafeInteger(m.captureId)||m.captureId<=(run.captureId||0)))return;
+            if(m.interrupted)signalVoice('interrupted',run);
+            run.captureId=m.captureId;run.playbackId=null;
+            if(['too-long','asr-overload','segment-failed'].some(code=>notice.textContent===errors[code]))hint();
+            clearTimeout(run.quiet);stopAudio(run);
+            if(run.senseTiming&&m.interrupted)console.debug('xiaozi-sense-playback',{turn:m.turn,phase:'stop-scheduled',uiMs:performance.now()});
+            run.turn=m.turn;run.transcribed=false;run.heardText=null;run.ordinaryUtterance=null;
+            paint('capture',m.interrupted?'已停下，我先听你说。':'我在听你说。',run);return;
+          }
+          if(m.t==='listening'){
+            stopAudio(run);run.turn=m.turn;waiting(run);return;
+          }
+          if(m.turn!==run.turn||m.turn<=run.fence)return;
+          if(m.t==='heard'){
+            if(event.isTrusted&&typeof m.text==='string'&&Array.from(m.text).length<=2000)run.heardText=m.text.trim();
+            if(event.isTrusted&&pendingQueue&&typeof m.text==='string'&&m.text&&!run.transcribed){
+              run.pendingQuestion=m.text;run.pendingStep='begin';
+            }
+            run.transcribed=true;
+            main.textContent='你：'+preview(m.text);return;
+          }
+          if(m.t==='pending-query'){
+            // This receiver is scoped to the live owner socket. A page event,
+            // caption or typed/model response cannot navigate a session.
+            const now=Date.now();
+            if(!event.isTrusted||!pendingQueue||document.hidden||!run.capture||!run.stream||
+              run.socket!==ws||ws.readyState!==1||!run.route||!run.transcribed||
+              !Number.isSafeInteger(m.until)||m.until<=now||m.until>now+5000||
+              typeof m.id!=='string'||!/^[a-f0-9-]{36}$/u.test(m.id)||
+              !['begin','next'].includes(m.step)||run.pendingStep!==m.step)return;
+            const question=run.pendingQuestion;
+            run.pendingStep=null;run.pendingQuestion=null;
+            if(m.step==='begin'&&!question)return;
+            if(m.mode!==undefined&&m.mode!=='work')return;
+            let item;
+            if(m.mode==='work'){
+              if(!run.workManual||run.wake||canSpeakWork?.()!==true||m.step!=='begin')return;
+              pendingQueue.reset();
+              item=summarizePurpleSpokenWork(pendingChannel,question);
+              if(item.stamp){
+                run.workReplay={question,stamp:item.stamp};
+                const release=pendingChannel?.subscribeWork(()=>{
+                  if(current===run&&run.workReplay)keepWorkVisible(run,true);
+                });
+                if(run.workReplay)unwatchWork=release;
+                else {release?.();return}
+              }
+            }else{
+              item=m.step==='begin'?pendingQueue.begin(question):pendingQueue.next();
+            }
+            if(current!==run||run.awaitingStandby)return;
+            run.pendingPiece=m.id;
+            run.pendingMore=item.more;
+            if(!send(run,{t:'pending-reply',turn:m.turn,id:m.id,text:item.text,more:item.more}))
+              stop('待办语音连接已断开，麦克风已关闭。',true);
+            return;
+          }
+
+          if(m.t==='thinking'){
+            if(run.epoch){
+              if(m.captureId!==run.captureId||!Number.isSafeInteger(m.playbackId)||m.playbackId<=(run.lastPlaybackId||0))return;
+              run.playbackId=run.lastPlaybackId=m.playbackId;
+            }
+            // A locally suppressed echo is not a change of subject. Only
+            // the authenticated server can mark an ordinary chat turn.
+            if(event.isTrusted&&m.ordinary===true){
+              run.ordinaryUtterance=run.heardText;
+              run.pendingQuestion=run.pendingStep=null;pendingQueue?.reset();
+            }
+            paint('thinking',run.transcribed?main.textContent:'大肥鱼在想…',run);return;
+          }
+          if(run.epoch&&['sentence','caption','speaking'].includes(m.t)&&m.playbackId!==run.playbackId)return;
+          if(m.t==='sentence'){run.nextSentence='大肥鱼：'+preview(m.text);return}
+          if(m.t==='caption'){
+            if(!run.lastSentence&&!run.nextSentence){
+              const first=preview(m.text);
+              if(first)main.textContent='大肥鱼：'+first;
+            }
+            return;
+          }
+          if(m.t==='speaking'){paint('speaking',main.textContent,run);return}
+          if(m.t==='finished'){
+            if(run.epoch&&(m.playbackId!==run.playbackId||run.playbackBlocked===m.playbackId))return;
+            if(m.pendingId&&m.pendingId!==run.pendingPiece)return;
+            if(run.ordinaryUtterance){clearFailedSpeech();run.ordinaryUtterance=run.heardText=null}
+            run.pendingAck=m.pendingId||null;run.pendingQuestion=run.pendingStep=null;
+            if(!run.pendingAck)run.pendingPiece=null;
+            run.finished='大肥鱼：'+preview(m.text);drained(run);return;
+          }
+          if(m.t==='turn-error'){
+            if(run.epoch&&m.playbackId!==run.playbackId)return;
+            if(run.epoch)run.playbackBlocked=m.playbackId;
+            keepFailedSpeech(run,m.code);run.ordinaryUtterance=run.heardText=null;
+            stopAudio(run);waiting(run,errors[m.code]||'这轮没有成功，可以接着说。');
+          }
+        }catch{stop('语音数据出错，麦克风已关闭。',true)}
+      });
+    }catch{secret='';stop('本机语音连接未能启动，请检查 DSH 或本地服务。',true)}
+  }
+  at('start').addEventListener('click',event=>start(event));
+  at('wake').onclick=event=>{
+    if(!event.isTrusted)return;
+    if(current?.wake)stop('唤醒已关闭，麦克风已释放。');
+    else if(!current&&!modelOnly)void start(event,true);
+  };
+  at('stop').onclick=()=>{if(current?.wake)sleep(current);else stop()};
+  at('interrupt').onclick=()=>{
+    const run=current;if(!run)return;
+    run.fence=run.turn;stopAudio(run);
+    if(!send(run,{t:'interrupt',turn:run.turn}))stop('语音连接已断开。',true);
+  };
+  connectPet();
+  const inactive=()=>{if(document.hidden){if(petReady&&current)return;if(current)stop('离开窗口，麦克风已关闭。');else chooser?.end()}};
+  document.addEventListener('visibilitychange',inactive);
+  const onFreeze=()=>{if(current)stop('系统暂停，麦克风已关闭。');};
+  document.addEventListener('freeze',onFreeze);g.addEventListener('pagehide',onFreeze);
+  return {
+    stop(){if(current)stop();else chooser?.end()},
+    collapse(){if(current?.wake)sleep(current);else if(current)stop();else chooser?.end()},
+    disableWake(){if(current?.wake)stop('唤醒已关闭，麦克风已释放。')},
+    routeChanged(next){
+      if(failedSpeech&&(!next||next.provider!==failedSpeech.provider||next.model!==failedSpeech.model))clearFailedSpeech();
+      if(current?.route&&(next?.provider!==current.route.provider||next?.model!==current.route.model))
+        stop('已换模型，语音已关麦。需语音时请重新开启。');
+    },
+    catalogueReady(provider,models){chooser?.catalogueReady?.(provider,models)},
+    snapshot:()=>({phase,turn:current?.turn??0,active:!!current,wakeArmed:!!current?.wake,cloudWake:!!current?.cloudWake,memory:!!current?.memory,mic:!!current?.stream,sources:current?.sources.size??0}),
+    subscribeVoice:box.subscribeVoice,
+    dispose(){disposed=true;clearTimeout(petTimer);petSocket?.close();petOff?.();stop();signalVoice('idle',null);observers.clear();delete box.subscribeVoice;clearFailedSpeech();unwatchWork?.();unwatchPending?.();pendingQueue?.reset();chooser?.dispose();key.value='';document.removeEventListener('visibilitychange',inactive);document.removeEventListener('freeze',onFreeze);g.removeEventListener('pagehide',onFreeze)}
+  };
+}

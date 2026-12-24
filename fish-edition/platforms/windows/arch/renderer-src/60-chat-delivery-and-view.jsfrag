@@ -1,0 +1,709 @@
+  let directoryCache={providers:[],models:new Map()};
+  const normalize=x=>String(x??'').normalize('NFKC').toLowerCase().trim();
+  const exactKey=r=>r?'model:'+encodeURIComponent(r.provider)+'|'+encodeURIComponent(r.model):undefined;
+  const usableRows=(value,max)=>Array.isArray(value)?value.slice(0,max).filter(x=>routeId(x?.id)&&typeof x.name==='string').map(x=>({id:x.id,name:x.name.slice(0,110)})):[];
+  const pendingCommands=createPurplePendingCommands(channel);
+  const workCommands=createPurpleWorkCommands(channel);
+  const {WorkResult}=createPurpleWorkView(React,Button,channel);
+  // One explicit send can outlive the chat panel. This outbox is renderer
+  // memory only; only acknowledged pairs enter the existing Host history.
+  const deliveryLimit=12,deliveryListeners=new Set();
+  let deliveries=[],deliveryFlight=null,deliveryDisposed=false,historyAccessDenied=false;
+  function validHistoryPage(page){
+    if(!page||!Array.isArray(page.rows)||page.rows.length>24||
+      !(page.before===null||typeof page.before==='string'&&/^[a-z0-9.-]{1,100}$/u.test(page.before)&&page.before===page.rows[0]?.key)||
+      typeof page.legacyUnavailable!=='boolean')return false;
+    const {nativeSessionId,migration}=page;
+    if(nativeSessionId===null){
+      if(migration!==null)return false;
+    }else{
+      if(page.legacyUnavailable||typeof nativeSessionId!=='string'||!(/^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,179}$/u.test(nativeSessionId))||
+        !['available','changed','verified','non-text','snapshot-only','archived'].includes(migration?.status)||
+        !Number.isSafeInteger(migration.rows)||migration.rows<0||
+        (['available','changed','verified'].includes(migration.status)&&
+          !(typeof migration.digest==='string'&&/^[a-f0-9]{64}$/u.test(migration.digest))))return false;
+    }
+    const seen=new Set();let last=-Infinity;
+    for(const row of page.rows){
+      if(typeof row?.key!=='string'||!row.key||seen.has(row.key)||!Number.isSafeInteger(row.time)||row.time<last||
+        typeof row.user!=='string'||typeof row.assistant!=='string'||!['voice','typed'].includes(row.source))return false;
+      // Host owns the tie-break order; renderer locale can differ. Historic
+      // messages can be long or have no reply. Read them without rewriting.
+      last=row.time;seen.add(row.key);
+    }
+    return true;
+  }
+  const deliverySnapshot=()=>deliveries;
+  function deliverySubscribe(fn){deliveryListeners.add(fn);return ()=>deliveryListeners.delete(fn)}
+  function publishDeliveries(next){deliveries=next;for(const fn of deliveryListeners)fn()}
+  function updateDelivery(id,update){
+    publishDeliveries(deliveries.map(it=>it.id===id?{...it,...update}:it));
+  }
+  function beginDelivery(item){
+    if(deliveryDisposed||deliveryFlight||historyAccessDenied)return false;
+    const controller=new AbortController();deliveryFlight=controller;
+    const reset={partial:'',streaming:false,stopping:false};
+    const attempt={...item.attempt,requestId:null};
+    const active={...item,...reset,attempt,status:'sending',message:'',retry:null,receipt:null};
+    if(deliveries.some(it=>it.id===item.id))updateDelivery(item.id,active);
+    else publishDeliveries([...deliveries,active]);
+    const failed=(message,retry='same')=>updateDelivery(item.id,{...reset,status:'failed',message,retry});
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(34000)]);
+    let frame=null,latest='',posted=false;
+    function preview(text){
+      if(deliveryDisposed||deliveryFlight!==controller||signal.aborted)return;
+      if(!text){updateDelivery(item.id,{streaming:true});return}
+      latest=text;
+      // Coalesce bursts into a single render per frame, without pacing tokens.
+      if(frame===null)frame=requestAnimationFrame(()=>{
+        frame=null;
+        if(!deliveryDisposed&&deliveryFlight===controller&&!signal.aborted)updateDelivery(item.id,{partial:latest});
+      });
+    }
+    void (async()=>{
+      try{
+        const {provider,model,text}=attempt;
+        const lease=await fetchJson('typed-lease',AbortSignal.any([signal,AbortSignal.timeout(2500)]),
+          {provider,model,consent:true},'prepare-typed');
+        if(deliveryDisposed||deliveryFlight!==controller)return;
+        signal.throwIfAborted();
+        const requestId=lease.body?.requestId;
+        if(!lease.ok||lease.body?.ok!==true||typeof requestId!=='string'||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(requestId)){
+          failed('本机未准备好文字发送。这条消息没有发送；可手动重试。','new');return;
+        }
+        if(!same(loadRoute(),attempt)){
+          failed('发送前无法确认原选模型，原消息没有发送。切回原模型后可手动重试。','new');return;
+        }
+        const sent={provider,model,text,requestId,consent:true};
+        updateDelivery(item.id,{attempt:sent});
+        if(deliveryDisposed||deliveryFlight!==controller)return;
+        signal.throwIfAborted();
+        posted=true;
+        const result=await fetchJson('typed',signal,sent,'send-typed',preview);
+        if(deliveryDisposed||deliveryFlight!==controller)return;
+        if(result.ok&&result.body?.ok===true){
+          const row=result.body.row,expected='typed.'+requestId;
+          const receipt=row?.key===expected&&row.source==='typed'&&row.user===text&&
+            Number.isSafeInteger(row.time)&&typeof row.assistant==='string'&&row.assistant.trim()&&row.assistant.length<=2000?row:null;
+          if(!receipt)throw Error('typed-receipt');
+          updateDelivery(item.id,{...reset,status:'committed',receipt});
+          window.dispatchEvent(new Event('purple-voice-history-saved'));
+          return;
+        }
+        const code=typeof result.body?.code==='string'?result.body.code:'';
+        if(code==='typed-lease'){
+          failed('这次发送凭据已失效或不属于当前宿主。只查询回执，不会再次发送。');return;
+        }
+        const known=Object.hasOwn(purpleTypedModelMessages,code);
+        const retry=['typed-private','typed-invalid','typed-conflict'].includes(code)?null:
+          ['typed-stopped','dsh-route','dsh-route-provider','dsh-route-missing','model-signin','model-auth','model-access'].includes(code)?'new':'same';
+        failed(known?purpleTypedModelMessages[code]:
+          retry===null?'这条消息没有发送。':'未能确认这条消息的结果。',retry);
+      }catch{
+        if(!deliveryDisposed&&deliveryFlight===controller){
+          if(posted)failed('连接中断，未能确认这条消息的结果。');
+          else failed('文字发送尚未开始。这条消息没有发送；可手动重试。','new');
+        }
+      }finally{
+        if(frame!==null)cancelAnimationFrame(frame);
+        if(deliveryFlight===controller)deliveryFlight=null;
+      }
+    })();
+    return true;
+  }
+  ctx.effect(()=>()=>{deliveryDisposed=true;deliveryFlight?.abort();deliveryFlight=null;deliveries=[];deliveryListeners.clear()});
+  // This is not a chat turn. Keep no transcript, never render the title as
+  // Markdown, and immediately drop names if a session is no longer visible.
+  function LocalPendingResult({view,onError}){
+    const live=useSyncExternalStore(channel.subscribe,channel.getSnapshot,channel.getSnapshot);
+    const currentRows=new Map(live.pending.map(row=>[row.key,row]));
+    const changed=view.kind==='list'&&(view.rows.length!==live.pending.length||
+      view.rows.some((row,i)=>row.key!==live.pending[i]?.key||row.since!==live.pending[i]?.since));
+    const unverified=live.phase!=='ready'&&live.phase!=='partial';
+    return h('aside',{className:'vp69-local-pending',role:'status','aria-label':'本机待办结果'},
+      h('div',{className:'vp69-local-label'},'待处理 · 仅本机，不写入对话历史'),
+      h('p',{},changed?'清单有变化。以下保留原序号，输入「查待办」可刷新。':
+        unverified&&view.kind==='list'?'暂时无法核实，请稍后再查。':view.headline),
+      view.rows.length>0&&h('ol',{},...view.rows.map((old,i)=>{
+        const row=currentRows.get(old.key);
+        if(!row||row.sessionId!==old.sessionId||row.since!==old.since)
+          return h('li',{key:old.key},h('span',{className:'vp69-local-label'},'第'+(i+1)+'条，已处理或不可见'));
+        return h('li',{key:row.key},h('button',{type:'button',disabled:unverified,onClick:e=>{
+          if(!trusted(e))return;
+          let ok=false;try{ok=channel.openVerified(row)}catch{}
+          if(!ok)onError('这条待办已变化或无权访问，请重新查待办。');
+        }},purplePendingLine(row,i)));
+      })));
+  }
+  function JournalPanel(){
+    const panel=useSyncExternalStore(subscribe,current,()=>null);
+    const [request,setRequest]=useState(()=>({before:null}));
+    const [data,setData]=useState(null),[phase,setPhase]=useState('loading');
+    const [draft,setDraft]=useState(()=>draftCache);
+    const delivery=useSyncExternalStore(deliverySubscribe,deliverySnapshot,deliverySnapshot);
+    const sending=delivery.some(it=>it.status==='sending');
+    const [localResult,setLocalResult]=useState(null);
+    const [route,setRoute]=useState(loadRoute);
+    const [directory,setDirectory]=useState(()=>directoryCache);
+    const [picker,setPicker]=useState(false),[pending,setPending]=useState(''),[notice,setNotice]=useState('');
+    const [modelQuery,setModelQuery]=useState(''),[modelCount,setModelCount]=useState(32);
+    const [catalogueProvider,setCatalogueProvider]=useState(()=>loadRoute()?.provider??''),[pickerStatus,setPickerStatus]=useState('');
+    const modelButton=useRef(null),voiceTrigger=useRef(null),voiceTarget=useRef(null),voicePopover=useRef(null);
+    const [voiceOpen,setVoiceOpen]=useState(false),[voiceAttached,setVoiceAttached]=useState(false);
+    useLayoutEffect(()=>{
+      if(!voiceOpen||panel!==panelId||!voiceTarget.current)return;
+      const target=voiceTarget.current,popover=voicePopover.current,editor=popover?.parentElement;
+      const position=()=>{
+        if(!popover||!editor)return;
+        const seat=editor.getBoundingClientRect(),viewport=window.visualViewport;
+        const top=viewport?.offsetTop??0,bottom=top+(viewport?.height??window.innerHeight);
+        const above=seat.top-top-19,below=bottom-seat.bottom-19;
+        const useBelow=above<260&&below>above;
+        popover.dataset.side=useBelow?'below':'above';
+        popover.style.setProperty('--vp67-room',Math.floor(Math.max(48,useBelow?below:above))+'px');
+      };
+      position();
+      const geometry=editor&&typeof ResizeObserver==='function'?new ResizeObserver(position):null;
+      if(geometry){geometry.observe(editor);if(editor.parentElement)geometry.observe(editor.parentElement)}
+      window.addEventListener('resize',position);
+      window.visualViewport?.addEventListener('resize',position);
+      window.visualViewport?.addEventListener('scroll',position);
+      const mount=window.__voxPurpleInstance?.useVoicePortal?.(target);
+      setVoiceAttached(!!mount);
+      const frame=requestAnimationFrame(()=>{
+        const buttons=target.querySelectorAll('[data-live=stop],[data-live=wake],[data-live=start]');
+        const first=[...buttons].find(el=>!el.disabled&&!el.hidden&&el.getClientRects().length);
+        (first??voicePopover.current?.querySelector('[data-vp67-close]'))?.focus({preventScroll:true});
+      });
+      const outside=event=>{
+        if(!(event.target instanceof Node)||voicePopover.current?.contains(event.target)||voiceTrigger.current?.contains(event.target))return;
+        setVoiceOpen(false);
+      };
+      document.addEventListener('pointerdown',outside,true);
+      return ()=>{
+        cancelAnimationFrame(frame);geometry?.disconnect();window.removeEventListener('resize',position);
+        window.visualViewport?.removeEventListener('resize',position);window.visualViewport?.removeEventListener('scroll',position);
+        document.removeEventListener('pointerdown',outside,true);mount?.();setVoiceAttached(false);
+      };
+    },[voiceOpen,panel]);
+    const action=useRef(null),flow=useRef(false),textarea=useRef(null);
+    const scrolling=useRef(null),follow=useRef(true),anchor=useRef(null);
+    const ime=useRef({active:false,until:0}),[hasEarlier,setHasEarlier]=useState(false);
+    useLayoutEffect(()=>{
+      const el=scrolling.current;if(!el)return;
+      if(anchor.current&&phase==='ready'){
+        const prior=anchor.current;anchor.current=null;
+        el.scrollTop=prior.top+Math.max(0,el.scrollHeight-prior.height);
+      }else if(follow.current)el.scrollTop=el.scrollHeight;
+      setHasEarlier(el.scrollHeight-el.clientHeight-el.scrollTop>75);
+    },[data,pending,phase,localResult,delivery]);
+    useLayoutEffect(()=>{
+      const el=textarea.current;if(!el)return;
+      el.style.height='1px';el.style.height=Math.min(336,Math.round(innerHeight*.32),Math.max(48,el.scrollHeight))+'px';
+    },[draft]);
+    const alive=()=>current()===panelId;
+    useEffect(()=>{
+      if(panel!==panelId)return;
+      flow.current=true;
+      const update=()=>setRequest({before:null});
+      const updateRoute=()=>{
+        const next=loadRoute();setRoute(next);
+        setCatalogueProvider(v=>v||next?.provider||'');
+      };
+      window.addEventListener('purple-voice-history-saved',update);
+      window.addEventListener('purple-dsh-route-changed',updateRoute);
+      return ()=>{
+        flow.current=false;action.current?.abort();action.current=null;setPending('');
+        pendingCommands.reset();setLocalResult(null);
+        window.removeEventListener('purple-voice-history-saved',update);
+        window.removeEventListener('purple-dsh-route-changed',updateRoute);
+      };
+    },[panel]);
+    useEffect(()=>{
+      if(panel!==panelId)return;
+      const ctrl=new AbortController();
+      setPhase('loading');
+      void (async()=>{
+        try{
+          const destination=url('history');
+          if(request.before)destination.searchParams.set('before',request.before);
+          const response=await fetch(destination,{credentials:'same-origin',cache:'no-store',
+            signal:AbortSignal.any([ctrl.signal,AbortSignal.timeout(6500)])});
+          if(!alive()||ctrl.signal.aborted)return;
+          if(response.status===401||response.status===403){
+            // An explicit denial is not a temporary read error. Drop the
+            // renderer's old profile data and abort any local in-flight Send.
+            // This does not delete records or imply a posted request failed.
+            historyAccessDenied=true;
+            const flight=deliveryFlight;deliveryFlight=null;flight?.abort();
+            if(deliveries.length)publishDeliveries([]);
+            if(['copy','typed-status'].includes(action.current?.operation)){
+              action.current.abort();action.current=null;setPending('');
+            }
+            anchor.current=null;setNotice('');setData(null);setPhase('denied');
+            return;
+          }
+          if(!response.ok){
+            if(request.before&&response.status===409){
+              const error=await response.json();
+              if(!alive()||ctrl.signal.aborted)return;
+              if(error?.code==='history-cursor'){
+                // The last page may contain old rows outside the current
+                // view. Don't retain it or pretend the new page was empty.
+                anchor.current=null;setData(null);setPhase('cursor');
+                return;
+              }
+            }
+            throw Error('purple-history-offline');
+          }
+          const result=await response.json();
+          if(!alive()||ctrl.signal.aborted)return;
+          if(!validHistoryPage(result))throw Error('purple-history-shape');
+          historyAccessDenied=false;
+          const valid=result.rows;
+          setData(old=>{
+            const previous=request.before?(old?.rows??[]):[];
+            const seen=new Set(previous.map(x=>x.key));
+            return {...result,rows:[...valid.filter(x=>!seen.has(x.key)),...previous]};
+          });
+          setPhase('ready');
+        }catch{if(alive()&&!ctrl.signal.aborted)setPhase('error')}
+      })();
+      return ()=>ctrl.abort();
+    },[panel,request]);
+    useEffect(()=>{
+      if(!data?.rows.length)return;
+      const known=new Map(data.rows.filter(row=>row.source==='typed').map(row=>[row.key,row.user]));
+      const retained=deliveries.filter(it=>known.get('typed.'+it.attempt.requestId)!==it.attempt.text);
+      if(retained.length!==deliveries.length)publishDeliveries(retained);
+    },[data]);
+    function storeRoute(next){
+      setRoute(next);
+      try{localStorage.setItem(pref,JSON.stringify(next))}catch{}
+      const widget=window.__voxPurpleInstance;
+      widget?.voiceRouteChanged?.(next);
+      const local=directory.models.get(next.provider);
+      if(local)widget?.voiceCatalogue?.(next.provider,local);
+      window.dispatchEvent(new Event('purple-dsh-route-changed'));
+    }
+    function useAction(key,fn){
+      if(action.current||!alive())return;
+      const controller=action.current=new AbortController();controller.operation=key;
+      setPending(key);setNotice('');
+      const on=()=>flow.current&&alive()&&action.current===controller&&!controller.signal.aborted;
+      void (async()=>{
+        try{await fn(controller.signal,on)}
+        catch{
+          if(on()){
+            if(key==='providers'||key==='models')setPickerStatus('模型目录暂时没读到。可以重试，不影响已选模型。');
+            else setNotice('未能核对旧会话。原记录未改，可刷新后重试。');
+          }
+        }finally{if(action.current===controller){action.current=null;if(flow.current)setPending('')}}
+      })();
+    }
+    function dismissModelPicker(){
+      const running=action.current;
+      if(running&&['providers','models'].includes(running.operation)){
+        action.current=null;running.abort();setPending('');
+      }
+      setPicker(false);
+    }
+
+    function syncDirectory(update){
+      directoryCache=update(directoryCache);setDirectory(directoryCache);
+    }
+    // Native Menu's built-in cross only clears the query. Its list is a React
+    // portal: intercept just this labelled button before its clear-and-focus.
+    const closePickerLabel='关闭模型菜单';
+    function closeViaPickerCross(e){
+      if(!picker||!trusted(e)||e.target?.closest?.('button')?.getAttribute('aria-label')!==closePickerLabel)return;
+      e.preventDefault();e.stopPropagation();
+      dismissModelPicker();modelButton.current?.focus({preventScroll:true});
+    }
+    function openModelPicker(event){
+      if(event&&!trusted(event)||deliveryFlight)return;
+      setVoiceOpen(false);
+      setModelQuery('');setModelCount(32);
+      setCatalogueProvider(p=>p||route?.provider||'');
+      setPicker(true);
+    }
+    function requestDirectory(event){
+      if(!trusted(event))return;
+      useAction('providers',async(signal,on)=>{
+        const result=await fetchJson('providers',AbortSignal.any([signal,AbortSignal.timeout(8000)]));
+        if(!on())return;
+        const providers=result.ok?usableRows(result.body.providers,64):[];
+        // Provider metadata comes from the local registry. No model request
+        // is chained to the directory button or a provider change.
+        syncDirectory(old=>({...old,providers}));
+        setPickerStatus(providers.length?'选择服务商后，可手动读取它的模型。':'DSH 暂无可用服务商。');
+      });
+    }
+    function requestModels(event){
+      if(!trusted(event))return;
+      const provider=catalogueProvider||route?.provider;
+      if(!routeId(provider))return;
+      useAction('models',async(signal,on)=>{
+        const result=await fetchJson('models?provider='+encodeURIComponent(provider),
+          AbortSignal.any([signal,AbortSignal.timeout(13000)]));
+        if(!on())return;
+        if(!result.ok){
+          setPickerStatus('没能读取这个服务商。原模型和草稿未动。');
+          return;
+        }
+        const list=usableRows(result.body.models,512);
+        syncDirectory(old=>{
+          const models=new Map(old.models);models.set(provider,list);
+          return {...old,models};
+        });
+        const stillAvailable=route?.provider!==provider||list.some(x=>x.id===route.model);
+        if(stillAvailable&&route?.provider===provider)window.__voxPurpleInstance?.voiceCatalogue?.(provider,list);
+        setPickerStatus(!stillAvailable?'这次目录没有列出原模型。原选择不变，使用时由服务商判断是否支持。':
+          list.length?'目录已更新，选择后只会记住模型。':'这个服务商没有返回模型。');
+      });
+    }
+    function openPurpleVoice(event){
+      if(!trusted(event))return;
+      dismissModelPicker();setVoiceOpen(v=>!v);
+    }
+    function closePurpleVoice(restore=true){
+      setVoiceOpen(false);
+      if(restore)voiceTrigger.current?.focus({preventScroll:true});
+    }
+    function copy(event){
+      if(!trusted(event)||historyAccessDenied||!data?.nativeSessionId||!data?.migration?.digest)return;
+      const {nativeSessionId,migration}=data;
+      useAction('copy',async(signal,on)=>{
+        const result=await fetchJson('copy-legacy',AbortSignal.any([signal,AbortSignal.timeout(14000)]),
+          {nativeId:nativeSessionId,digest:migration.digest},'copy-legacy');
+        if(!on())return;
+        setNotice(result.ok?'旧会话复制并核对完成；原会话未改变。':
+          '原会话发生变化，或当前无法完整复制。原记录未改，可刷新后重试。');
+        setRequest({before:null});
+      });
+    }
+    function sendText(event){
+      if(!trusted(event)||action.current||deliveryFlight||ime.current.active)return;
+      const text=draftCache.trim();
+      if(!text||text.length>2000)return;
+      if(!alive())return;
+      const work=workCommands(text);
+      if(work){
+        draftCache='';pendingCommands.reset();setDraft('');setNotice('');follow.current=true;
+        setLocalResult({surface:'work',kind:work.kind,headline:work.headline,rows:work.rows.map(purpleWorkIdentity)});
+        textarea.current?.focus({preventScroll:true});
+        return;
+      }
+      const local=pendingCommands(text);
+      if(local){
+        draftCache='';setDraft('');setNotice('');follow.current=true;
+        // Only the identity map and non-private result message survive render.
+        const {kind,headline,rows}=local;
+        setLocalResult({kind,headline,rows:rows.map(({key,sessionId,since})=>({key,sessionId,since}))});
+        if(kind!=='open')textarea.current?.focus({preventScroll:true});
+        return;
+      }
+      if(historyAccessDenied){
+        setNotice('本机聊天尚未恢复访问。草稿已保留，请先刷新记录。');return;
+      }
+      setLocalResult(null);
+      if(!route){openModelPicker();setNotice('先选模型；草稿保留。');return}
+      if(deliveries.length>=deliveryLimit){setNotice('先处理聊天记录中的未完成消息；这份草稿没有改动。');return}
+      const id=crypto.randomUUID();
+      follow.current=true;
+      if(!beginDelivery({id,time:Date.now(),attempt:{...route,text}}))return;
+      draftCache='';setDraft('');setNotice('');
+      textarea.current?.focus({preventScroll:true});
+    }
+    async function stopDelivery(event,row){
+      if(!trusted(event)||!alive()||!deliveryFlight)return;
+      const it=deliveries.find(x=>x.id===row.id);
+      if(it?.status!=='sending'||!it.streaming||it.stopping||it.attempt.requestId!==row.attempt.requestId)return;
+      const controller=deliveryFlight;
+      updateDelivery(it.id,{stopping:true});
+      try{
+        const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(3500)]);
+        const result=await fetchJson('typed-stop',signal,{requestId:it.attempt.requestId},'stop-typed');
+        // The original request settles the turn. A completed save can win the race.
+        if(result.ok&&result.body?.stopped===true)return;
+      }catch{}
+      if(deliveryFlight===controller&&!deliveryDisposed)updateDelivery(it.id,{stopping:false});
+    }
+    async function retryDelivery(event,id){
+      if(!trusted(event)||!alive()||action.current||deliveryFlight||historyAccessDenied)return;
+      const it=deliveries.find(x=>x.id===id);
+      if(it?.status!=='failed'||!it.retry||!same(it.attempt,loadRoute()))return;
+      follow.current=true;
+      if(it.retry==='same'){
+        const {requestId,provider,model,text}=it.attempt;
+        return useAction('typed-status',async(signal,on)=>{
+          const result=await fetchJson('typed-status',AbortSignal.any([signal,AbortSignal.timeout(5000)]),{requestId,provider,model},'check-typed');
+          if(!on())return;
+          const row=result.body?.row;
+          if(result.ok&&result.body?.state==='committed'&&row?.key==='typed.'+requestId&&row.source==='typed'&&row.user===text&&typeof row.assistant==='string'){
+            updateDelivery(it.id,{status:'committed',receipt:row,retry:null});
+            window.dispatchEvent(new Event('purple-voice-history-saved'));
+          }else updateDelivery(it.id,{message:result.body?.state==='pending'?'仍在处理，没有再次发送。':'还没有确认结果，没有再次发送。'});
+        });
+      }
+      beginDelivery(it); // This explicit click can obtain a new ticket; status never does.
+      setNotice('');textarea.current?.focus({preventScroll:true});
+    }
+    function removeDelivery(event,id){
+      if(!trusted(event)||!alive()||!deliveries.some(x=>x.id===id&&x.status==='failed'))return;
+      publishDeliveries(deliveries.filter(x=>x.id!==id));
+      textarea.current?.focus({preventScroll:true});
+    }
+
+    function selectWorkProgress(event,ref){
+      if(!trusted(event)||!alive())return;
+      let row=null;try{row=findPurpleWorkRow(channel.readWork(),ref)}catch{}
+      if(!row){setNotice('这个会话已变化或无权访问。请重新查询。');return}
+      setNotice('');follow.current=true;
+      setLocalResult({surface:'work',kind:'progress',headline:'会话进度',rows:[purpleWorkIdentity(row)]});
+    }
+
+    function observeEnd(){
+      const el=scrolling.current;if(!el)return;
+      const distant=el.scrollHeight-el.clientHeight-el.scrollTop>75;
+      follow.current=!distant;setHasEarlier(distant);
+    }
+    function toLatest(event){
+      if(event&&!trusted(event))return;
+      const el=scrolling.current;if(!el)return;
+      el.scrollTop=el.scrollHeight;follow.current=true;setHasEarlier(false);
+    }
+    function actions(text,label,stamp,show=false){
+      const stampText=new Date(stamp).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+      return h('div',{className:'vp66-message-actions'+(show?' vp66-latest':'')},
+        h(Button,{size:'sm',type:'button',title:'复制'+label,'aria-label':'复制'+label,
+          icon:CopyIcon?h(CopyIcon,{size:13}):'⧉',onClick:async event=>{
+            if(!trusted(event)||!navigator.clipboard?.writeText)return;
+            try{await navigator.clipboard.writeText(text)}catch{}
+          }}),h('span',{},stampText));
+    }
+
+    const savedRows=historyAccessDenied?[]:(data?.rows??[]),migration=historyAccessDenied?null:data?.migration;
+    const savedKeys=new Set(savedRows.map(row=>row.key));
+    const rows=[...savedRows,...(historyAccessDenied?[]:delivery).filter(it=>!savedKeys.has('typed.'+it.attempt.requestId)).map(it=>
+      it.receipt??{key:it.attempt.requestId?'typed.'+it.attempt.requestId:'local.'+it.id,
+        time:it.time,user:it.attempt.text,source:'typed',delivery:it}
+    )].sort((a,b)=>a.time-b.time||a.key.localeCompare(b.key));
+    const emptyActive=phase==='ready'&&!rows.length&&!localResult;
+
+    const selectedModel=route?route.model:'请选择模型';
+    const providerMap=new Map(directory.providers.map(x=>[x.id,x.name]));
+    if(route&&!providerMap.has(route.provider))providerMap.set(route.provider,route.provider);
+    for(const p of directory.models.keys())if(!providerMap.has(p))providerMap.set(p,p);
+    const activeProvider=catalogueProvider||route?.provider||'';
+    const matching=normalize(modelQuery).split(/\s+/).filter(Boolean);
+    const exactChoices=new Map();
+    const groups=[...providerMap].map(([provider,name])=>{
+      const options=[...(directory.models.get(provider)??[])];
+      if(route?.provider===provider&&!options.some(x=>x.id===route.model))
+        options.unshift({id:route.model,name:route.model,remembered:true});
+      return [provider,name,options.filter(model=>{
+        const label=[provider,name,model.id,model.name].map(normalize).join(' ');
+        return matching.every(token=>label.includes(token));
+      })];
+    });
+    const items=[];let shown=0,total=0;
+    for(const [provider,name,options] of groups){
+      total+=options.length;
+      const visible=options.slice(0,Math.max(0,modelCount-shown));
+      if(!visible.length)continue;
+      items.push({id:'provider:'+provider,type:'label',text:name});
+      for(const m of visible){
+        const pair={provider,model:m.id},key=exactKey(pair);
+        exactChoices.set(key,pair);shown++;
+        items.push({id:key,label:h('span',{className:'vp67-model-result',title:provider+' / '+m.id},
+          m.name,m.name!==m.id?h('span',{className:'vp67-model-alias'},m.id):null,
+          m.remembered?h('span',{className:'vp67-model-alias'},'已记住'):null)});
+      }
+    }
+    const catalogueFooter=h('div',{className:'vp67-menu-actions'},
+      total>shown&&h(Button,{type:'button',size:'sm',onClick:e=>{if(trusted(e))setModelCount(n=>n+32)}},'显示更多 ('+(total-shown)+')'),
+      h('div',{className:'vp67-market-row'},
+        h(Button,{size:'sm',type:'button',disabled:!!pending,onClick:requestDirectory},'读取 DSH 服务商'),
+        providerMap.size>0&&h('select',{'aria-label':'目录服务商',value:activeProvider,disabled:!!pending,
+          onChange:e=>{const id=e.currentTarget.value;if(!id||providerMap.has(id))setCatalogueProvider(id)}},
+          h('option',{value:''},'选择服务商'),
+          ...[...providerMap].map(([id,name])=>h('option',{key:id,value:id},name)))),
+      h(Button,{type:'button',size:'sm',disabled:!!pending||!activeProvider,onClick:requestModels},
+        pending==='models'?'正在读取模型…':'读取模型（可能联网）'),
+      h('div',{role:'status',className:'vp67-menu-note'},pickerStatus||'仅搜索本机已记住的模型。选择不发送草稿。'));
+    const modelTrigger=h(Button,{ref:modelButton,size:'sm',type:'button',className:'vp65-model',
+      title:route?route.provider+' / '+route.model:'选择 DSH 模型','aria-label':'选择模型'+(route?'：'+route.provider+' / '+route.model:''),
+      'aria-haspopup':'menu','aria-expanded':picker,disabled:sending,
+      onClick:e=>{if(!trusted(e))return;if(picker)dismissModelPicker();else openModelPicker(e)},
+      onKeyDown:e=>{
+        if(!trusted(e)||!['ArrowUp','ArrowDown'].includes(e.key))return;
+        e.preventDefault();openModelPicker(e);
+      }},h('span',{},selectedModel),Chevron?h(Chevron,{size:12}):null);
+    const modelControl=NativeMenu?h(NativeMenu,{
+      open:picker,anchor:modelTrigger,anchorRef:modelButton,returnFocus:()=>modelButton.current,
+      portal:true,align:'end',side:'top',autoFocus:true,compact:true,maxVisibleRows:7,
+      listClassName:'vp67-model-menu',items,selectedId:exactKey(route),
+      onSelect:key=>{const next=exactChoices.get(key);if(next){storeRoute(next);setPicker(false)}},
+      onClose:dismissModelPicker,
+      search:{label:'搜索模型',value:modelQuery,clearLabel:closePickerLabel,
+        emptyMessage:modelQuery?'本机目录没有匹配项。':'还没有目录，可手动读取。',
+        onChange:v=>{setModelQuery(v.slice(0,120));setModelCount(32)},skipAutoFocusOnTouch:true}
+    },catalogueFooter):h('div',{},modelTrigger,picker&&h('p',{role:'status',className:'vp67-menu-disabled'},'当前 DSH 版本暂无模型菜单，可从大肥鱼语音面板设置。'));
+    const micButton=h(Button,{ref:voiceTrigger,type:'button',size:'sm',className:'vp67-voice-entry',
+      'aria-label':'打开大肥鱼语音面板','aria-haspopup':'dialog','aria-expanded':voiceOpen,
+      'aria-controls':voiceOpen?'vp67-chat-voice':undefined,title:NativeTooltip?undefined:'大肥鱼语音',onClick:openPurpleVoice},
+      VoiceIcon?h(VoiceIcon,{size:18}):'🎙');
+    const micControl=NativeTooltip?h(NativeTooltip,{label:'大肥鱼语音',side:'top',delayMs:500},micButton):micButton;
+
+    const showLegacy=phase!=='ready'||rows.length>0||!!migration;
+    const migrationNotice=migration?.status==='available'||migration?.status==='changed'?h('aside',{className:'vp65-block-note'},
+      h('p',{},migration.status==='changed'?'旧会话有更新。重新复制后才能安全归档。':'可将工作区的旧大肥鱼会话复制到这里。核对后再归档原会话。'),
+      h(Button,{type:'button',size:'sm',disabled:!!pending,onClick:copy},pending==='copy'?'正在核对旧记录…':'复制旧会话记录')):
+      migration?.status==='verified'?h('span',{className:'vp65-sronly',role:'status'},'已核对 '+migration.rows+' 条旧记录，原会话未改。'):
+      migration?.status==='snapshot-only'?h('p',{className:'vp65-block-note',role:'status'},'原会话暂不可读，显示上次核对的本机副本。'):
+      migration?.status==='non-text'?h('p',{className:'vp65-block-note',role:'status'},'旧会话含附件或工具内容。这一版只显示文字，请先保留原会话。'):null;
+    const oldest=data?.before&&h('p',{className:'vp65-state'},h(Button,{type:'button',size:'sm',disabled:phase==='loading',onClick:()=>{
+      const el=scrolling.current;
+      if(el)anchor.current={top:el.scrollTop,height:el.scrollHeight};
+      setRequest({before:data.before});
+    }},'加载更早记录'));
+    return h('section',{'aria-label':'大肥鱼语音记录',className:'vp65-chat vp66-native'+(emptyActive?' vp66-empty-page':'')},
+      h('style',{},purpleNativeChatCSS+purpleChatParityCSS+purpleChatParityDetailsCSS+purpleModelPickerCSS+purpleChatVoiceCSS+purplePendingCSS+purpleWorkCSS+purpleStreamingCSS+
+        '.vp73-delivery{align-self:flex-end;max-width:min(100%,42em);color:var(--vp65-sub);font-size:.88em;line-height:1.45;text-align:right;overflow-wrap:anywhere;margin-top:4px}.vp73-delivery p{margin:0 0 3px}.vp73-delivery-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:6px}.vp73-delivery-actions button:focus-visible{outline:2px solid var(--vp65-brand)}'),
+      // The host menu sits at 1100. Lower only our own dock while it is open;
+      // keep the portal in the native stack below higher-priority dialogs.
+      picker&&NativeMenu&&h('style',{},':root .vox-purple.vp-dock-safe{z-index:1099}'),
+      h('p',{className:'vp70-sub'},'普通模型回复不代表已经执行操作；工作结果以本机工作台为准。'),
+      h('header',{className:'vp65-header'},
+        h('div',{className:'vp66-titleline'},
+          h('div',{className:'vp65-title'},h('h1',{},'大肥鱼语音')),
+          h('div',{style:{display:'flex',gap:'7px',alignItems:'center'}},
+            h(Button,{type:'button',size:'sm','aria-label':'返回大肥鱼工作台',
+              onClick:e=>{if(trusted(e))ctx.layout.selectPanel(purpleWorkbenchId)}},'工作台'),
+            h(Button,{type:'button',size:'sm','aria-label':'刷新记录','aria-describedby':'vp74-history-recovery',title:'只刷新已确认记录',
+              icon:RefreshIcon?h(RefreshIcon,{size:15}):'↻',onClick:()=>{follow.current=true;setRequest({before:null})},disabled:phase==='loading'}))),
+        h('small',{id:'vp74-history-recovery',style:{display:'block',fontSize:'.76rem',lineHeight:1.35,marginTop:4,color:'var(--dsw-alias-label-secondary,GrayText)'}},
+          '重启后只恢复已确认保存的记录。没找到记录不代表没发送；刷新不会重发。'),
+        !emptyActive&&h('div',{className:'vp66-tabs'},h('span',{className:'vp66-tab','aria-current':'page'},'对话'))),
+      h('div',{className:'vp65-scroll',ref:scrolling,role:'region','aria-label':'聊天记录',tabIndex:0,onScroll:observeEnd},
+        h('div',{className:'vp65-inner vp65-transcript'},
+          migrationNotice,
+          data?.legacyUnavailable&&h('p',{className:'vp65-block-note',role:'status'},'早期原生会话暂不可读。新记录仍可查看。'),
+          phase==='error'&&h('p',{className:'vp65-state',role:'alert'},'暂时读不到本机记录，请刷新。'),
+          phase==='denied'&&h('p',{className:'vp65-state',role:'alert'},'当前无权读取本机记录。访问恢复后可刷新。'),
+          phase==='cursor'&&h('p',{className:'vp65-state',role:'alert'},'较早记录已变化或暂不可读。请点「刷新记录」。'),
+          phase==='loading'&&!rows.length&&h('p',{className:'vp65-state',role:'status'},'正在读取本机记录…'),
+          phase==='ready'&&!savedRows.length&&!data?.before&&!data?.legacyUnavailable&&
+            h('p',{className:'vp65-state',role:'status'},'还没有已确认保存的本机记录。'),
+          oldest,
+          emptyActive&&h('div',{className:'vp65-empty'},
+            h('img',{alt:'',src:dailyPortraitOptions.kittenSrc,width:54,height:54}),h('h2',{},'今天想聊点什么？'),
+            h('p',{},'在下方打字，也可以点输入框旁的麦克风。')),
+          showLegacy&&h('ol',{className:'vp65-turns','aria-label':'对话轮次'},
+            ...rows.map((row,index)=>h('li',{key:row.key,className:'vp65-turn','data-vp66-row':row.key,'data-vp73-delivery':row.delivery?.status},
+              h('div',{className:'vp65-user'},
+                h(UserBubble,{className:NativeBubble?'vp65-bubble':'vp65-bubble vp65-bubble-fallback','data-vp-bubble':NativeBubble?'dsh':'fallback'},
+                  h('span',{className:'vp65-sronly'},row.source==='voice'?'你（语音）：':'你：'),row.user),
+                actions(row.user,'你的消息',row.time),
+                row.delivery&&row.delivery.status!=='sending'&&h('div',{className:'vp73-delivery'},
+                  row.delivery.status==='committed'?h('p',{role:'status'},'已收到回复，正在同步记录…'):
+                  h(React.Fragment,{},
+                    h('p',{role:'status'},row.delivery.message),
+                    row.delivery.retry&&!same(row.delivery.attempt,route)&&h('p',{},'要重试，请先切回原模型。'),
+                    h('div',{className:'vp73-delivery-actions'},
+                      row.delivery.retry&&h(Button,{size:'sm',type:'button',disabled:sending||!!pending||!same(row.delivery.attempt,route),
+                        onClick:e=>retryDelivery(e,row.delivery.id),title:'使用 '+row.delivery.attempt.provider+' / '+row.delivery.attempt.model},
+                        row.delivery.retry==='same'?'只查发送结果':'重试这条消息'),
+                      h(Button,{size:'sm',type:'button',onClick:e=>removeDelivery(e,row.delivery.id)},'移除未完成消息'))))),
+              row.delivery?.status==='sending'&&h('div',{className:'vp65-assistant'},
+                h('div',{className:'vp66-complete vp74-progress'},
+                  h('span',{role:'status'},row.delivery.partial?'正在回复':'大肥鱼正在回复…'),
+                  row.delivery.streaming&&h('button',{type:'button',className:'vp74-stop','aria-label':'停止生成',
+                    disabled:row.delivery.stopping,onClick:e=>stopDelivery(e,row.delivery)},row.delivery.stopping?'正在停止…':'停止生成')),
+                row.delivery.partial&&h('div',{className:'vp65-assistant-body'},
+                  h('p',{className:'vp65-plain','data-vp74-stream':'','aria-live':'off'},row.delivery.partial))),
+              row.assistant&&h('div',{className:'vp65-assistant'},
+                h('div',{className:'vp66-complete'},'已回复'),
+                h('div',{className:'vp65-assistant-body'},
+                  h('span',{className:'vp65-sronly'},'大肥鱼：'),
+                  NativeMarkdown&&safeNativeMarkdown(row.assistant)
+                    ?h('div',{'data-vp-md':'dsh'},h(NativeMarkdown,{text:row.assistant,omitHtml:true,labels:markdownLabels}))
+                    :h('p',{className:'vp65-plain','data-vp-md':'plain'},row.assistant)),
+                actions(row.assistant,'大肥鱼回复',row.time,index===rows.length-1))))),
+          localResult&&(localResult.surface==='work'?
+            h(WorkResult,{view:localResult,onError:setNotice,onPick:selectWorkProgress}):
+            h(LocalPendingResult,{view:localResult,onError:setNotice})))),
+      rows.length>1&&h('nav',{className:'vp66-turn-rail','aria-label':'轮次导航'},
+        ...rows.slice(-12).map((row,i)=>h('button',{key:row.key,type:'button',title:'跳到第 '+(Math.max(0,rows.length-12)+i+1)+' 轮',
+          'aria-label':'跳到第 '+(Math.max(0,rows.length-12)+i+1)+' 轮',onClick:event=>{
+            if(!trusted(event))return;
+            const el=scrolling.current,n=el&&[...el.querySelectorAll('[data-vp66-row]')].find(x=>x.dataset.vp66Row===row.key);
+            if(!n)return;
+            follow.current=false;
+            el.scrollTop+=n.getBoundingClientRect().top-el.getBoundingClientRect().top-14;
+          }}))),
+      h('section',{'aria-label':'给大肥鱼发消息',className:'vp65-editor'},
+        voiceOpen&&h('section',{id:'vp67-chat-voice',ref:voicePopover,role:'dialog','aria-label':'大肥鱼语音控制',
+          className:'vp67-voice-pop',onKeyDown:e=>{
+            if(e.key==='Escape'&&!e.nativeEvent.isComposing){e.preventDefault();e.stopPropagation();closePurpleVoice()}
+          }},
+          h('header',{className:'vp67-voice-pop-top'},
+            h('h2',{},'语音'),
+            h(Button,{size:'sm',type:'button','aria-label':'选择语音模型',onClick:openModelPicker},'选模型'),
+            h(Button,{size:'sm',type:'button','aria-label':'关闭语音控制','data-vp67-close':'',onClick:e=>{if(trusted(e))closePurpleVoice()}},'关闭')),
+          !voiceAttached&&h('p',{className:'vp67-voice-empty',role:'status'},'请在 DSH 桌面窗口里开启语音。'),
+          h('div',{className:'vox-purple vp67-voice-host',ref:voiceTarget})),
+        hasEarlier&&h(Button,{size:'sm',type:'button',className:'vp66-jump','aria-label':'回到最新消息',title:'回到最新消息',
+          icon:Chevron?h(Chevron,{size:15}):'↓',onClick:toLatest}),
+        h('div',{className:'vp65-inner'},
+          notice&&h('div',{className:'vp65-notice',role:'status'},notice),
+          h('div',{className:'vp65-editor-shell'},
+            h('textarea',{ref:textarea,'aria-label':'给大肥鱼的消息','aria-describedby':'vp-sidebar-model vp-sidebar-send-scope',
+              placeholder:'和大肥鱼聊聊…',value:draft,maxLength:2000,rows:1,
+              onChange:e=>{draftCache=e.target.value;setDraft(draftCache)},
+              onCompositionStart:()=>{ime.current={active:true,until:0}},
+              onCompositionEnd:()=>{ime.current={active:false,until:performance.now()+70}},
+              onKeyDown:e=>{
+                if(e.key!=='Enter'||e.shiftKey||e.altKey||e.ctrlKey||e.metaKey)return;
+                if(e.repeat||e.nativeEvent.repeat){e.preventDefault();return}
+                const composing=ime.current.active||e.nativeEvent.isComposing||e.nativeEvent.keyCode===229||e.keyCode===229;
+                if(composing)return;
+                e.preventDefault();
+                if(performance.now()<ime.current.until)return;
+                sendText(e);
+              }}),
+            h('div',{className:'vp65-editor-footer'},
+              h('div',{className:'vp67-trailing',onClickCapture:closeViaPickerCross},modelControl,micControl,
+                h(Button,{size:'sm',variant:'primary',type:'button',className:'vp65-send','aria-label':'发送给大肥鱼',
+                  title:sending?'等待上一条回复，可先写下一条':'发送给大肥鱼 · Enter',disabled:sending||!!pending||!draft.trim(),onClick:sendText,
+                  icon:SendIcon?h(SendIcon,{size:16}):'↑'})))),
+          h('span',{id:'vp-sidebar-model',className:'vp65-sronly'},route?'已选 DSH 模型：'+route.provider+' / '+route.model:'尚未选择 DSH 模型。'),
+          h('div',{className:'vp65-send-scope'},
+            h('span',{id:'vp-sidebar-send-scope'},'待办、进度与日报只在本机查询。普通文字聊天发送本句和同一模型最近最多 3 轮文字问答，不带语音记录，可能产生模型用量。'),
+            h('span',{className:'vp65-shortcuts'},'Enter 发送 · Shift+Enter 换行')))));
+  }
+  ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:panelId},JournalPanel));
+}
+
+function registerJournalTab(ctx,require){
+  if(!ctx.slots?.inject||typeof require!=='function')return;
+  const {createElement:h}=require('react');
+  function JournalTab(){
+    function open(){
+      if(typeof ctx.layout?.selectPanel==='function')ctx.layout.selectPanel('purple-voice-journal');
+    }
+    return h('section',{'aria-label':'大肥鱼语音',style:{padding:'26px 10px',maxWidth:620}},
+      h('div',{style:{display:'flex',gap:16,alignItems:'center'}},
+        h('img',{src:dailyPortraitOptions.kittenSrc,width:68,height:68,alt:''}),
+        h('div',{},h('h2',{style:{fontSize:18,fontWeight:600,marginBottom:6}},'大肥鱼语音'),
+          h('p',{style:{opacity:.72,lineHeight:1.6}},'完整问答保存在大肥鱼专属记录中。点头像可以继续说话。'))),
+      h('button',{type:'button',onClick:open,style:{margin:'20px 0 10px',padding:'9px 16px',borderRadius:9,background:'#684bb3',color:'white',cursor:'pointer'}},'打开大肥鱼语音'));
+  }
+  return ctx.slots.inject('plugins.tab',()=>ctx.slots.register({
+    name:'plugins.tab',id:'purple-voice',order:15,label:()=> '大肥鱼'
+  },JournalTab));
+}
+;
+const bundledWakeClips=__XIAOZI_CUES__;;

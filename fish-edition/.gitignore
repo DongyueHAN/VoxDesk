@@ -1,0 +1,23 @@
+# Developer-local material, never publish here
+.DS_Store
+node_modules/
+target/
+dist/
+build/
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.onnx
+*.pt
+*.safetensors
+*.wav
+*.pcm
+*.dylib
+*.dll
+*.exe
+*.zip
+*.tar*
+*.local.*
+__pycache__/
